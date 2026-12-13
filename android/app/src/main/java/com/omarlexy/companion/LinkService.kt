@@ -14,6 +14,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
@@ -62,6 +63,13 @@ class LinkService : Service() {
         private const val CHANNEL_ID = "omarlexy_link"
         private const val NOTIF_ID = 1001
         private const val PREFS_NAME = "omarlexy_prefs"
+
+        const val ACTION_CONNECT = "com.omarlexy.companion.CONNECT"
+        const val ACTION_DISCOVER = "com.omarlexy.companion.DISCOVER"
+        const val EXTRA_IP = "ip"
+        const val EXTRA_PORT = "port"
+        const val EXTRA_CODE = "code"
+        const val EXTRA_FP = "fp"
     }
 
     private val txExecutor = Executors.newSingleThreadExecutor()
@@ -127,18 +135,42 @@ class LinkService : Service() {
         super.onCreate()
         instance = this
         createNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification("Ready to connect"))
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, buildNotification("Ready to connect"), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, buildNotification("Ready to connect"))
+            }
+        } catch (e: Exception) {
+            LinkState.statusText.value = "Service notice: ${e.message}"
+        }
 
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipListener)
 
-        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        registerReceiver(callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
+        ContextCompat.registerReceiver(
+            this, batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_EXPORTED
+        )
+        ContextCompat.registerReceiver(
+            this, callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED
+        )
 
         autoReconnectIfPaired()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_DISCOVER -> discoverOnLan()
+            ACTION_CONNECT -> {
+                val ip = intent.getStringExtra(EXTRA_IP).orEmpty()
+                val port = intent.getIntExtra(EXTRA_PORT, 45921)
+                val code = intent.getStringExtra(EXTRA_CODE).orEmpty()
+                val fp = intent.getStringExtra(EXTRA_FP).orEmpty()
+                if (ip.isNotEmpty()) {
+                    connectAndPair(ip, port, code, fp)
+                }
+            }
+        }
         return START_STICKY
     }
 
@@ -302,7 +334,12 @@ class LinkService : Service() {
                     handlePacket(ip, port, expectedFingerprint, obj)
                 }
             } catch (e: Exception) {
-                LinkState.statusText.value = "Disconnected: ${e.message ?: "error"}"
+                val msg = e.message ?: "error"
+                LinkState.statusText.value = if (msg.contains("timed out", true) || msg.contains("refused", true)) {
+                    "Cannot reach $ip:$port — check Omarlexy is open & laptop UFW ports 45920-45922 are allowed"
+                } else {
+                    "Disconnected: $msg"
+                }
             } finally {
                 LinkState.connected.value = false
                 LinkState.unlocked.value = false

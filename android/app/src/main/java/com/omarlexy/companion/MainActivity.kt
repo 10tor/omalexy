@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private var currentTab = 0
 
     // Page 0: Link & Share
+    private lateinit var linkStatusCard: TextView
     private lateinit var ipInput: EditText
     private lateinit var portInput: EditText
     private lateinit var codeInput: EditText
@@ -202,13 +203,27 @@ class MainActivity : AppCompatActivity() {
         ipInput.setText(ip)
         portInput.setText(port.toString())
         codeInput.setText(code)
-        LinkService.instance?.connectAndPair(ip, port, code, fp)
+        val svc = LinkService.instance
+        if (svc != null) {
+            svc.connectAndPair(ip, port, code, fp)
+        } else {
+            startForegroundService(
+                Intent(this, LinkService::class.java).apply {
+                    action = LinkService.ACTION_CONNECT
+                    putExtra(LinkService.EXTRA_IP, ip)
+                    putExtra(LinkService.EXTRA_PORT, port)
+                    putExtra(LinkService.EXTRA_CODE, code)
+                    putExtra(LinkService.EXTRA_FP, fp)
+                }
+            )
+        }
     }
 
     private fun observeState() {
         lifecycleScope.launch {
             LinkState.statusText.collectLatest { st ->
                 statusHeader.text = st
+                linkStatusCard.text = st
             }
         }
         lifecycleScope.launch {
@@ -346,6 +361,12 @@ class MainActivity : AppCompatActivity() {
         }.apply { visibility = View.GONE }
         col.addView(stopAlarmBtn)
 
+        linkStatusCard = label("Not connected", "#E4E4E7", 13f).apply {
+            setBackgroundColor(Color.parseColor("#1E1E22"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        col.addView(linkStatusCard)
+
         val qrBtn = primaryButton("Scan Pairing QR on Laptop") {
             val opts = ScanOptions().apply {
                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -357,7 +378,9 @@ class MainActivity : AppCompatActivity() {
         col.addView(qrBtn)
 
         col.addView(actionButton("Scan Wi-Fi for Omarchy Laptops") {
-            LinkService.instance?.discoverOnLan()
+            val svc = LinkService.instance
+            if (svc != null) svc.discoverOnLan()
+            else startForegroundService(Intent(this, LinkService::class.java).apply { action = LinkService.ACTION_DISCOVER })
         })
 
         discoveredBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -373,11 +396,22 @@ class MainActivity : AppCompatActivity() {
         col.addView(portInput)
         col.addView(codeInput)
         col.addView(actionButton("Connect & Pair") {
-            LinkService.instance?.connectAndPair(
-                ipInput.text.toString().trim(),
-                portInput.text.toString().toIntOrNull() ?: 45921,
-                codeInput.text.toString().trim()
-            )
+            val ip = ipInput.text.toString().trim()
+            val port = portInput.text.toString().toIntOrNull() ?: 45921
+            val code = codeInput.text.toString().trim()
+            val svc = LinkService.instance
+            if (svc != null) {
+                svc.connectAndPair(ip, port, code)
+            } else {
+                startForegroundService(
+                    Intent(this, LinkService::class.java).apply {
+                        action = LinkService.ACTION_CONNECT
+                        putExtra(LinkService.EXTRA_IP, ip)
+                        putExtra(LinkService.EXTRA_PORT, port)
+                        putExtra(LinkService.EXTRA_CODE, code)
+                    }
+                )
+            }
         })
 
         col.addView(label("Quick Actions", "#FFD60A", 14f).apply { setPadding(0, dp(14), 0, dp(4)) })
