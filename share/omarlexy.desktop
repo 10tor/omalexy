@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Omarlexy
+Comment=Wireless Samsung S25 & Omarchy companion bridge
+Comment[da]=Trådløs Samsung S25- og Omarchy-forbindelse
+Exec=omarlexy %f
+Icon=omarlexy
+Terminal=false
+Categories=Utility;Network;
+StartupWMClass=omarlexy

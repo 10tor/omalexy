@@ -1,0 +1,416 @@
+#include "backend.h"
+
+#include "portalfilepicker.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QStandardPaths>
+#include <QWindow>
+
+namespace {
+
+Backend::Options defaultOptions() {
+    Backend::Options opts;
+    opts.configDir = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + "/omarlexy";
+    opts.downloadDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/Omarlexy";
+    return opts;
+}
+
+} // namespace
+
+Backend::Backend(QObject *parent) : QObject(parent) {
+    Options opts = defaultOptions();
+    opts.apkPath = defaultApkPath();
+    init(opts);
+}
+
+Backend::Backend(const Options &opts, QObject *parent) : QObject(parent) {
+    Options resolved = opts;
+    if (resolved.configDir.isEmpty())
+        resolved.configDir = defaultOptions().configDir;
+    if (resolved.downloadDir.isEmpty())
+        resolved.downloadDir = defaultOptions().downloadDir;
+    if (resolved.apkPath.isEmpty())
+        resolved.apkPath = defaultApkPath();
+    init(resolved);
+}
+
+Backend::~Backend() = default;
+
+QString Backend::defaultApkPath() {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QStringList candidates = {
+        appDir + "/Omarlexy.apk",
+        appDir + "/../share/omarlexy/Omarlexy.apk",
+        QDir::homePath() + "/Work/omarlexy/android/app/build/outputs/apk/debug/app-debug.apk",
+        QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/omarlexy/Omarlexy.apk",
+    };
+    for (const QString &p : candidates) {
+        if (QFileInfo::exists(p))
+            return p;
+    }
+    return candidates[2];
+}
+
+void Backend::init(const Options &opts) {
+    if (opts.filePicker) {
+        m_picker = opts.filePicker;
+    } else {
+        m_ownedPicker = std::make_unique<PortalFilePicker>(this);
+        m_picker = m_ownedPicker.get();
+    }
+
+    m_pamAuth = std::make_unique<PamAuth>(this, opts.authVerifier);
+    m_bridge = std::make_unique<DesktopBridge>(opts.configDir, this);
+    m_input = std::make_unique<WaylandInput>(this);
+
+    NetworkServer::Config netCfg;
+    netCfg.configDir = opts.configDir;
+    netCfg.downloadDir = opts.downloadDir;
+    netCfg.apkPath = opts.apkPath;
+    netCfg.discoveryPort = opts.discoveryPort;
+    netCfg.tlsPort = opts.tlsPort;
+    netCfg.httpPort = opts.httpPort;
+    m_server = std::make_unique<NetworkServer>(netCfg, m_pamAuth.get(), m_bridge.get(), m_input.get(), this);
+
+    connect(m_picker, &FilePicker::filesPicked, this, &Backend::sendFilePaths);
+    connect(m_picker, &FilePicker::failed, this, [this](const QString &msg) {
+        pushLog(tr("File picker failed: %1").arg(msg), true);
+    });
+
+    connect(m_bridge.get(), &DesktopBridge::clipboardChangedByUser, this, [this](const QString &text) {
+        m_latestClipboard = text;
+        emit latestClipboardChanged();
+        if (m_clipboardSyncEnabled && m_server->isPhoneConnected())
+            m_server->sendClipboard(text);
+    });
+    connect(m_bridge.get(), &DesktopBridge::toolsChanged, this, &Backend::toolsChanged);
+    connect(m_bridge.get(), &DesktopBridge::adbChanged, this, &Backend::adbChanged);
+    connect(m_bridge.get(), &DesktopBridge::scrcpyRunningChanged, this, &Backend::scrcpyRunningChanged);
+    connect(m_bridge.get(), &DesktopBridge::customCommandsChanged, this, &Backend::customCommandsChanged);
+    connect(m_bridge.get(), &DesktopBridge::statusMessage, this, &Backend::pushLog);
+
+    connect(m_pamAuth.get(), &PamAuth::sessionsChanged, this, &Backend::securityChanged);
+    connect(m_pamAuth.get(), &PamAuth::failedAttemptsChanged, this, &Backend::securityChanged);
+
+    connect(m_server.get(), &NetworkServer::connectionChanged, this, [this]() {
+        if (!m_server->isPhoneConnected()) {
+            m_phoneBattery = -1;
+            m_phoneCharging = false;
+            m_phoneWifi.clear();
+            m_phoneCameraStreaming = false;
+            emit telemetryChanged();
+            emit cameraChanged();
+        }
+        emit connectionChanged();
+    });
+    connect(m_server.get(), &NetworkServer::pairingChanged, this, [this]() {
+        refreshQrPayloads();
+        emit pairingChanged();
+    });
+    connect(m_server.get(), &NetworkServer::pairedDevicesChanged, this, &Backend::pairedDevicesChanged);
+
+    connect(m_server.get(), &NetworkServer::phoneTelemetryUpdated, this, [this](const QVariantMap &t) {
+        if (t.contains("battery"))
+            m_phoneBattery = t.value("battery").toInt();
+        if (t.contains("charging"))
+            m_phoneCharging = t.value("charging").toBool();
+        if (t.contains("wifi"))
+            m_phoneWifi = t.value("wifi").toString();
+        emit telemetryChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneClipboardReceived, this, [this](const QString &text) {
+        m_latestClipboard = text;
+        emit latestClipboardChanged();
+        pushLog(tr("Clipboard updated from Samsung S25"), false);
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneNotificationReceived, this, [this](const QVariantMap &n) {
+        const QString key = n.value("key").toString();
+        for (int i = 0; i < m_phoneNotifications.size(); ++i) {
+            if (m_phoneNotifications[i].toMap().value("key").toString() == key) {
+                m_phoneNotifications[i] = n;
+                emit notificationsChanged();
+                return;
+            }
+        }
+        m_phoneNotifications.prepend(n);
+        if (m_phoneNotifications.size() > 50)
+            m_phoneNotifications.removeLast();
+        emit notificationsChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneNotificationRemoved, this, [this](const QString &key) {
+        for (int i = 0; i < m_phoneNotifications.size(); ++i) {
+            if (m_phoneNotifications[i].toMap().value("key").toString() == key) {
+                m_phoneNotifications.removeAt(i);
+                emit notificationsChanged();
+                return;
+            }
+        }
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneDirReceived, this, [this](const QString &path, const QVariantList &entries) {
+        m_phonePath = path;
+        m_phoneEntries = entries;
+        emit phoneFilesChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneSmsThreadsReceived, this, [this](const QVariantList &threads) {
+        m_smsThreads = threads;
+        emit smsChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneSmsMessagesReceived, this, [this](const QString &tid, const QVariantList &msgs) {
+        m_activeSmsThreadId = tid;
+        m_smsMessages = msgs;
+        emit smsChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneCallEventReceived, this, [this](const QVariantMap &callInfo) {
+        const QString state = callInfo.value("state").toString();
+        if (state == QLatin1String("ringing")) {
+            const QString dn = callInfo.value("displayName").toString();
+            const QString who = dn.isEmpty() ? callInfo.value("number").toString() : dn;
+            m_incomingCallText = tr("Incoming call: %1").arg(who);
+        } else {
+            m_incomingCallText.clear();
+        }
+        emit callChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneCameraFrameReceived, this, [this](const QByteArray &jpeg) {
+        if (m_cameraProvider)
+            m_cameraProvider->setFrame(jpeg);
+        ++m_cameraFrameCounter;
+        emit cameraChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::fileTransferProgress, this, [this](const QString &label, double pct) {
+        m_transferStatus = pct >= 1.0 ? tr("Completed: %1").arg(label) : tr("Transferring %1").arg(label);
+        m_transferProgress = pct;
+        emit transferChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::activityLogged, this, &Backend::pushLog);
+
+    if (opts.startServer) {
+        QString err;
+        if (!m_server->start(&err)) {
+            pushLog(err, true);
+        } else {
+            pushLog(tr("Listening on %1:%2 (TLS)").arg(m_server->localIp()).arg(m_server->tlsPort()), false);
+        }
+    }
+    refreshQrPayloads();
+}
+
+QrProvider *Backend::createQrProvider() {
+    m_qrProvider = new QrProvider();
+    refreshQrPayloads();
+    return m_qrProvider;
+}
+
+CameraProvider *Backend::createCameraProvider() {
+    m_cameraProvider = new CameraProvider();
+    return m_cameraProvider;
+}
+
+void Backend::refreshQrPayloads() {
+    ++m_qrVersion;
+    if (m_qrProvider) {
+        m_qrProvider->setPayload(QStringLiteral("pair"), m_server->pairQrUri());
+        m_qrProvider->setPayload(QStringLiteral("apk"), m_server->apkQrUrl());
+    }
+}
+
+void Backend::pushLog(const QString &msg, bool isError) {
+    m_statusText = msg;
+    m_statusIsError = isError;
+    emit statusChanged();
+
+    m_activityLog.prepend(QVariantMap{
+        {"time", QDateTime::currentDateTime().toString("HH:mm:ss")},
+        {"message", msg},
+        {"isError", isError},
+    });
+    if (m_activityLog.size() > 60)
+        m_activityLog.removeLast();
+    emit activityChanged();
+}
+
+void Backend::setClipboardSyncEnabled(bool enabled) {
+    if (m_clipboardSyncEnabled == enabled)
+        return;
+    m_clipboardSyncEnabled = enabled;
+    m_bridge->setClipboardSyncEnabled(enabled);
+    emit clipboardSyncChanged();
+}
+
+void Backend::regenerateCode() {
+    m_server->regeneratePairingCode();
+}
+
+void Backend::disconnectPhone() {
+    m_server->disconnectPhone();
+}
+
+void Backend::unpairDevice(const QString &deviceId) {
+    m_server->unpairDevice(deviceId);
+}
+
+void Backend::ringPhone(bool active) {
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("No phone connected to ring"), true);
+        return;
+    }
+    m_server->ringPhone(active);
+    pushLog(active ? tr("Ringing Samsung S25...") : tr("Stopped ringing Samsung S25"), false);
+}
+
+void Backend::sendFilesPrompt() {
+    m_picker->openFiles(m_window, tr("Send files to Samsung S25"));
+}
+
+void Backend::sendFilePaths(const QStringList &paths) {
+    if (!paths.isEmpty())
+        m_server->sendFiles(paths);
+}
+
+void Backend::sendClipboardNow() {
+    const QString text = m_bridge->clipboardText();
+    if (text.isEmpty()) {
+        pushLog(tr("Desktop clipboard is empty"), true);
+        return;
+    }
+    m_latestClipboard = text;
+    emit latestClipboardChanged();
+    m_server->sendClipboard(text);
+    pushLog(tr("Sent desktop clipboard to Samsung S25"), false);
+}
+
+void Backend::sendTextToPhone(const QString &text) {
+    if (text.trimmed().isEmpty())
+        return;
+    m_latestClipboard = text;
+    emit latestClipboardChanged();
+    m_server->sendClipboard(text);
+    pushLog(tr("Sent text to Samsung S25"), false);
+}
+
+void Backend::sendUrlToPhone(const QString &url) {
+    if (url.trimmed().isEmpty())
+        return;
+    m_server->sendUrl(url.trimmed());
+    pushLog(tr("Sent link to Samsung S25"), false);
+}
+
+void Backend::browsePhonePath(const QString &path) {
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect your Samsung S25 to browse files"), true);
+        return;
+    }
+    m_server->requestPhoneDir(path.isEmpty() ? m_phonePath : path);
+}
+
+void Backend::browsePhoneParent() {
+    if (m_phonePath == QLatin1String("/sdcard") || m_phonePath == QLatin1String("/"))
+        return;
+    const QString parent = QFileInfo(m_phonePath).path();
+    browsePhonePath(parent.isEmpty() ? QStringLiteral("/sdcard") : parent);
+}
+
+void Backend::downloadPhoneFile(const QString &remotePath) {
+    m_server->downloadPhoneFile(remotePath);
+}
+
+void Backend::replyNotification(const QString &key, const QString &text) {
+    if (key.isEmpty() || text.trimmed().isEmpty())
+        return;
+    m_server->replyPhoneNotification(key, text.trimmed());
+}
+
+void Backend::dismissNotification(const QString &key) {
+    for (int i = 0; i < m_phoneNotifications.size(); ++i) {
+        if (m_phoneNotifications[i].toMap().value("key").toString() == key) {
+            m_phoneNotifications.removeAt(i);
+            emit notificationsChanged();
+            return;
+        }
+    }
+}
+
+void Backend::refreshSmsThreads() {
+    m_server->requestSmsThreads();
+}
+
+void Backend::openSmsThread(const QString &threadId) {
+    m_activeSmsThreadId = threadId;
+    emit smsChanged();
+    m_server->requestSmsMessages(threadId);
+}
+
+void Backend::sendSms(const QString &address, const QString &body) {
+    if (address.trimmed().isEmpty() || body.trimmed().isEmpty())
+        return;
+    m_server->sendSms(address.trimmed(), body.trimmed());
+    pushLog(tr("Sent SMS to %1").arg(address.trimmed()), false);
+}
+
+void Backend::refreshAdb() {
+    m_bridge->refreshAdbDevices();
+}
+
+void Backend::connectWirelessAdb(const QString &host, int port) {
+    m_bridge->connectWirelessAdb(host, port);
+}
+
+void Backend::pairWirelessAdb(const QString &host, int port, const QString &code) {
+    m_bridge->pairWirelessAdb(host, port, code);
+}
+
+void Backend::enableTcpipAdb() {
+    m_bridge->enableTcpipAdb();
+}
+
+void Backend::installApkOnPhone() {
+    m_bridge->installApkViaAdb(m_server->apkPath());
+}
+
+void Backend::startMirror(bool turnScreenOff, bool stayAwake) {
+    m_bridge->launchScrcpyScreen(turnScreenOff, stayAwake);
+}
+
+void Backend::startScrcpyCamera(const QString &facing) {
+    m_bridge->launchScrcpyCamera(facing);
+}
+
+void Backend::stopScrcpy() {
+    m_bridge->stopScrcpy();
+}
+
+void Backend::togglePhoneCameraStream(const QString &facing) {
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect your Samsung S25 to stream its camera"), true);
+        return;
+    }
+    m_phoneCameraStreaming = !m_phoneCameraStreaming;
+    m_server->togglePhoneCameraStream(m_phoneCameraStreaming, facing);
+    emit cameraChanged();
+}
+
+void Backend::lockRemoteAccess() {
+    m_pamAuth->revokeAll();
+    pushLog(tr("Locked remote laptop & terminal access"), false);
+}
+
+void Backend::addCustomCommand(const QString &label, const QString &command) {
+    m_bridge->addCustomCommand(label, command);
+}
+
+void Backend::removeCustomCommand(const QString &id) {
+    m_bridge->removeCustomCommand(id);
+}
