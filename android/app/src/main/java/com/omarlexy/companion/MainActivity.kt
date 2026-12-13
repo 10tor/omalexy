@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -134,35 +135,42 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#121214"))
-            setPadding(0, dp(28), 0, dp(8))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#161822"), Color.parseColor("#0A0B0F"))
+            )
+            setPadding(dp(12), dp(34), dp(12), dp(10))
         }
 
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setPadding(dp(8), dp(6), dp(8), dp(10))
         }
         val title = TextView(this).apply {
             text = "Omarlexy"
-            textSize = 20f
+            textSize = 22f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#FFD60A"))
+            setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         statusHeader = TextView(this).apply {
             text = "Disconnected"
-            textSize = 12f
-            setTextColor(Color.parseColor("#A1A1AA"))
+            textSize = 11f
+            setTextColor(Color.parseColor("#D4D4D8"))
+            background = glassPill("#1EFFFFFF", "#38FFFFFF")
+            setPadding(dp(12), dp(6), dp(12), dp(6))
         }
         headerRow.addView(title)
         headerRow.addView(statusHeader)
         root.addView(headerRow)
 
         val tabs = TabLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#18181B"))
-            setTabTextColors(Color.parseColor("#A1A1AA"), Color.parseColor("#FFD60A"))
-            setSelectedTabIndicatorColor(Color.parseColor("#FFD60A"))
+            background = glassPill("#18FFFFFF", "#30FFFFFF")
+            setTabTextColors(Color.parseColor("#A1A1AA"), Color.parseColor("#111111"))
+            setSelectedTabIndicator(glassPill("#FFD60A", "#66FFFFFF"))
+            setSelectedTabIndicatorGravity(TabLayout.INDICATOR_GRAVITY_STRETCH)
+            tabMode = TabLayout.MODE_FIXED
             addTab(newTab().setText("Link"))
             addTab(newTab().setText("Touchpad"))
             addTab(newTab().setText("Terminal"))
@@ -397,9 +405,9 @@ class MainActivity : AppCompatActivity() {
         }.apply { visibility = View.GONE }
         col.addView(stopAlarmBtn)
 
-        linkStatusCard = label("Not connected", "#E4E4E7", 13f).apply {
-            setBackgroundColor(Color.parseColor("#1E1E22"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+        linkStatusCard = label("Not connected", "#F4F4F5", 13f).apply {
+            background = glassCard("#1CFFFFFF", "#36FFFFFF", 18)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         col.addView(linkStatusCard)
 
@@ -617,8 +625,8 @@ class MainActivity : AppCompatActivity() {
 
         termScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            setBackgroundColor(Color.parseColor("#0A0A0C"))
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = glassCard("#CC08090D", "#33FFFFFF", 18)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
         }
         termOutput = TextView(this).apply {
             typeface = Typeface.MONOSPACE
@@ -772,6 +780,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun glassCard(fillHex: String, strokeHex: String, radiusDp: Int = 20) = GradientDrawable().apply {
+        setColor(Color.parseColor(fillHex))
+        setStroke(dp(1), Color.parseColor(strokeHex))
+        cornerRadius = dp(radiusDp).toFloat()
+    }
+
+    private fun glassPill(fillHex: String, strokeHex: String) = GradientDrawable().apply {
+        setColor(Color.parseColor(fillHex))
+        setStroke(dp(1), Color.parseColor(strokeHex))
+        cornerRadius = dp(999).toFloat()
+    }
+
     private fun label(txt: String, colorHex: String = "#F4F4F5", sizeSp: Float = 14f) = TextView(this).apply {
         text = txt
         textSize = sizeSp
@@ -781,21 +801,23 @@ class MainActivity : AppCompatActivity() {
     private fun editField(hintText: String) = EditText(this).apply {
         hint = hintText
         setTextColor(Color.WHITE)
-        setHintTextColor(Color.parseColor("#71717A"))
-        setBackgroundColor(Color.parseColor("#1E1E22"))
-        setPadding(dp(12), dp(10), dp(12), dp(10))
+        setHintTextColor(Color.parseColor("#88A1A1AA"))
+        background = glassCard("#16FFFFFF", "#2CFFFFFF", 16)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
     }
 
     private fun primaryButton(title: String, onClick: () -> Unit) = MaterialButton(this).apply {
         text = title
-        setBackgroundColor(Color.parseColor("#FFD60A"))
+        backgroundTintList = null
+        background = glassPill("#FFD60A", "#88FFFFFF")
         setTextColor(Color.parseColor("#111111"))
         setOnClickListener { onClick() }
     }
 
     private fun actionButton(title: String, onClick: () -> Unit) = MaterialButton(this).apply {
         text = title
-        setBackgroundColor(Color.parseColor("#27272A"))
+        backgroundTintList = null
+        background = glassPill("#20FFFFFF", "#33FFFFFF")
         setTextColor(Color.parseColor("#F4F4F5"))
         setOnClickListener { onClick() }
     }
