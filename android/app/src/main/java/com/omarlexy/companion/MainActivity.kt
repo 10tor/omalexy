@@ -78,7 +78,43 @@ class MainActivity : AppCompatActivity() {
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { res ->
         val raw = res.contents ?: return@registerForActivityResult
-        handlePairUri(Uri.parse(raw))
+        handleScannedText(raw)
+    }
+
+    private val cameraPermForQrLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            launchQrScanner()
+        } else {
+            Toast.makeText(this, "Camera permission is needed to scan the QR code", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun launchQrScanner() {
+        val opts = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Scan the LEFT 'Pair Device QR' on Omarlexy")
+            setOrientationLocked(false)
+            setBeepEnabled(true)
+            setCameraId(0)
+        }
+        qrLauncher.launch(opts)
+    }
+
+    private fun handleScannedText(raw: String) {
+        val uri = Uri.parse(raw.trim())
+        if (uri.scheme == "omarlexy" && uri.host == "pair") {
+            handlePairUri(uri)
+            return
+        }
+        if ((uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrEmpty()) {
+            ipInput.setText(uri.host)
+            portInput.setText("45921")
+            codeInput.requestFocus()
+            LinkState.statusText.value = "Scanned laptop IP (${uri.host}). Now scan the LEFT Pair QR or enter the 6-digit code."
+            Toast.makeText(this, "Filled IP ${uri.host} — enter the 6-digit code or scan the left Pair QR", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "Unrecognized QR code: $raw", Toast.LENGTH_SHORT).show()
     }
 
     private val pickFilesLauncher = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -368,12 +404,11 @@ class MainActivity : AppCompatActivity() {
         col.addView(linkStatusCard)
 
         val qrBtn = primaryButton("Scan Pairing QR on Laptop") {
-            val opts = ScanOptions().apply {
-                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                setPrompt("Scan Omarlexy QR on your Omarchy laptop")
-                setBeepEnabled(false)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                launchQrScanner()
+            } else {
+                cameraPermForQrLauncher.launch(Manifest.permission.CAMERA)
             }
-            qrLauncher.launch(opts)
         }
         col.addView(qrBtn)
 

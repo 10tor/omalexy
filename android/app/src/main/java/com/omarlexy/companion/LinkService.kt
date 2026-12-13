@@ -24,6 +24,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -42,8 +43,10 @@ import java.io.File
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -232,32 +235,65 @@ class LinkService : Service() {
     }
 
     fun discoverOnLan() {
+        LinkState.statusText.value = "Scanning Wi-Fi for Omarchy laptops..."
         Thread {
+            val seen = HashSet<String>()
             val found = ArrayList<DiscoveredHost>()
+            val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lock = wifiMgr?.createMulticastLock("omarlexy_discover")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
             try {
                 DatagramSocket().use { udp ->
                     udp.broadcast = true
-                    udp.soTimeout = 1200
+                    udp.soTimeout = 1500
                     val msg = "OMARLEXY_DISCOVER".toByteArray()
-                    udp.send(DatagramPacket(msg, msg.size, InetAddress.getByName("255.255.255.255"), 45920))
+
+                    val targets = LinkedHashSet<InetAddress>()
+                    targets.add(InetAddress.getByName("255.255.255.255"))
+                    try {
+                        val ifaces = NetworkInterface.getNetworkInterfaces()
+                        while (ifaces.hasMoreElements()) {
+                            val iface = ifaces.nextElement()
+                            if (!iface.isUp || iface.isLoopback) continue
+                            for (ia in iface.interfaceAddresses) {
+                                val bcast = ia.broadcast
+                                if (bcast is Inet4Address) targets.add(bcast)
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+
+                    for (addr in targets) {
+                        try {
+                            udp.send(DatagramPacket(msg, msg.size, addr, 45920))
+                        } catch (_: Exception) {
+                        }
+                    }
+
                     val buf = ByteArray(4096)
-                    val deadline = System.currentTimeMillis() + 1200
+                    val deadline = System.currentTimeMillis() + 1600
                     while (System.currentTimeMillis() < deadline) {
                         try {
                             val pkt = DatagramPacket(buf, buf.size)
                             udp.receive(pkt)
                             val json = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
                             if (json.optString("type") == "omarlexy.beacon") {
-                                found.add(
-                                    DiscoveredHost(
-                                        host = json.optString("host", "Omarchy"),
-                                        ip = json.optString("ip", pkt.address.hostAddress ?: ""),
-                                        tlsPort = json.optInt("tlsPort", 45921),
-                                        httpPort = json.optInt("httpPort", 45922),
-                                        fingerprint = json.optString("fingerprint", ""),
-                                        user = json.optString("user", "")
+                                val ip = json.optString("ip", pkt.address.hostAddress ?: "")
+                                val port = json.optInt("tlsPort", 45921)
+                                if (seen.add("$ip:$port")) {
+                                    found.add(
+                                        DiscoveredHost(
+                                            host = json.optString("host", "Omarchy"),
+                                            ip = ip,
+                                            tlsPort = port,
+                                            httpPort = json.optInt("httpPort", 45922),
+                                            fingerprint = json.optString("fingerprint", ""),
+                                            user = json.optString("user", "")
+                                        )
                                     )
-                                )
+                                }
                             }
                         } catch (_: Exception) {
                             break
@@ -265,8 +301,18 @@ class LinkService : Service() {
                     }
                 }
             } catch (_: Exception) {
+            } finally {
+                try {
+                    lock?.release()
+                } catch (_: Exception) {
+                }
             }
             LinkState.discoveredHosts.value = found
+            LinkState.statusText.value = if (found.isEmpty()) {
+                "No laptops answered on Wi-Fi (port 45920/udp) — enter IP & code or scan QR"
+            } else {
+                "Found ${found.size} Omarchy laptop(s) on Wi-Fi"
+            }
         }.start()
     }
 

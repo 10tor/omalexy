@@ -306,15 +306,17 @@ ApplicationWindow {
 
                                         Rectangle {
                                             Layout.alignment: Qt.AlignHCenter
-                                            Layout.preferredWidth: 176
-                                            Layout.preferredHeight: 176
+                                            Layout.preferredWidth: 196
+                                            Layout.preferredHeight: 196
                                             radius: Math.min(4, theme.radius)
                                             color: "white"
 
                                             Image {
                                                 anchors.fill: parent
-                                                anchors.margins: 6
+                                                anchors.margins: 4
                                                 source: backend.pairQrSource
+                                                sourceSize.width: 440
+                                                sourceSize.height: 440
                                                 fillMode: Image.PreserveAspectFit
                                                 smooth: false
                                             }
@@ -367,15 +369,17 @@ ApplicationWindow {
 
                                         Rectangle {
                                             Layout.alignment: Qt.AlignHCenter
-                                            Layout.preferredWidth: 176
-                                            Layout.preferredHeight: 176
+                                            Layout.preferredWidth: 196
+                                            Layout.preferredHeight: 196
                                             radius: Math.min(4, theme.radius)
                                             color: "white"
 
                                             Image {
                                                 anchors.fill: parent
-                                                anchors.margins: 6
+                                                anchors.margins: 4
                                                 source: backend.apkQrSource
+                                                sourceSize.width: 440
+                                                sourceSize.height: 440
                                                 fillMode: Image.PreserveAspectFit
                                                 smooth: false
                                             }

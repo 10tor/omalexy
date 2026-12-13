@@ -35,7 +35,7 @@ QImage QrProvider::requestImage(const QString &id, QSize *size, const QSize &req
         return blank;
     }
 
-    const int margin = 2;
+    const int margin = 4;
     const int modules = qr->width + margin * 2;
     QImage img(modules, modules, QImage::Format_ARGB32);
     img.fill(Qt::white);
@@ -48,7 +48,11 @@ QImage QrProvider::requestImage(const QString &id, QSize *size, const QSize &req
     }
     QRcode_free(qr);
 
-    QImage scaled = img.scaled(side, side, Qt::KeepAspectRatio, Qt::FastTransformation);
+    // Exact integer scaling keeps every QR module uniform for phone cameras.
+    const int target = qMax(side, 440);
+    const int scale = qMax(1, target / modules);
+    QImage scaled = img.scaled(modules * scale, modules * scale,
+                               Qt::KeepAspectRatio, Qt::FastTransformation);
     if (size)
         *size = scaled.size();
     return scaled;
