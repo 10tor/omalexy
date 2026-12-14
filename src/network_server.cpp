@@ -1327,11 +1327,16 @@ void NetworkServer::writePhoneUnlockStateFile() {
         return;
     const QString dirPath = QDir::homePath() + QStringLiteral("/.local/state/omarlexy");
     QDir().mkpath(dirPath);
-    const bool ready = m_activeClient && m_activeClient->paired && m_activeClient->biometricReady;
+    const bool connected = m_activeClient != nullptr && m_activeClient->paired;
+    const bool ready = connected && m_activeClient->biometricReady;
+    QString devName = connected ? m_activeClient->deviceName : QString();
+    if (devName.isEmpty() && !m_pairedDevices.isEmpty())
+        devName = m_pairedDevices.first().toMap().value("deviceName").toString();
     const QJsonObject obj{
-        {"connected", m_activeClient != nullptr && m_activeClient->paired},
+        {"connected", connected},
+        {"hasPairedPhone", !m_pairedDevices.isEmpty()},
         {"biometricReady", ready},
-        {"deviceName", m_activeClient ? m_activeClient->deviceName : QString()},
+        {"deviceName", devName},
         {"host", m_hostname},
     };
     QSaveFile f(dirPath + QStringLiteral("/phone-unlock.json"));
