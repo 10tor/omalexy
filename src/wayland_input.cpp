@@ -53,6 +53,13 @@ uint32_t buttonCode(const QString &name) {
     return BTN_LEFT;
 }
 
+QString cachedWtypePath() {
+    static QString cached;
+    if (cached.isEmpty())
+        cached = QStandardPaths::findExecutable("wtype");
+    return cached;
+}
+
 QString mapWtypeKey(const QString &keyName) {
     static const QHash<QString, QString> kKeys = {
         {"enter", "Return"},
@@ -247,7 +254,7 @@ void WaylandInput::scroll(double dx, double dy) {
 void WaylandInput::sendText(const QString &text) {
     if (text.isEmpty())
         return;
-    const QString wtype = QStandardPaths::findExecutable("wtype");
+    const QString &wtype = cachedWtypePath();
     if (wtype.isEmpty())
         return;
     auto *proc = new QProcess(this);
@@ -265,7 +272,7 @@ void WaylandInput::sendText(const QString &text) {
 }
 
 void WaylandInput::sendKey(const QString &keyName, const QStringList &modifiers) {
-    const QString wtype = QStandardPaths::findExecutable("wtype");
+    const QString &wtype = cachedWtypePath();
     if (wtype.isEmpty() || keyName.isEmpty())
         return;
 

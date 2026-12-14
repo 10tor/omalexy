@@ -91,6 +91,17 @@ NetworkServer::NetworkServer(const Config &config,
             }
         });
     }
+
+    if (m_bridge) {
+        connect(m_bridge, &DesktopBridge::laptopNotificationReceived, this, [this](const QVariantMap &notif) {
+            if (!m_activeClient || !m_activeClient->socket || !m_activeClient->paired)
+                return;
+            QJsonObject pkt = QJsonObject::fromVariantMap(notif);
+            pkt.insert("type", "laptop.notification");
+            sendJson(m_activeClient->socket, pkt);
+        });
+    }
+    writePhoneUnlockStateFile();
 }
 
 NetworkServer::~NetworkServer() {
@@ -201,6 +212,7 @@ void NetworkServer::stop() {
         delete t;
     }
     m_incomingTransfers.clear();
+    writePhoneUnlockStateFile();
 }
 
 quint16 NetworkServer::tlsPort() const {
@@ -396,7 +408,8 @@ void NetworkServer::onTlsPendingConnection() {
             continue;
         socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         socket->setSocketOption(QAbstractSocket::KeepAliveOption, 1);
-        auto *state = new ClientState{socket, {}, false, {}, {}, {}, {}, {}};
+        auto *state = new ClientState{};
+        state->socket = socket;
         m_clients.insert(socket, state);
 
         connect(socket, &QIODevice::readyRead, this, [this, socket]() { onClientReadyRead(socket); });
@@ -442,6 +455,7 @@ void NetworkServer::onClientDisconnected(QSslSocket *socket) {
                 m_bridge->stopLiveScreen();
                 m_bridge->stopCallRing();
             }
+            writePhoneUnlockStateFile();
         }
         const QString name = client->deviceName;
         delete client;
@@ -509,6 +523,7 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
             m_activeClient->socket->disconnectFromHost();
 
         client->paired = true;
+        client->biometricReady = obj.value("biometricEnrolled").toBool(false);
         client->deviceId = deviceId;
         client->deviceName = deviceName;
         client->deviceModel = model;
@@ -523,6 +538,7 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
             {"laptopLocked", m_bridge ? m_bridge->isScreenLocked() : false},
         });
         sendThemePalette(client->socket);
+        writePhoneUnlockStateFile();
         emit connectionChanged();
         emit activityLogged(tr("Connected to %1 (%2)").arg(deviceName, model), false);
         return;
@@ -591,6 +607,10 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
     }
 
     if (type == QLatin1String("telemetry")) {
+        if (obj.contains("biometricEnrolled")) {
+            client->biometricReady = obj.value("biometricEnrolled").toBool(false);
+            writePhoneUnlockStateFile();
+        }
         emit phoneTelemetryUpdated(obj.toVariantMap());
         return;
     }
@@ -1098,6 +1118,12 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         resp.insert("type", "system.stats");
         resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
         sendJson(client->socket, resp);
+    } else if (type == QLatin1String("system.window_move")) {
+        m_bridge->moveWindowToWorkspace(obj.value("address").toString(), obj.value("workspaceId").toInt(1));
+        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
+        resp.insert("type", "system.stats");
+        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
+        sendJson(client->socket, resp);
     } else if (type == QLatin1String("system.window_action")) {
         const QString targetAddr = obj.value("address").toString();
         if (!targetAddr.isEmpty())
@@ -1283,6 +1309,36 @@ void NetworkServer::sendCallAction(const QString &action) {
     if (m_bridge && (act == QLatin1String("answer") || act == QLatin1String("decline") || act == QLatin1String("end")))
         m_bridge->stopCallRing();
     sendJsonToActive(QJsonObject{{"type", "call.action"}, {"action", act}});
+}
+
+bool NetworkServer::requestPhoneBiometricUnlock() {
+    if (!m_activeClient || !m_activeClient->socket || !m_activeClient->paired)
+        return false;
+    sendJson(m_activeClient->socket, QJsonObject{
+        {"type", "auth.biometric_prompt"},
+        {"host", m_hostname},
+    });
+    m_activeClient->socket->flush();
+    return true;
+}
+
+void NetworkServer::writePhoneUnlockStateFile() {
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+        return;
+    const QString dirPath = QDir::homePath() + QStringLiteral("/.local/state/omarlexy");
+    QDir().mkpath(dirPath);
+    const bool ready = m_activeClient && m_activeClient->paired && m_activeClient->biometricReady;
+    const QJsonObject obj{
+        {"connected", m_activeClient != nullptr && m_activeClient->paired},
+        {"biometricReady", ready},
+        {"deviceName", m_activeClient ? m_activeClient->deviceName : QString()},
+        {"host", m_hostname},
+    };
+    QSaveFile f(dirPath + QStringLiteral("/phone-unlock.json"));
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        f.commit();
+    }
 }
 
 bool NetworkServer::isWebTokenValid(const QString &token) const {

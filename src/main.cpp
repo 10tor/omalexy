@@ -29,9 +29,12 @@ QString instanceServerName() {
 
 int main(int argc, char *argv[]) {
     bool daemonMode = false;
+    bool requestPhoneUnlock = false;
     for (int i = 1; i < argc; ++i) {
         if (qstrcmp(argv[i], "--daemon") == 0)
             daemonMode = true;
+        else if (qstrcmp(argv[i], "--request-phone-unlock") == 0)
+            requestPhoneUnlock = true;
     }
 
     QGuiApplication app(argc, argv);
@@ -39,6 +42,19 @@ int main(int argc, char *argv[]) {
     app.setApplicationVersion("0.1.0");
     app.setDesktopFileName("omarlexy");
     app.setWindowIcon(QIcon::fromTheme("omarlexy", QIcon(":/omarlexy.svg")));
+
+    if (requestPhoneUnlock) {
+        QLocalSocket reqSock;
+        reqSock.connectToServer(instanceServerName());
+        if (reqSock.waitForConnected(400)) {
+            reqSock.write("request_phone_unlock\n");
+            reqSock.flush();
+            reqSock.waitForReadyRead(600);
+            reqSock.disconnectFromServer();
+            return 0;
+        }
+        return 1;
+    }
 
     if (daemonMode)
         app.setQuitOnLastWindowClosed(false);
@@ -112,7 +128,12 @@ int main(int argc, char *argv[]) {
                 while (QLocalSocket *conn = instanceServer.nextPendingConnection()) {
                     QObject::connect(conn, &QLocalSocket::readyRead, &app, [conn, daemonMode, &mainWindow, &backend, &app]() {
                         const QByteArray cmd = conn->readAll().trimmed();
-                        if (cmd == "yield_or_raise") {
+                        if (cmd == "request_phone_unlock") {
+                            const bool ok = backend.server()->requestPhoneBiometricUnlock();
+                            conn->write(ok ? "sent\n" : "none\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd == "yield_or_raise") {
                             if (daemonMode) {
                                 conn->write("yielding\n");
                                 conn->flush();

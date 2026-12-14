@@ -803,6 +803,19 @@ private slots:
         });
         QTRY_COMPARE(backend.incomingCallState(), QString(""));
         QCOMPARE(backend.incomingCallText(), QString(""));
+
+        // 3. Phone fingerprint prompt request over TLS
+        QVERIFY(backend.server()->requestPhoneBiometricUnlock());
+        QString gotBioType;
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            pump();
+            while (!msgs.isEmpty()) {
+                const QJsonObject m = msgs.takeFirst();
+                if (m.value("type").toString() == QLatin1String("auth.biometric_prompt"))
+                    gotBioType = m.value("type").toString();
+            }
+            return gotBioType == QLatin1String("auth.biometric_prompt");
+        })(), 3000);
     }
 };
 

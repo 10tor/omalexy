@@ -71,7 +71,10 @@ class LinkService : Service() {
         @Volatile
         var instance: LinkService? = null
         private const val CHANNEL_ID = "omarlexy_link"
+        private const val CHANNEL_LAPTOP_ID = "omarlexy_laptop_notifs"
+        private const val CHANNEL_BIO_ID = "omarlexy_bio_unlock"
         private const val NOTIF_ID = 1001
+        private const val BIO_NOTIF_ID = 1002
         private const val PREFS_NAME = "omarlexy_prefs"
 
         const val ACTION_CONNECT = "com.omarlexy.companion.CONNECT"
@@ -80,6 +83,7 @@ class LinkService : Service() {
         const val EXTRA_PORT = "port"
         const val EXTRA_CODE = "code"
         const val EXTRA_FP = "fp"
+        const val EXTRA_TRIGGER_BIO = "trigger_bio_unlock"
     }
 
     private val txExecutor = Executors.newSingleThreadExecutor()
@@ -237,7 +241,29 @@ class LinkService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, "Omarlexy Link", NotificationManager.IMPORTANCE_LOW)
             )
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_LAPTOP_ID, "Laptop Notifications", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_BIO_ID, "Laptop Fingerprint Unlock", NotificationManager.IMPORTANCE_HIGH)
+            )
         }
+    }
+
+    private fun isBiometricEnrolledForHost(hostHint: String = "", fpHint: String = ""): Boolean {
+        val key = fpHint.ifBlank {
+            LinkState.pairedFingerprint.value.ifBlank {
+                hostHint.ifBlank { LinkState.pairedHostName.value.ifBlank { "default" } }
+            }
+        }
+        return BiometricAuthHelper.isAvailable(this) && BiometricAuthHelper.isEnrolledForHost(this, key)
+    }
+
+    fun notifyBiometricEnrolledChanged() {
+        if (!LinkState.connected.value) return
+        val pkt = PhoneHelpers.readTelemetry(this)
+            .put("biometricEnrolled", isBiometricEnrolledForHost())
+        sendPacket(pkt)
     }
 
     private fun buildNotification(text: String): Notification {
@@ -648,6 +674,7 @@ class LinkService : Service() {
                     .put("deviceId", deviceId())
                     .put("deviceName", friendlyDeviceName())
                     .put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
+                    .put("biometricEnrolled", isBiometricEnrolledForHost("", expectedFingerprint))
                 if (code.isNotEmpty()) req.put("code", code)
                 if (existingToken.isNotEmpty()) req.put("deviceToken", existingToken)
 
@@ -831,7 +858,10 @@ class LinkService : Service() {
                     LinkState.laptopLocked.value = obj.optBoolean("laptopLocked", false)
                     LinkState.statusText.value = "Connected to $host"
                     updateNotification("Connected to $host")
-                    sendPacket(PhoneHelpers.readTelemetry(this))
+                    sendPacket(
+                        PhoneHelpers.readTelemetry(this)
+                            .put("biometricEnrolled", isBiometricEnrolledForHost(host, fingerprint))
+                    )
                 } else {
                     clearSavedTokenFor(ip, fingerprint)
                     LinkState.statusText.value = obj.optString("error", "Pairing failed — scan Pair QR once")
@@ -981,6 +1011,54 @@ class LinkService : Service() {
                 if (url.startsWith("http://") || url.startsWith("https://")) {
                     val i = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     startActivity(i)
+                }
+            }
+            "auth.biometric_prompt" -> {
+                val host = obj.optString("host", LinkState.pairedHostName.value.ifBlank { "Omarchy" })
+                LinkState.laptopLocked.value = true
+                LinkState.biometricUnlockPromptSeq.value = System.currentTimeMillis()
+                val unlockIntent = Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra(EXTRA_TRIGGER_BIO, true)
+                }
+                val pi = PendingIntent.getActivity(
+                    this, 2002, unlockIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = NotificationCompat.Builder(this, CHANNEL_BIO_ID)
+                    .setSmallIcon(R.drawable.ic_omarlexy)
+                    .setContentTitle("Unlock $host Laptop")
+                    .setContentText("Tap to scan fingerprint and unlock your laptop screen")
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
+                try {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm.notify(BIO_NOTIF_ID, notif)
+                } catch (_: Exception) {
+                }
+            }
+            "laptop.notification" -> {
+                val app = obj.optString("app", "Omarchy")
+                val title = obj.optString("title", "").ifBlank { app }
+                val body = obj.optString("body", "")
+                val key = obj.optString("key", "${app}:${title}:${System.currentTimeMillis()}")
+                val openPi = PendingIntent.getActivity(
+                    this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = NotificationCompat.Builder(this, CHANNEL_LAPTOP_ID)
+                    .setSmallIcon(R.drawable.ic_omarlexy)
+                    .setContentTitle(if (title == app) app else "$app · $title")
+                    .setContentText(body.ifBlank { title })
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(body.ifBlank { title }))
+                    .setAutoCancel(true)
+                    .setContentIntent(openPi)
+                    .build()
+                try {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    val nid = 3000 + ((key.hashCode() and 0x7FFFFFFF) % 4000)
+                    nm.notify(nid, notif)
+                } catch (_: Exception) {
                 }
             }
             "find.phone" -> {

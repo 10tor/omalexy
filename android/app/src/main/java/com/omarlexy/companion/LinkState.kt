@@ -70,6 +70,7 @@ object LinkState {
     val omarchyMenuError = MutableStateFlow("")
 
     val ringingAlarm = MutableStateFlow(false)
+    val biometricUnlockPromptSeq = MutableStateFlow(0L)
 
     private val terminalBuilder = StringBuilder()
     private val omarchyTermBuilder = StringBuilder()

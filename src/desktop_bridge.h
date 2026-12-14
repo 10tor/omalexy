@@ -1,8 +1,10 @@
 #pragma once
 
 #include <QByteArray>
+#include <QFileSystemWatcher>
 #include <QObject>
 #include <QProcess>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 #include <QVariantList>
@@ -58,6 +60,8 @@ public:
     void seekMediaTo(qint64 positionMs);
     void switchWorkspace(int workspaceId);
     void focusWindow(const QString &address);
+    void moveWindowToWorkspace(const QString &address, int workspaceId);
+    QString windowBusyReason(const QString &address) const;
     void windowAction(const QString &action);
     void quickToggle(const QString &toggleId);
     void lockScreen();
@@ -105,11 +109,13 @@ signals:
     void liveScreenChanged();
     void customCommandsChanged();
     void mediaChanged();
+    void laptopNotificationReceived(const QVariantMap &notif);
     void statusMessage(const QString &msg, bool isError);
 
 private slots:
     void onClipboardChanged();
     void captureNextScreenFrame();
+    void checkDesktopNotifications();
 
 private:
     struct OmarchyMenuItem {
@@ -147,10 +153,14 @@ private:
 
     QString ensureChimeWavPath() const;
     void playRingChimeOnce();
+    void scanNotificationsDirectory(bool emitNew);
 
     QTimer m_screenTimer;
     QTimer m_callRingTimer;
     QProcess *m_callRingProc = nullptr;
+    QFileSystemWatcher m_notifWatcher;
+    QSet<QString> m_seenDesktopNotifKeys;
+    QHash<QString, QString> m_cachedWindowBusy;
     bool m_screenCaptureBusy = false;
     QProcess *m_screenProc = nullptr;
     QString m_screenMonitor;

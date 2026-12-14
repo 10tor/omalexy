@@ -159,6 +159,23 @@ DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
     m_callRingTimer.setInterval(1800);
     connect(&m_callRingTimer, &QTimer::timeout, this, &DesktopBridge::playRingChimeOnce);
 
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")) {
+        const QString notifDir = QDir::homePath() + QStringLiteral("/.local/state/omarchy/notifications");
+        if (QDir(notifDir).exists()) {
+            scanNotificationsDirectory(false);
+            m_notifWatcher.addPath(notifDir);
+            for (const char *f : {"live.json", "history.json"}) {
+                const QString fp = notifDir + QLatin1Char('/') + QLatin1String(f);
+                if (QFileInfo::exists(fp))
+                    m_notifWatcher.addPath(fp);
+            }
+            connect(&m_notifWatcher, &QFileSystemWatcher::directoryChanged,
+                    this, &DesktopBridge::checkDesktopNotifications);
+            connect(&m_notifWatcher, &QFileSystemWatcher::fileChanged,
+                    this, &DesktopBridge::checkDesktopNotifications);
+        }
+    }
+
     if (QClipboard *cb = QGuiApplication::clipboard()) {
         m_lastClipboardText = cb->text();
         connect(cb, &QClipboard::dataChanged, this, &DesktopBridge::onClipboardChanged);
@@ -250,6 +267,58 @@ void DesktopBridge::onClipboardChanged() {
         return;
     m_lastClipboardText = text;
     emit clipboardChangedByUser(text);
+}
+
+void DesktopBridge::checkDesktopNotifications() {
+    const QString notifDir = QDir::homePath() + QStringLiteral("/.local/state/omarchy/notifications");
+    for (const char *f : {"live.json", "history.json"}) {
+        const QString fp = notifDir + QLatin1Char('/') + QLatin1String(f);
+        if (QFileInfo::exists(fp) && !m_notifWatcher.files().contains(fp))
+            m_notifWatcher.addPath(fp);
+    }
+    scanNotificationsDirectory(true);
+}
+
+void DesktopBridge::scanNotificationsDirectory(bool emitNew) {
+    const QString notifDir = QDir::homePath() + QStringLiteral("/.local/state/omarchy/notifications");
+    const qint64 nowSec = QDateTime::currentSecsSinceEpoch();
+    for (const char *fname : {"live.json", "history.json"}) {
+        QFile f(notifDir + QLatin1Char('/') + QLatin1String(fname));
+        if (!f.open(QIODevice::ReadOnly))
+            continue;
+        const QJsonArray arr = QJsonDocument::fromJson(f.readAll()).array();
+        for (const QJsonValue &v : arr) {
+            const QJsonObject o = v.toObject();
+            const QString key = o.value("key").toString();
+            if (key.isEmpty() || m_seenDesktopNotifKeys.contains(key))
+                continue;
+            m_seenDesktopNotifKeys.insert(key);
+            if (!emitNew)
+                continue;
+
+            const QString app = o.value("app").toString();
+            if (app.startsWith(QLatin1String("Omarlexy"), Qt::CaseInsensitive))
+                continue;
+            const double ts = o.value("ts").toDouble(0.0);
+            if (ts > 0.0 && (nowSec - static_cast<qint64>(ts)) > 20)
+                continue;
+            const QString title = o.value("summary").toString();
+            const QString body = o.value("body").toString();
+            if (title.isEmpty() && body.isEmpty())
+                continue;
+            emit laptopNotificationReceived(QVariantMap{
+                {"key", key},
+                {"app", app.isEmpty() ? QStringLiteral("Omarchy") : app},
+                {"title", title},
+                {"body", body},
+            });
+        }
+    }
+    if (m_seenDesktopNotifKeys.size() > 600) {
+        auto it = m_seenDesktopNotifKeys.begin();
+        for (int i = 0; i < 200 && it != m_seenDesktopNotifKeys.end(); ++i)
+            it = m_seenDesktopNotifKeys.erase(it);
+    }
 }
 
 void DesktopBridge::showDesktopNotification(const QString &appName, const QString &title, const QString &body) {
@@ -534,6 +603,73 @@ void waitAllConcurrent(const QList<QProcess *> &procs, int budgetMs) {
     }
 }
 
+QString cachedExecutable(const QString &name) {
+    static QHash<QString, QString> cache;
+    auto it = cache.constFind(name);
+    if (it != cache.constEnd())
+        return it.value();
+    const QString found = QStandardPaths::findExecutable(name);
+    if (!found.isEmpty())
+        cache.insert(name, found);
+    return found;
+}
+
+struct ProcNode {
+    qint64 pid = 0;
+    QString comm;
+};
+
+QHash<qint64, QList<ProcNode>> readProcChildrenMap() {
+    QHash<qint64, QList<ProcNode>> childrenOf;
+    QDir procDir("/proc");
+    for (const QString &entry : procDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool ok = false;
+        const qint64 pid = entry.toLongLong(&ok);
+        if (!ok || pid <= 1)
+            continue;
+        QFile f(QStringLiteral("/proc/%1/stat").arg(pid));
+        if (!f.open(QIODevice::ReadOnly))
+            continue;
+        const QString raw = QString::fromLatin1(f.readAll());
+        const int openP = raw.indexOf(QLatin1Char('('));
+        const int closeP = raw.lastIndexOf(QLatin1Char(')'));
+        if (openP < 0 || closeP <= openP + 1)
+            continue;
+        const QString comm = raw.mid(openP + 1, closeP - openP - 1);
+        const QString rest = raw.mid(closeP + 2);
+        const qint64 ppid = rest.section(QLatin1Char(' '), 1, 1).toLongLong();
+        if (ppid > 0)
+            childrenOf[ppid].append({pid, comm});
+    }
+    return childrenOf;
+}
+
+QString findActiveChildReason(qint64 rootPid, const QHash<qint64, QList<ProcNode>> &childrenOf) {
+    if (rootPid <= 1)
+        return QString();
+    static const QSet<QString> kIdleShells = {
+        "sh", "bash", "zsh", "fish", "dash", "ksh", "ash", "nu", "elvish", "starship", "tmux"
+    };
+    QList<qint64> queue{rootPid};
+    QSet<qint64> visited{rootPid};
+    int hops = 0;
+    while (!queue.isEmpty() && hops < 64) {
+        const qint64 cur = queue.takeFirst();
+        ++hops;
+        const auto kids = childrenOf.value(cur);
+        for (const ProcNode &k : kids) {
+            if (visited.contains(k.pid))
+                continue;
+            visited.insert(k.pid);
+            const QString lower = k.comm.toLower();
+            if (!kIdleShells.contains(lower))
+                return QStringLiteral("Active process: %1").arg(k.comm);
+            queue.append(k.pid);
+        }
+    }
+    return QString();
+}
+
 } // namespace
 
 QVariantMap DesktopBridge::readSystemStats() {
@@ -796,12 +932,18 @@ QVariantMap DesktopBridge::readSystemStats() {
 
         if (jsonBlocks.size() >= 4) {
             const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[3].toUtf8()).array();
+            const QHash<qint64, QList<ProcNode>> procKids = readProcChildrenMap();
+            const QVariantMap mediaNow = readMediaState();
+            const bool mediaPlayingNow = mediaNow.value("status").toString().compare(QLatin1String("Playing"), Qt::CaseInsensitive) == 0;
+            const QString mediaTitleNow = mediaNow.value("title").toString();
+
             struct ClientItem {
                 int wsId;
                 int history;
                 QVariantMap map;
             };
             QList<ClientItem> items;
+            m_cachedWindowBusy.clear();
             for (const QJsonValue &v : arr) {
                 const QJsonObject o = v.toObject();
                 const QString addr = o.value("address").toString();
@@ -811,13 +953,39 @@ QVariantMap DesktopBridge::readSystemStats() {
                 const int wsId = o.value("workspace").toObject().value("id").toInt();
                 if (wsId <= 0)
                     continue;
+                const QString appCls = o.value("class").toString();
+                const qint64 pid = static_cast<qint64>(o.value("pid").toDouble(0));
+                const bool isTerminal = appCls == QLatin1String("org.omarchy.agent")
+                    || appCls.contains(QLatin1String("foot"), Qt::CaseInsensitive)
+                    || appCls.contains(QLatin1String("kitty"), Qt::CaseInsensitive)
+                    || appCls.contains(QLatin1String("alacritty"), Qt::CaseInsensitive)
+                    || appCls.contains(QLatin1String("ghostty"), Qt::CaseInsensitive)
+                    || appCls.contains(QLatin1String("wezterm"), Qt::CaseInsensitive);
+
+                QString busyReason;
+                if (isTerminal) {
+                    busyReason = findActiveChildReason(pid, procKids);
+                } else if (mediaPlayingNow && !mediaTitleNow.isEmpty()
+                           && title.contains(mediaTitleNow, Qt::CaseInsensitive)) {
+                    busyReason = QStringLiteral("Playing media: %1").arg(mediaTitleNow);
+                } else if (title.contains(QLatin1String("unsaved"), Qt::CaseInsensitive)
+                           || title.startsWith(QLatin1String("*"))
+                           || title.contains(QLatin1String("● "))) {
+                    busyReason = QStringLiteral("Unsaved changes");
+                }
+                const bool busy = !busyReason.isEmpty();
+                if (busy)
+                    m_cachedWindowBusy.insert(addr, busyReason);
+
                 items.append({wsId, o.value("focusHistoryID").toInt(999), QVariantMap{
                     {"address", addr},
                     {"title", title},
-                    {"appClass", o.value("class").toString()},
+                    {"appClass", appCls},
                     {"workspaceId", wsId},
                     {"slot", toSlot(wsId)},
                     {"active", !activeAddr.isEmpty() && addr == activeAddr},
+                    {"busy", busy},
+                    {"busyReason", busyReason},
                 }});
             }
             std::sort(items.begin(), items.end(), [](const ClientItem &a, const ClientItem &b) {
@@ -967,7 +1135,7 @@ void DesktopBridge::seekMediaTo(qint64 positionMs) {
 namespace {
 
 bool runHyprDispatch(const QString &luaExpr, const QStringList &classicArgs) {
-    const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
+    const QString hyprctl = cachedExecutable("hyprctl");
     if (hyprctl.isEmpty())
         return false;
 
@@ -1002,6 +1170,27 @@ void DesktopBridge::focusWindow(const QString &address) {
     const QString prefixed = clean.startsWith(QLatin1String("address:")) ? clean : QStringLiteral("address:%1").arg(clean);
     runHyprDispatch(QStringLiteral("hl.dsp.focus({ window = \"%1\" })").arg(prefixed),
                     {"focuswindow", prefixed});
+}
+
+void DesktopBridge::moveWindowToWorkspace(const QString &address, int workspaceId) {
+    if (workspaceId < 1 || workspaceId > 99)
+        return;
+    const QString clean = address.trimmed();
+    if (clean.isEmpty()) {
+        runHyprDispatch(QStringLiteral("hl.dsp.window.move({ workspace = \"%1\", follow = true })").arg(workspaceId),
+                        {"movetoworkspace", QString::number(workspaceId)});
+        return;
+    }
+    const QString prefixed = clean.startsWith(QLatin1String("address:")) ? clean : QStringLiteral("address:%1").arg(clean);
+    runHyprDispatch(
+        QStringLiteral("hl.dsp.window.move({ workspace = \"%1\", follow = true, window = \"%2\" })")
+            .arg(workspaceId)
+            .arg(prefixed),
+        {"movetoworkspace", QStringLiteral("%1,%2").arg(workspaceId).arg(prefixed)});
+}
+
+QString DesktopBridge::windowBusyReason(const QString &address) const {
+    return m_cachedWindowBusy.value(address.trimmed());
 }
 
 void DesktopBridge::windowAction(const QString &action) {

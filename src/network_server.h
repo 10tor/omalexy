@@ -92,6 +92,7 @@ public:
     void requestSmsMessages(const QString &threadId);
     void sendSms(const QString &address, const QString &body);
     void togglePhoneCameraStream(bool start, const QString &facing);
+    bool requestPhoneBiometricUnlock();
 
     // Expose packet dispatch for unit tests over real TLS or direct injection.
     void sendJsonToActive(const QJsonObject &obj);
@@ -124,6 +125,7 @@ private:
         QSslSocket *socket = nullptr;
         QByteArray rxBuffer;
         bool paired = false;
+        bool biometricReady = false;
         QString deviceId;
         QString deviceName;
         QString deviceModel;
@@ -165,6 +167,7 @@ private:
 
     void sendJson(QSslSocket *socket, const QJsonObject &obj);
     void sendThemePalette(QSslSocket *socket);
+    void writePhoneUnlockStateFile();
     void handlePacket(ClientState *client, const QJsonObject &obj);
     void handlePrivilegedPacket(ClientState *client, const QString &type, const QJsonObject &obj);
     void cleanupClientPtys(ClientState *client);

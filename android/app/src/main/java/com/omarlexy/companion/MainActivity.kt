@@ -103,6 +103,7 @@ class MainActivity : AppCompatActivity() {
     private val unlockButtons = ArrayList<MaterialButton>()
     private val bioUnlockButtons = ArrayList<MaterialButton>()
     private val bioScreenUnlockButtons = ArrayList<MaterialButton>()
+    private lateinit var lockLaptopBtn: MaterialButton
     private lateinit var unlockLaptopScreenBtn: MaterialButton
 
     // Tab 1: Screen & Pad
@@ -617,15 +618,20 @@ class MainActivity : AppCompatActivity() {
     private fun updateBioButtonsVisibility() {
         val enrolled = BiometricAuthHelper.isAvailable(this) &&
             BiometricAuthHelper.isEnrolledForHost(this, currentHostKey())
+        val laptopLocked = LinkState.laptopLocked.value
         val vis = if (enrolled) View.VISIBLE else View.GONE
         bioUnlockButtons.forEach { it.visibility = vis }
-        bioScreenUnlockButtons.forEach { it.visibility = vis }
+        // Only offer screen-unlock shortcut while the laptop itself is actually locked.
+        bioScreenUnlockButtons.forEach { it.visibility = if (enrolled && laptopLocked) View.VISIBLE else View.GONE }
+        if (::lockLaptopBtn.isInitialized) {
+            lockLaptopBtn.visibility = if (laptopLocked) View.GONE else View.VISIBLE
+        }
         if (::unlockLaptopScreenBtn.isInitialized) {
-            unlockLaptopScreenBtn.visibility = if (LinkState.laptopLocked.value || enrolled) View.VISIBLE else View.GONE
-            unlockLaptopScreenBtn.text = if (LinkState.laptopLocked.value) {
-                if (enrolled) "Unlock Laptop Screen (Fingerprint)" else "Unlock Laptop Screen"
+            unlockLaptopScreenBtn.visibility = if (laptopLocked) View.VISIBLE else View.GONE
+            unlockLaptopScreenBtn.text = if (enrolled) {
+                "Unlock Laptop Screen (Fingerprint)"
             } else {
-                if (enrolled) "Unlock Screen with Fingerprint" else "Unlock Laptop Screen"
+                "Unlock Laptop Screen"
             }
         }
     }
@@ -646,6 +652,9 @@ class MainActivity : AppCompatActivity() {
                     if (LinkState.unlocked.value && alsoUnlockLaptopScreen) {
                         LinkService.instance?.unlockLaptopScreen(pw)
                         Toast.makeText(this, "Unlocking laptop screen...", Toast.LENGTH_SHORT).show()
+                        statsRefreshHandler.postDelayed({
+                            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+                        }, 650)
                     } else {
                         LinkService.instance?.authenticateLaptop(pw, unlockScreen = alsoUnlockLaptopScreen)
                     }
@@ -698,6 +707,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.getBooleanExtra(LinkService.EXTRA_TRIGGER_BIO, false)) {
+            intent.removeExtra(LinkService.EXTRA_TRIGGER_BIO)
+            rootLayout.post {
+                if (BiometricAuthHelper.isAvailable(this) && BiometricAuthHelper.isEnrolledForHost(this, currentHostKey())) {
+                    unlockWithFingerprint(alsoUnlockLaptopScreen = true)
+                } else {
+                    showPasswordPrompt(defaultUnlockScreen = true)
+                }
+            }
+            return
+        }
         if (intent.action == Intent.ACTION_VIEW) {
             intent.data?.let { handlePairUri(it) }
         } else if (intent.action == Intent.ACTION_SEND) {
@@ -826,6 +846,7 @@ class MainActivity : AppCompatActivity() {
                         BiometricAuthHelper.enrollPassword(this@MainActivity, currentHostKey(), enrollPw) { ok, msg ->
                             if (ok) {
                                 Toast.makeText(this@MainActivity, "Phone Fingerprint Unlock enabled", Toast.LENGTH_SHORT).show()
+                                LinkService.instance?.notifyBiometricEnrolledChanged()
                             } else if (!msg.isNullOrBlank() && msg != "Cancelled") {
                                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                             }
@@ -1101,6 +1122,19 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             LinkState.ringingAlarm.collectLatest { ringing ->
                 stopAlarmBtn.visibility = if (ringing) View.VISIBLE else View.GONE
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.biometricUnlockPromptSeq.collectLatest { seq ->
+                if (seq > 0L && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                    if (BiometricAuthHelper.isAvailable(this@MainActivity)
+                        && BiometricAuthHelper.isEnrolledForHost(this@MainActivity, currentHostKey())
+                    ) {
+                        unlockWithFingerprint(alsoUnlockLaptopScreen = true)
+                    } else {
+                        showPasswordPrompt(defaultUnlockScreen = true)
+                    }
+                }
             }
         }
     }
@@ -2365,11 +2399,23 @@ class MainActivity : AppCompatActivity() {
             }, 150)
         }, weightBtnParams(end = 6))
         winActions.addView(dangerButton("Close Window") {
-            lastHyprUiSig = ""
-            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.window_action").put("action", "close"))
-            statsRefreshHandler.postDelayed({
-                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
-            }, 150)
+            val stats = LinkState.laptopStats.value
+            val activeAddr = stats?.optString("activeAddress", "").orEmpty()
+            val activeTitle = stats?.optString("activeWindow", "Active Window").orEmpty().ifBlank { "Active Window" }
+            var activeBusy = false
+            var busyReason = ""
+            val wins = stats?.optJSONArray("windows")
+            if (wins != null && activeAddr.isNotEmpty()) {
+                for (i in 0 until wins.length()) {
+                    val w = wins.optJSONObject(i) ?: continue
+                    if (w.optString("address") == activeAddr) {
+                        activeBusy = w.optBoolean("busy", false)
+                        busyReason = w.optString("busyReason", "")
+                        break
+                    }
+                }
+            }
+            confirmAndCloseWindow(activeAddr, activeTitle, activeBusy, busyReason)
         }, weightBtnParams(start = 6))
         hyprCard.addView(winActions)
 
@@ -2399,9 +2445,13 @@ class MainActivity : AppCompatActivity() {
         qRow2.addView(primaryButton("Grab Screenshot") {
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.screenshot"))
         }, weightBtnParams(end = 6))
-        qRow2.addView(tonalButton("Lock Laptop") {
+        lockLaptopBtn = tonalButton("Lock Laptop") {
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.lock"))
-        }, weightBtnParams(start = 6))
+            statsRefreshHandler.postDelayed({
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+            }, 450)
+        }
+        qRow2.addView(lockLaptopBtn, weightBtnParams(start = 6))
         quickCard.addView(qRow2)
 
         unlockLaptopScreenBtn = primaryButton("Unlock Laptop Screen (Fingerprint)") {
@@ -2584,7 +2634,10 @@ class MainActivity : AppCompatActivity() {
             val title = winObj.optString("title")
             val cls = winObj.optString("appClass")
             val wsSlot = winObj.optInt("slot", winObj.optInt("workspaceId"))
+            val wsRaw = winObj.optInt("workspaceId")
             val isActive = winObj.optBoolean("active", activeAddr.isNotEmpty() && addr == activeAddr)
+            val isBusy = winObj.optBoolean("busy", false)
+            val busyReason = winObj.optString("busyReason", "")
 
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -2596,7 +2649,7 @@ class MainActivity : AppCompatActivity() {
                     if (isActive) p.accent else p.outline,
                     dp(12).toFloat()
                 )
-                setPadding(dp(12), dp(11), dp(12), dp(11))
+                setPadding(dp(10), dp(10), dp(10), dp(10))
                 setOnClickListener {
                     lastHyprUiSig = ""
                     LinkService.instance?.sendPrivilegedPacket(
@@ -2616,21 +2669,26 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(8), dp(4), dp(8), dp(4))
             }
             val labelTv = TextView(this).apply {
-                text = if (cls.isNotBlank()) "$cls · $title" else title
-                textSize = 13f
+                val baseText = if (cls.isNotBlank()) "$cls · $title" else title
+                text = if (isBusy && busyReason.isNotBlank()) "$baseText ($busyReason)" else baseText
+                textSize = 12.5f
                 if (isActive) setTypeface(null, Typeface.BOLD)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(p.textPrimary)
-                setPadding(dp(10), 0, dp(8), 0)
+                setPadding(dp(8), 0, dp(6), 0)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            val actionTag = TextView(this).apply {
-                text = if (isActive) "Active" else "Focus"
+            val moveWinBtn = TextView(this).apply {
+                text = "Move"
                 textSize = 11f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(if (isActive) p.accent else p.textSecondary)
-                setPadding(0, 0, dp(8), 0)
+                setTextColor(p.accent)
+                background = ThemeEngine.pillDrawable(p.accentSoft, Color.TRANSPARENT, 0)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener {
+                    showMoveWindowDialog(addr, title, wsRaw)
+                }
             }
             val closeWinBtn = TextView(this).apply {
                 text = "✕"
@@ -2641,23 +2699,86 @@ class MainActivity : AppCompatActivity() {
                 background = ThemeEngine.pillDrawable(ColorUtils.setAlphaComponent(p.danger, 36), Color.TRANSPARENT, 0)
                 setPadding(dp(10), dp(4), dp(10), dp(4))
                 setOnClickListener {
-                    lastHyprUiSig = ""
-                    LinkService.instance?.sendPrivilegedPacket(
-                        JSONObject().put("type", "system.window_action").put("action", "close").put("address", addr)
-                    )
-                    statsRefreshHandler.postDelayed({
-                        LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
-                    }, 150)
+                    confirmAndCloseWindow(addr, title, isBusy, busyReason)
                 }
             }
             row.addView(wsBadge)
             row.addView(labelTv)
-            row.addView(actionTag)
+            row.addView(moveWinBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            })
             row.addView(closeWinBtn)
             windowsBox.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
             })
         }
+    }
+
+    private fun showMoveWindowDialog(address: String, title: String, currentWsId: Int) {
+        val arr = LinkState.laptopStats.value?.optJSONArray("workspaces")
+        val choices = ArrayList<Pair<Int, String>>()
+        if (arr != null && arr.length() > 0) {
+            for (i in 0 until arr.length()) {
+                val w = arr.optJSONObject(i) ?: continue
+                val id = w.optInt("id")
+                val slot = w.optInt("slot", id)
+                if (id > 0 && id != currentWsId) {
+                    choices.add(id to "Workspace $slot")
+                }
+            }
+        }
+        if (choices.isEmpty()) {
+            val base = LinkState.laptopStats.value?.optInt("workspaceBase", 0) ?: 0
+            for (slot in 1..6) {
+                val id = base + slot
+                if (id != currentWsId) choices.add(id to "Workspace $slot")
+            }
+        }
+        val labels = choices.map { it.second }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Move \"$title\"")
+            .setItems(labels) { _, idx ->
+                val targetId = choices[idx].first
+                lastHyprUiSig = ""
+                LinkService.instance?.sendPrivilegedPacket(
+                    JSONObject()
+                        .put("type", "system.window_move")
+                        .put("address", address)
+                        .put("workspaceId", targetId)
+                )
+                statsRefreshHandler.postDelayed({
+                    LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+                }, 150)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmAndCloseWindow(address: String, title: String, isBusy: Boolean, busyReason: String) {
+        val sendClose = {
+            lastHyprUiSig = ""
+            val pkt = JSONObject()
+                .put("type", "system.window_action")
+                .put("action", "close")
+                .put("force", true)
+            if (address.isNotEmpty()) pkt.put("address", address)
+            LinkService.instance?.sendPrivilegedPacket(pkt)
+            statsRefreshHandler.postDelayed({
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+            }, 150)
+            Unit
+        }
+        if (!isBusy) {
+            sendClose()
+            return
+        }
+        val detail = if (busyReason.isNotBlank()) busyReason else "Active work may be running"
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Close Active Window?")
+            .setMessage("\"$title\" has ongoing activity ($detail). Are you sure you want to close it?")
+            .setPositiveButton("Close Window") { _, _ -> sendClose() }
+            .setNegativeButton("Keep Open", null)
+            .show()
     }
 
     private fun switchWs(id: Int) {
