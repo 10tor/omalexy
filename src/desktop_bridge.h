@@ -44,6 +44,8 @@ public:
     void showDesktopNotification(const QString &appName, const QString &title, const QString &body);
     void showIncomingCallNotification(const QString &caller, std::function<void(const QString &action)> onAction);
     void ringLaptop();
+    void startCallRing();
+    void stopCallRing();
     void openSafeUrl(const QString &url);
 
     // Privileged laptop controls (called only after PAM session validation)
@@ -143,7 +145,12 @@ private:
     QProcess *m_scrcpyProcess = nullptr;
     QString m_activeMediaSummary;
 
+    QString ensureChimeWavPath() const;
+    void playRingChimeOnce();
+
     QTimer m_screenTimer;
+    QTimer m_callRingTimer;
+    QProcess *m_callRingProc = nullptr;
     bool m_screenCaptureBusy = false;
     QProcess *m_screenProc = nullptr;
     QString m_screenMonitor;

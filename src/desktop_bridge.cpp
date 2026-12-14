@@ -156,6 +156,8 @@ DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
     loadCustomCommands();
 
     connect(&m_screenTimer, &QTimer::timeout, this, &DesktopBridge::captureNextScreenFrame);
+    m_callRingTimer.setInterval(1800);
+    connect(&m_callRingTimer, &QTimer::timeout, this, &DesktopBridge::playRingChimeOnce);
 
     if (QClipboard *cb = QGuiApplication::clipboard()) {
         m_lastClipboardText = cb->text();
@@ -164,6 +166,7 @@ DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
 }
 
 DesktopBridge::~DesktopBridge() {
+    stopCallRing();
     stopLiveScreen();
     stopScrcpy();
 }
@@ -285,6 +288,68 @@ void DesktopBridge::showIncomingCallNotification(const QString &caller,
         proc->deleteLater();
 }
 
+QString DesktopBridge::ensureChimeWavPath() const {
+    QDir dir(m_configDir);
+    dir.mkpath(".");
+    const QString wavPath = dir.filePath("chime.wav");
+    if (!QFileInfo::exists(wavPath)) {
+        QSaveFile f(wavPath);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(makeChimeWav());
+            f.commit();
+        }
+    }
+    return wavPath;
+}
+
+void DesktopBridge::playRingChimeOnce() {
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+        return;
+    const QString player = !QStandardPaths::findExecutable("pw-play").isEmpty()
+        ? QStandardPaths::findExecutable("pw-play")
+        : QStandardPaths::findExecutable("paplay");
+    if (player.isEmpty())
+        return;
+    if (m_callRingProc && m_callRingProc->state() != QProcess::NotRunning)
+        return;
+    const QString wavPath = ensureChimeWavPath();
+    auto *proc = new QProcess(this);
+    m_callRingProc = proc;
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc](int, QProcess::ExitStatus) {
+                if (m_callRingProc == proc)
+                    m_callRingProc = nullptr;
+                proc->deleteLater();
+            });
+    proc->start(player, {wavPath});
+    if (!proc->waitForStarted(200)) {
+        if (m_callRingProc == proc)
+            m_callRingProc = nullptr;
+        proc->deleteLater();
+    }
+}
+
+void DesktopBridge::startCallRing() {
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+        return;
+    if (!m_callRingTimer.isActive()) {
+        m_callRingTimer.start();
+        playRingChimeOnce();
+    }
+}
+
+void DesktopBridge::stopCallRing() {
+    m_callRingTimer.stop();
+    if (m_callRingProc) {
+        if (m_callRingProc->state() != QProcess::NotRunning) {
+            m_callRingProc->kill();
+            m_callRingProc->waitForFinished(100);
+        }
+        m_callRingProc->deleteLater();
+        m_callRingProc = nullptr;
+    }
+}
+
 void DesktopBridge::ringLaptop() {
     showDesktopNotification(QStringLiteral("Find My Laptop"),
                             tr("Find My Laptop"),
@@ -294,17 +359,7 @@ void DesktopBridge::ringLaptop() {
         ? QStandardPaths::findExecutable("pw-play")
         : QStandardPaths::findExecutable("paplay");
     if (!player.isEmpty()) {
-        QDir dir(m_configDir);
-        dir.mkpath(".");
-        const QString wavPath = dir.filePath("chime.wav");
-        if (!QFileInfo::exists(wavPath)) {
-            QSaveFile f(wavPath);
-            if (f.open(QIODevice::WriteOnly)) {
-                f.write(makeChimeWav());
-                f.commit();
-            }
-        }
-        QProcess::startDetached(player, {wavPath});
+        QProcess::startDetached(player, {ensureChimeWavPath()});
     }
 }
 
@@ -636,70 +691,39 @@ QVariantMap DesktopBridge::readSystemStats() {
         const QStringList jsonBlocks = QString::fromUtf8(raw).split(QStringLiteral("\n\n\n"), Qt::KeepEmptyParts);
 
         int activeWs = 1;
+        int focusedMonId = 0;
+        QString activeAddr;
         if (jsonBlocks.size() >= 1) {
             const QJsonObject aw = QJsonDocument::fromJson(jsonBlocks[0].toUtf8()).object();
             if (!aw.isEmpty()) {
+                activeAddr = aw.value("address").toString();
+                stats.insert("activeAddress", activeAddr);
                 stats.insert("activeWindow", aw.value("title").toString());
                 stats.insert("activeClass", aw.value("class").toString());
                 const int wsFromWin = aw.value("workspace").toObject().value("id").toInt(0);
                 if (wsFromWin > 0)
                     activeWs = wsFromWin;
+                focusedMonId = aw.value("monitor").toInt(0);
             }
         }
         if (jsonBlocks.size() >= 2) {
             const QJsonObject aws = QJsonDocument::fromJson(jsonBlocks[1].toUtf8()).object();
             if (aws.contains("id"))
                 activeWs = aws.value("id").toInt(activeWs);
+            if (aws.contains("monitorID"))
+                focusedMonId = aws.value("monitorID").toInt(focusedMonId);
         }
-        stats.insert("workspaceId", activeWs);
-
-        if (jsonBlocks.size() >= 3) {
-            const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[2].toUtf8()).array();
-            QVariantList wsList;
-            for (const QJsonValue &v : arr) {
-                const QJsonObject o = v.toObject();
-                const int id = o.value("id").toInt();
-                if (id <= 0)
-                    continue;
-                wsList.append(QVariantMap{
-                    {"id", id},
-                    {"name", o.value("name").toString()},
-                    {"windows", o.value("windows").toInt()},
-                    {"active", id == activeWs},
-                });
-            }
-            std::sort(wsList.begin(), wsList.end(), [](const QVariant &a, const QVariant &b) {
-                return a.toMap().value("id").toInt() < b.toMap().value("id").toInt();
-            });
-            stats.insert("workspaces", wsList);
-        }
-
-        if (jsonBlocks.size() >= 4) {
-            const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[3].toUtf8()).array();
-            QVariantList winList;
-            for (const QJsonValue &v : arr) {
-                const QJsonObject o = v.toObject();
-                const QString addr = o.value("address").toString();
-                const QString title = o.value("title").toString();
-                if (addr.isEmpty() || title.isEmpty())
-                    continue;
-                winList.append(QVariantMap{
-                    {"address", addr},
-                    {"title", title},
-                    {"appClass", o.value("class").toString()},
-                    {"workspaceId", o.value("workspace").toObject().value("id").toInt()},
-                });
-                if (winList.size() >= 25)
-                    break;
-            }
-            stats.insert("windows", winList);
-        }
-
         if (jsonBlocks.size() >= 5) {
-            const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[4].toUtf8()).array();
+            const QJsonArray monArr = QJsonDocument::fromJson(jsonBlocks[4].toUtf8()).array();
             QVariantList monList;
-            for (const QJsonValue &v : arr) {
+            for (const QJsonValue &v : monArr) {
                 const QJsonObject o = v.toObject();
+                if (o.value("focused").toBool()) {
+                    focusedMonId = o.value("id").toInt(focusedMonId);
+                    const int monWs = o.value("activeWorkspace").toObject().value("id").toInt(0);
+                    if (monWs > 0)
+                        activeWs = monWs;
+                }
                 monList.append(QVariantMap{
                     {"name", o.value("name").toString()},
                     {"width", o.value("width").toInt()},
@@ -711,6 +735,100 @@ QVariantMap DesktopBridge::readSystemStats() {
                 });
             }
             stats.insert("monitors", monList);
+        }
+
+        // Omarchy multi-monitor bindings map secondary monitors to 10*monId + 1..9 (e.g. 11..19).
+        const int wsBase = (focusedMonId > 0 && activeWs > focusedMonId * 10 && activeWs < focusedMonId * 10 + 10)
+            ? focusedMonId * 10
+            : (activeWs >= 11 && activeWs <= 99 ? (activeWs / 10) * 10 : 0);
+        const auto toSlot = [wsBase](int rawId) {
+            return (wsBase > 0 && rawId > wsBase && rawId < wsBase + 10) ? (rawId - wsBase) : rawId;
+        };
+
+        stats.insert("focusedMonitorId", focusedMonId);
+        stats.insert("workspaceBase", wsBase);
+        stats.insert("workspaceId", activeWs);
+        stats.insert("workspaceSlot", toSlot(activeWs));
+
+        if (jsonBlocks.size() >= 3) {
+            const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[2].toUtf8()).array();
+            QHash<int, QJsonObject> occupied;
+            int maxSlot = 6;
+            for (const QJsonValue &v : arr) {
+                const QJsonObject o = v.toObject();
+                const int id = o.value("id").toInt();
+                if (id <= 0)
+                    continue;
+                occupied.insert(id, o);
+                if (wsBase == 0 ? (id <= 9) : (id > wsBase && id < wsBase + 10))
+                    maxSlot = qMax(maxSlot, id - wsBase);
+            }
+            QVariantList wsList;
+            QSet<int> addedIds;
+            for (int slot = 1; slot <= maxSlot; ++slot) {
+                const int rawId = wsBase + slot;
+                const QJsonObject o = occupied.value(rawId);
+                wsList.append(QVariantMap{
+                    {"id", rawId},
+                    {"slot", slot},
+                    {"name", o.value("name").toString(QString::number(slot))},
+                    {"windows", o.value("windows").toInt(0)},
+                    {"active", rawId == activeWs},
+                });
+                addedIds.insert(rawId);
+            }
+            QList<int> extraIds = occupied.keys();
+            std::sort(extraIds.begin(), extraIds.end());
+            for (int id : extraIds) {
+                if (addedIds.contains(id))
+                    continue;
+                const QJsonObject o = occupied.value(id);
+                wsList.append(QVariantMap{
+                    {"id", id},
+                    {"slot", id},
+                    {"name", o.value("name").toString(QString::number(id))},
+                    {"windows", o.value("windows").toInt(0)},
+                    {"active", id == activeWs},
+                });
+            }
+            stats.insert("workspaces", wsList);
+        }
+
+        if (jsonBlocks.size() >= 4) {
+            const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[3].toUtf8()).array();
+            struct ClientItem {
+                int wsId;
+                int history;
+                QVariantMap map;
+            };
+            QList<ClientItem> items;
+            for (const QJsonValue &v : arr) {
+                const QJsonObject o = v.toObject();
+                const QString addr = o.value("address").toString();
+                const QString title = o.value("title").toString();
+                if (addr.isEmpty() || title.isEmpty())
+                    continue;
+                const int wsId = o.value("workspace").toObject().value("id").toInt();
+                if (wsId <= 0)
+                    continue;
+                items.append({wsId, o.value("focusHistoryID").toInt(999), QVariantMap{
+                    {"address", addr},
+                    {"title", title},
+                    {"appClass", o.value("class").toString()},
+                    {"workspaceId", wsId},
+                    {"slot", toSlot(wsId)},
+                    {"active", !activeAddr.isEmpty() && addr == activeAddr},
+                }});
+            }
+            std::sort(items.begin(), items.end(), [](const ClientItem &a, const ClientItem &b) {
+                if (a.wsId != b.wsId)
+                    return a.wsId < b.wsId;
+                return a.history < b.history;
+            });
+            QVariantList winList;
+            for (int i = 0; i < items.size() && i < 25; ++i)
+                winList.append(items[i].map);
+            stats.insert("windows", winList);
         }
     }
 
@@ -843,26 +961,36 @@ void DesktopBridge::switchWorkspace(int workspaceId) {
     const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
     if (hyprctl.isEmpty() || workspaceId < 1 || workspaceId > 99)
         return;
-    QProcess::startDetached(hyprctl, {"dispatch", "workspace", QString::number(workspaceId)});
+    QProcess p;
+    p.start(hyprctl, {"dispatch", "workspace", QString::number(workspaceId)});
+    p.waitForFinished(200);
 }
 
 void DesktopBridge::focusWindow(const QString &address) {
     const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
     if (hyprctl.isEmpty() || address.trimmed().isEmpty())
         return;
-    QProcess::startDetached(hyprctl, {"dispatch", "focuswindow", QStringLiteral("address:%1").arg(address.trimmed())});
+    QProcess p;
+    p.start(hyprctl, {"dispatch", "focuswindow", QStringLiteral("address:%1").arg(address.trimmed())});
+    p.waitForFinished(200);
 }
 
 void DesktopBridge::windowAction(const QString &action) {
     const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
     if (hyprctl.isEmpty())
         return;
+    QStringList args;
     if (action == QLatin1String("fullscreen"))
-        QProcess::startDetached(hyprctl, {"dispatch", "fullscreen", "0"});
+        args = {"dispatch", "fullscreen", "0"};
     else if (action == QLatin1String("float"))
-        QProcess::startDetached(hyprctl, {"dispatch", "togglefloating"});
+        args = {"dispatch", "togglefloating"};
     else if (action == QLatin1String("close"))
-        QProcess::startDetached(hyprctl, {"dispatch", "killactive"});
+        args = {"dispatch", "killactive"};
+    if (args.isEmpty())
+        return;
+    QProcess p;
+    p.start(hyprctl, args);
+    p.waitForFinished(200);
 }
 
 void DesktopBridge::quickToggle(const QString &toggleId) {

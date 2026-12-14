@@ -135,6 +135,11 @@ class MainActivity : AppCompatActivity() {
     private val modifierButtons = LinkedHashMap<String, MaterialButton>()
     private var fullscreenDialog: Dialog? = null
     private var fullscreenImage: ImageView? = null
+    private var terminalPopupDialog: Dialog? = null
+    private var popupTermOutputView: TextView? = null
+    private var popupTermScrollView: ScrollView? = null
+    private var popupTermTitleView: TextView? = null
+    private var popupTermUsesOmarchy = false
 
     // Tab 2: Terminal
     private lateinit var termContent: LinearLayout
@@ -174,6 +179,7 @@ class MainActivity : AppCompatActivity() {
     private var updatingSliders = false
     private var draggingVol = false
     private var draggingBright = false
+    private var lastHyprUiSig = ""
     private var lastVolSentMs = 0L
     private var lastBrightSentMs = 0L
 
@@ -881,22 +887,35 @@ class MainActivity : AppCompatActivity() {
             LinkState.terminalText.collectLatest { text ->
                 termOutput.text = text
                 termScroll.post { termScroll.fullScroll(View.FOCUS_DOWN) }
+                if (!popupTermUsesOmarchy) {
+                    popupTermOutputView?.text = text
+                    popupTermScrollView?.post { popupTermScrollView?.fullScroll(View.FOCUS_DOWN) }
+                }
             }
         }
         lifecycleScope.launch {
             LinkState.omarchyTermVisible.collectLatest { vis ->
                 omarchyTermCard.visibility = if (vis) View.VISIBLE else View.GONE
+                if (vis) {
+                    openTerminalPopupDialog(useOmarchySession = true)
+                }
             }
         }
         lifecycleScope.launch {
             LinkState.omarchyTermTitle.collectLatest { title ->
-                omarchyTermTitleView.text = if (title.isBlank()) "Terminal Preview" else "Terminal · $title"
+                val txt = if (title.isBlank()) "Terminal Preview" else "Terminal · $title"
+                omarchyTermTitleView.text = txt
+                if (popupTermUsesOmarchy) popupTermTitleView?.text = txt
             }
         }
         lifecycleScope.launch {
             LinkState.omarchyTermOutput.collectLatest { text ->
                 omarchyTermOutputView.text = text
                 omarchyTermScroll.post { omarchyTermScroll.fullScroll(View.FOCUS_DOWN) }
+                if (popupTermUsesOmarchy) {
+                    popupTermOutputView?.text = text
+                    popupTermScrollView?.post { popupTermScrollView?.fullScroll(View.FOCUS_DOWN) }
+                }
             }
         }
         lifecycleScope.launch {
@@ -914,7 +933,7 @@ class MainActivity : AppCompatActivity() {
                 val batW = stats.optDouble("batteryWatts", -1.0)
                 val acOnline = stats.optBoolean("acOnline", false)
                 val winTitle = stats.optString("activeWindow", "Desktop").ifBlank { "Desktop" }
-                val ws = stats.optInt("workspaceId", 1)
+                val ws = stats.optInt("workspaceSlot", stats.optInt("workspaceId", 1))
 
                 val tempStr = if (tempC > 0) " (${tempC}°C)" else ""
                 val batStr = when {
@@ -2060,6 +2079,7 @@ class MainActivity : AppCompatActivity() {
         val topBar = HorizontalScrollView(this).apply { setPadding(0, 0, 0, dp(6)) }
         val topBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val termActions = listOf(
+            "Popup" to { openTerminalPopupDialog(useOmarchySession = false) },
             "Ctrl+C" to { sendPtyBytes(byteArrayOf(0x03)) },
             "Ctrl+D" to { sendPtyBytes(byteArrayOf(0x04)) },
             "Ctrl+Z" to { sendPtyBytes(byteArrayOf(0x1A)) },
@@ -2487,65 +2507,104 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderWorkspacesAndWindows(stats: JSONObject) {
         val p = palette
+        val arr = stats.optJSONArray("workspaces")
+        val wins = stats.optJSONArray("windows")
+        val activeWs = stats.optInt("workspaceId", 1)
+        val activeAddr = stats.optString("activeAddress", "")
+        val sig = "${p.hashCode()}|$activeWs|$activeAddr|${arr?.toString().orEmpty()}|${wins?.toString().orEmpty()}"
+        if (sig == lastHyprUiSig) return
+        lastHyprUiSig = sig
+
         pruneDynamicButtons(wsRow)
         wsRow.removeAllViews()
-        val arr = stats.optJSONArray("workspaces")
         if (arr != null && arr.length() > 0) {
             for (i in 0 until arr.length()) {
                 val w = arr.optJSONObject(i) ?: continue
                 val id = w.optInt("id")
-                val active = w.optBoolean("active", false)
-                val btn = if (active) primaryButton("$id") { switchWs(id) } else tonalButton("$id") { switchWs(id) }
-                wsRow.addView(btn, LinearLayout.LayoutParams(dp(50), dp(38)).apply { marginEnd = dp(6) })
+                val slot = w.optInt("slot", id)
+                val winCount = w.optInt("windows", 0)
+                val active = w.optBoolean("active", id == activeWs)
+                val caption = if (winCount > 0 && !active) "$slot·$winCount" else "$slot"
+                val btn = if (active) primaryButton(caption) { switchWs(id) } else tonalButton(caption) { switchWs(id) }
+                btn.setPadding(dp(8), 0, dp(8), 0)
+                wsRow.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply {
+                    marginEnd = dp(6)
+                })
             }
         } else {
-            val activeWs = stats.optInt("workspaceId", 1)
             for (id in 1..6) {
                 val btn = if (id == activeWs) primaryButton("$id") { switchWs(id) } else tonalButton("$id") { switchWs(id) }
-                wsRow.addView(btn, LinearLayout.LayoutParams(dp(50), dp(38)).apply { marginEnd = dp(6) })
+                btn.setPadding(dp(10), 0, dp(10), 0)
+                wsRow.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply {
+                    marginEnd = dp(6)
+                })
             }
         }
 
         windowsBox.removeAllViews()
-        val wins = stats.optJSONArray("windows") ?: return
-        val maxShow = minOf(wins.length(), 8)
+        if (wins == null || wins.length() == 0) {
+            windowsBox.addView(secondaryLabel("No open windows reported on Hyprland", 12f).apply {
+                setPadding(dp(4), dp(6), dp(4), dp(4))
+            })
+            return
+        }
+        val maxShow = minOf(wins.length(), 12)
         for (i in 0 until maxShow) {
             val winObj = wins.optJSONObject(i) ?: continue
             val addr = winObj.optString("address")
             val title = winObj.optString("title")
             val cls = winObj.optString("appClass")
-            val wsId = winObj.optInt("workspaceId")
+            val wsSlot = winObj.optInt("slot", winObj.optInt("workspaceId"))
+            val isActive = winObj.optBoolean("active", activeAddr.isNotEmpty() && addr == activeAddr)
 
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = ThemeEngine.cardDrawable(p.surfaceHigh, p.outline, dp(12).toFloat())
-                setPadding(dp(12), dp(10), dp(12), dp(10))
+                isClickable = true
+                isFocusable = true
+                background = ThemeEngine.cardDrawable(
+                    if (isActive) p.accentSoft else p.surfaceHigh,
+                    if (isActive) p.accent else p.outline,
+                    dp(12).toFloat()
+                )
+                setPadding(dp(12), dp(11), dp(12), dp(11))
                 setOnClickListener {
+                    lastHyprUiSig = ""
                     LinkService.instance?.sendPrivilegedPacket(
                         JSONObject().put("type", "system.window_focus").put("address", addr)
                     )
+                    statsRefreshHandler.postDelayed({
+                        LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+                    }, 120)
                 }
             }
             val wsBadge = TextView(this).apply {
-                text = "WS $wsId"
+                text = "WS $wsSlot"
                 textSize = 11f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(p.accent)
-                background = ThemeEngine.pillDrawable(p.accentSoft, Color.TRANSPARENT, 0)
+                setTextColor(if (isActive) p.onAccent else p.accent)
+                background = ThemeEngine.pillDrawable(if (isActive) p.accent else p.accentSoft, Color.TRANSPARENT, 0)
                 setPadding(dp(8), dp(4), dp(8), dp(4))
             }
             val labelTv = TextView(this).apply {
                 text = if (cls.isNotBlank()) "$cls · $title" else title
                 textSize = 13f
+                if (isActive) setTypeface(null, Typeface.BOLD)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(p.textPrimary)
-                setPadding(dp(10), 0, 0, 0)
+                setPadding(dp(10), 0, dp(8), 0)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val actionTag = TextView(this).apply {
+                text = if (isActive) "Active" else "Select"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (isActive) p.accent else p.textSecondary)
             }
             row.addView(wsBadge)
             row.addView(labelTv)
+            row.addView(actionTag)
             windowsBox.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
             })
@@ -2553,10 +2612,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun switchWs(id: Int) {
+        lastHyprUiSig = ""
         LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.workspace").put("id", id))
         statsRefreshHandler.postDelayed({
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
-        }, 250)
+        }, 120)
     }
 
     private fun sendMedia(action: String) {
@@ -2678,6 +2738,9 @@ class MainActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         otHead.addView(omarchyTermTitleView)
+        otHead.addView(compactPillButton("Popup") {
+            openTerminalPopupDialog(useOmarchySession = true)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) })
         otHead.addView(compactPillButton("Ctrl+C") {
             sendPtyBytes(byteArrayOf(0x03), "omarchy")
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) })
@@ -2729,6 +2792,143 @@ class MainActivity : AppCompatActivity() {
         val txt = omarchyTermInput.text.toString()
         sendPtyBytes((txt + "\n").toByteArray(Charsets.UTF_8), "omarchy")
         omarchyTermInput.setText("")
+    }
+
+    private fun openTerminalPopupDialog(useOmarchySession: Boolean) {
+        if (terminalPopupDialog?.isShowing == true) {
+            if (popupTermUsesOmarchy != useOmarchySession) {
+                terminalPopupDialog?.dismiss()
+            } else {
+                return
+            }
+        }
+        val sessionId = if (useOmarchySession) "omarchy" else "device"
+        if (!useOmarchySession && !LinkState.ptyOpen.value && LinkState.unlocked.value) {
+            openPtySession()
+        }
+        popupTermUsesOmarchy = useOmarchySession
+        val p = palette
+
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ThemeEngine.cardDrawable(p.surface, p.outline, dp(18).toFloat())
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleTv = TextView(this).apply {
+            text = if (useOmarchySession) {
+                LinkState.omarchyTermTitle.value.ifBlank { "Terminal Preview" }
+            } else {
+                "Laptop Terminal"
+            }
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(p.accent)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        popupTermTitleView = titleTv
+
+        fun dlgBtn(cap: String, primary: Boolean = false, onClick: () -> Unit) = TextView(this).apply {
+            text = cap
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(if (primary) p.onAccent else p.textPrimary)
+            background = ThemeEngine.pillDrawable(
+                if (primary) p.accent else p.surfaceHigh,
+                if (primary) p.accent else p.outline
+            )
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setOnClickListener { onClick() }
+        }
+
+        head.addView(titleTv)
+        head.addView(dlgBtn("Ctrl+C") { sendPtyBytes(byteArrayOf(0x03), sessionId) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+        head.addView(dlgBtn("Close") { dlg.dismiss() })
+        root.addView(head)
+
+        val keysScroll = HorizontalScrollView(this).apply { setPadding(0, dp(8), 0, dp(8)) }
+        val keysRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            "Tab" to { sendPtyBytes(byteArrayOf(0x09), sessionId) },
+            "Esc" to { sendPtyBytes(byteArrayOf(0x1B), sessionId) },
+            "y+↵" to { sendPtyBytes("y\n".toByteArray(Charsets.UTF_8), sessionId) },
+            "↵" to { sendPtyBytes("\n".toByteArray(Charsets.UTF_8), sessionId) },
+            "↑" to { sendPtyBytes("\u001B[A".toByteArray(), sessionId) },
+            "↓" to { sendPtyBytes("\u001B[B".toByteArray(), sessionId) }
+        ).forEach { (cap, act) ->
+            keysRow.addView(dlgBtn(cap, onClick = act), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+        }
+        keysScroll.addView(keysRow)
+        root.addView(keysScroll)
+
+        val scroll = ScrollView(this).apply {
+            background = ThemeEngine.cardDrawable(p.surfaceInset, p.outline, dp(12).toFloat())
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        val outTv = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11.5f
+            setTextColor(p.textPrimary)
+            setTextIsSelectable(true)
+            text = if (useOmarchySession) LinkState.omarchyTermOutput.value else LinkState.terminalText.value
+        }
+        popupTermOutputView = outTv
+        popupTermScrollView = scroll
+        scroll.addView(outTv)
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+
+        val inRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val inputEt = EditText(this).apply {
+            hint = if (useOmarchySession) "Type input (y, password)..." else "Enter shell command..."
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setTextColor(p.textPrimary)
+            setHintTextColor(ColorUtils.setAlphaComponent(p.textSecondary, 170))
+            background = ThemeEngine.cardDrawable(p.surfaceInset, p.outline, dp(12).toFloat())
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setOnEditorActionListener { _, _, _ ->
+                val txt = text.toString()
+                sendPtyBytes((txt + "\n").toByteArray(Charsets.UTF_8), sessionId)
+                setText("")
+                true
+            }
+        }
+        inRow.addView(inputEt, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) })
+        inRow.addView(dlgBtn("Send", primary = true) {
+            val txt = inputEt.text.toString()
+            sendPtyBytes((txt + "\n").toByteArray(Charsets.UTF_8), sessionId)
+            inputEt.setText("")
+        })
+        root.addView(inRow)
+
+        dlg.setOnDismissListener {
+            popupTermOutputView = null
+            popupTermScrollView = null
+            popupTermTitleView = null
+            if (terminalPopupDialog === dlg) terminalPopupDialog = null
+        }
+        terminalPopupDialog = dlg
+        dlg.setContentView(root)
+        val dm = resources.displayMetrics
+        dlg.window?.setLayout((dm.widthPixels * 0.94).toInt(), (dm.heightPixels * 0.72).toInt())
+        dlg.show()
     }
 
     private fun loadOmarchyMenu(parent: String, query: String = "") {

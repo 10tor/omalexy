@@ -438,8 +438,10 @@ void NetworkServer::onClientDisconnected(QSslSocket *socket) {
         const bool wasActive = (m_activeClient == client);
         if (wasActive) {
             m_activeClient = nullptr;
-            if (m_bridge)
+            if (m_bridge) {
                 m_bridge->stopLiveScreen();
+                m_bridge->stopCallRing();
+            }
         }
         const QString name = client->deviceName;
         delete client;
@@ -640,9 +642,12 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
             const QString state = obj.value("state").toString();
             const QString caller = obj.value("displayName").toString(obj.value("number").toString());
             if (state == QLatin1String("ringing")) {
+                m_bridge->startCallRing();
                 m_bridge->showIncomingCallNotification(caller, [this](const QString &action) {
                     sendCallAction(action);
                 });
+            } else {
+                m_bridge->stopCallRing();
             }
         }
         return;
@@ -652,6 +657,8 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         const bool ok = obj.value("ok").toBool();
         const QString action = obj.value("action").toString();
         const QString msg = obj.value("message").toString();
+        if (m_bridge && (action == QLatin1String("answer") || action == QLatin1String("decline") || action == QLatin1String("end")))
+            m_bridge->stopCallRing();
         emit activityLogged(ok ? (msg.isEmpty() ? tr("Sent call action: %1").arg(action) : msg)
                                : (msg.isEmpty() ? tr("Call action failed: %1").arg(action) : msg),
                             !ok);
@@ -1081,10 +1088,22 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         sendJson(client->socket, st);
     } else if (type == QLatin1String("system.workspace")) {
         m_bridge->switchWorkspace(obj.value("id").toInt(1));
+        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
+        resp.insert("type", "system.stats");
+        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
+        sendJson(client->socket, resp);
     } else if (type == QLatin1String("system.window_focus")) {
         m_bridge->focusWindow(obj.value("address").toString());
+        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
+        resp.insert("type", "system.stats");
+        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
+        sendJson(client->socket, resp);
     } else if (type == QLatin1String("system.window_action")) {
         m_bridge->windowAction(obj.value("action").toString());
+        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
+        resp.insert("type", "system.stats");
+        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
+        sendJson(client->socket, resp);
     } else if (type == QLatin1String("system.quick_toggle")) {
         m_bridge->quickToggle(obj.value("id").toString());
     } else if (type == QLatin1String("system.lock")) {
@@ -1254,6 +1273,8 @@ void NetworkServer::sendCallAction(const QString &action) {
     const QString act = action.trimmed().toLower();
     if (act.isEmpty())
         return;
+    if (m_bridge && (act == QLatin1String("answer") || act == QLatin1String("decline") || act == QLatin1String("end")))
+        m_bridge->stopCallRing();
     sendJsonToActive(QJsonObject{{"type", "call.action"}, {"action", act}});
 }
 
