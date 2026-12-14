@@ -68,6 +68,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString activeMediaSummary READ activeMediaSummary NOTIFY mediaChanged)
     Q_PROPERTY(bool allowLiveScreen READ allowLiveScreen WRITE setAllowLiveScreen NOTIFY remotePolicyChanged)
     Q_PROPERTY(bool allowOmarchyMenu READ allowOmarchyMenu WRITE setAllowOmarchyMenu NOTIFY remotePolicyChanged)
+    Q_PROPERTY(bool backgroundServiceEnabled READ backgroundServiceEnabled WRITE setBackgroundServiceEnabled NOTIFY backgroundServiceChanged)
 
     Q_PROPERTY(int activeRemoteSessions READ activeRemoteSessions NOTIFY securityChanged)
     Q_PROPERTY(int failedAuthAttempts READ failedAuthAttempts NOTIFY securityChanged)
@@ -152,6 +153,8 @@ public:
     void setAllowLiveScreen(bool allow);
     bool allowOmarchyMenu() const { return m_server->allowOmarchyMenu(); }
     void setAllowOmarchyMenu(bool allow);
+    bool backgroundServiceEnabled() const { return m_bridge->backgroundServiceEnabled(); }
+    void setBackgroundServiceEnabled(bool enabled);
 
     int activeRemoteSessions() const { return m_pamAuth->activeSessionCount(); }
     int failedAuthAttempts() const { return m_pamAuth->failedAttempts(); }
@@ -223,6 +226,7 @@ signals:
     void midiChanged();
     void mediaChanged();
     void remotePolicyChanged();
+    void backgroundServiceChanged();
     void securityChanged();
     void customCommandsChanged();
     void statusChanged();

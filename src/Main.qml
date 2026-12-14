@@ -1390,6 +1390,12 @@ ApplicationWindow {
                                             }
                                         }
 
+                                        Switch {
+                                            text: qsTr("Keep running in background when closed or locked")
+                                            checked: backend.backgroundServiceEnabled
+                                            onToggled: backend.backgroundServiceEnabled = checked
+                                        }
+
                                         Label {
                                             Layout.fillWidth: true
                                             elide: Text.ElideRight

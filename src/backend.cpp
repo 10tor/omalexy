@@ -230,6 +230,13 @@ void Backend::setAllowOmarchyMenu(bool allow) {
     emit remotePolicyChanged();
 }
 
+void Backend::setBackgroundServiceEnabled(bool enabled) {
+    QString err;
+    if (!m_bridge->setBackgroundServiceEnabled(enabled, &err) && !err.isEmpty())
+        pushLog(err, true);
+    emit backgroundServiceChanged();
+}
+
 QrProvider *Backend::createQrProvider() {
     m_qrProvider = new QrProvider();
     refreshQrPayloads();

@@ -33,6 +33,9 @@ object LinkState {
     val pairedHostName = MutableStateFlow("")
     val pairedIp = MutableStateFlow("")
     val pairedPort = MutableStateFlow(45921)
+    val pairedFingerprint = MutableStateFlow("")
+    val savedHostHint = MutableStateFlow("")
+    val laptopLocked = MutableStateFlow(false)
     val statusText = MutableStateFlow("Not connected")
     val discoveredHosts = MutableStateFlow<List<DiscoveredHost>>(emptyList())
 
@@ -41,6 +44,7 @@ object LinkState {
     val authToken = MutableStateFlow("")
     val authError = MutableStateFlow("")
     val unlockedUser = MutableStateFlow("")
+    val pendingBioEnrollPassword = MutableStateFlow<String?>(null)
 
     val terminalText = MutableStateFlow("")
     val ptyOpen = MutableStateFlow(false)

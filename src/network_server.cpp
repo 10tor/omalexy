@@ -516,6 +516,7 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
             {"deviceToken", issuedToken},
             {"host", m_hostname},
             {"user", m_pamAuth ? m_pamAuth->username() : qEnvironmentVariable("USER")},
+            {"laptopLocked", m_bridge ? m_bridge->isScreenLocked() : false},
         });
         sendThemePalette(client->socket);
         emit connectionChanged();
@@ -530,12 +531,13 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
 
     if (type == QLatin1String("auth.login")) {
         const QString password = obj.value("password").toString();
+        const bool unlockScreen = obj.value("unlockScreen").toBool(false);
         QPointer<QSslSocket> sockGuard(client->socket);
         if (!m_pamAuth)
             return;
         m_pamAuth->verifyAndCreateSession(
             client->deviceId, client->deviceName, password,
-            [this, sockGuard](bool ok, const QString &authToken, const QString &error) {
+            [this, sockGuard, password, unlockScreen](bool ok, const QString &authToken, const QString &error) {
                 if (!sockGuard)
                     return;
                 ClientState *c = m_clients.value(sockGuard.data());
@@ -543,11 +545,14 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
                     return;
                 if (ok) {
                     c->authToken = authToken;
+                    if (unlockScreen && m_bridge)
+                        m_bridge->unlockScreenWithPassword(password);
                     sendJson(c->socket, QJsonObject{
                         {"type", "auth.result"},
                         {"ok", true},
                         {"authToken", authToken},
                         {"user", m_pamAuth->username()},
+                        {"laptopLocked", m_bridge ? m_bridge->isScreenLocked() : false},
                     });
                     sendThemePalette(c->socket);
                     emit activityLogged(tr("Unlocked remote laptop access for %1").arg(c->deviceName), false);
@@ -1056,6 +1061,27 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         m_bridge->quickToggle(obj.value("id").toString());
     } else if (type == QLatin1String("system.lock")) {
         m_bridge->lockScreen();
+    } else if (type == QLatin1String("system.unlock_screen")) {
+        const QString password = obj.value("password").toString();
+        if (m_pamAuth && !password.isEmpty()) {
+            QPointer<QSslSocket> sockGuard(client->socket);
+            m_pamAuth->verifyAndCreateSession(
+                client->deviceId, client->deviceName, password,
+                [this, sockGuard, password](bool ok, const QString &, const QString &err) {
+                    if (!sockGuard)
+                        return;
+                    if (ok && m_bridge) {
+                        m_bridge->unlockScreenWithPassword(password);
+                        emit activityLogged(tr("Unlocked laptop screen from %1").arg(
+                            m_clients.value(sockGuard.data()) ? m_clients.value(sockGuard.data())->deviceName : QStringLiteral("device")), false);
+                    }
+                    sendJson(sockGuard.data(), QJsonObject{
+                        {"type", "system.unlock_screen_resp"},
+                        {"ok", ok},
+                        {"error", err},
+                    });
+                });
+        }
     } else if (type == QLatin1String("system.screenshot")) {
         QPointer<QSslSocket> sockGuard(client->socket);
         m_bridge->captureScreenshot([this, sockGuard](bool ok, const QByteArray &png, const QString &err) {

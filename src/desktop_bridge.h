@@ -57,6 +57,10 @@ public:
     void windowAction(const QString &action);
     void quickToggle(const QString &toggleId);
     void lockScreen();
+    bool isScreenLocked() const;
+    void unlockScreenWithPassword(const QString &password);
+    bool backgroundServiceEnabled() const;
+    bool setBackgroundServiceEnabled(bool enabled, QString *errorOut = nullptr);
     void captureScreenshot(std::function<void(bool ok, const QByteArray &png, const QString &error)> callback);
 
     // Live laptop screen stream (Wayland grim)

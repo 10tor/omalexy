@@ -1,12 +1,17 @@
-// omarlexy — wireless Samsung S25 & Omarchy companion bridge.
+// omarlexy — wireless multi-device & Omarchy companion bridge.
 
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QStandardPaths>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 
@@ -14,21 +19,67 @@
 #include "theme.h"
 #include "translator.h"
 
+namespace {
+
+QString instanceServerName() {
+    return QStringLiteral("omarlexy-instance");
+}
+
+} // namespace
+
 int main(int argc, char *argv[]) {
+    bool daemonMode = false;
+    for (int i = 1; i < argc; ++i) {
+        if (qstrcmp(argv[i], "--daemon") == 0)
+            daemonMode = true;
+    }
+
     QGuiApplication app(argc, argv);
     app.setApplicationName("omarlexy");
     app.setApplicationVersion("0.1.0");
-
-    // Matches the window to omarlexy.desktop, so the compositor (Wayland app_id)
-    // and the launcher pick up the installed icon. The compiled-in copy covers
-    // a run from build/, and needs qt6-svg's icon engine.
     app.setDesktopFileName("omarlexy");
     app.setWindowIcon(QIcon::fromTheme("omarlexy", QIcon(":/omarlexy.svg")));
 
+    if (daemonMode)
+        app.setQuitOnLastWindowClosed(false);
+
+    const bool lookMode = !qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT").isEmpty();
+
+    if (!lookMode) {
+        QLocalSocket probe;
+        probe.connectToServer(instanceServerName());
+        if (probe.waitForConnected(250)) {
+            if (daemonMode) {
+                // GUI or daemon already active; keep existing instance running.
+                probe.disconnectFromServer();
+                return 0;
+            }
+            // GUI requested: ask an active daemon to yield the port, or raise an active GUI.
+            probe.write("yield_or_raise\n");
+            probe.flush();
+            if (probe.waitForReadyRead(800)) {
+                const QByteArray reply = probe.readAll().trimmed();
+                if (reply == "raised")
+                    return 0;
+            }
+            probe.disconnectFromServer();
+            if (const QString systemctl = QStandardPaths::findExecutable("systemctl"); !systemctl.isEmpty()) {
+                QProcess stopProc;
+                stopProc.start(systemctl, {"--user", "stop", "omarlexy.service"});
+                stopProc.waitForFinished(1500);
+            }
+            QThread::msleep(120);
+        } else if (!daemonMode) {
+            if (const QString systemctl = QStandardPaths::findExecutable("systemctl"); !systemctl.isEmpty()) {
+                QProcess stopProc;
+                stopProc.start(systemctl, {"--user", "stop", "omarlexy.service"});
+                stopProc.waitForFinished(1000);
+            }
+        }
+    }
+
     QQuickStyle::setStyle("Material");
 
-    // Installed before anything is translated, and every qsTr() binding is
-    // re-evaluated when the Omarchy language changes.
     Translator translator;
     app.installTranslator(&translator);
 
@@ -51,25 +102,72 @@ int main(int argc, char *argv[]) {
     syncTheme();
     QObject::connect(&theme, &Theme::changed, &backend, syncTheme);
 
+    QLocalServer instanceServer;
+    QQuickWindow *mainWindow = nullptr;
+
+    if (!lookMode) {
+        QLocalServer::removeServer(instanceServerName());
+        if (instanceServer.listen(instanceServerName())) {
+            QObject::connect(&instanceServer, &QLocalServer::newConnection, &app, [&]() {
+                while (QLocalSocket *conn = instanceServer.nextPendingConnection()) {
+                    QObject::connect(conn, &QLocalSocket::readyRead, &app, [conn, daemonMode, &mainWindow, &backend, &app]() {
+                        const QByteArray cmd = conn->readAll().trimmed();
+                        if (cmd == "yield_or_raise") {
+                            if (daemonMode) {
+                                conn->write("yielding\n");
+                                conn->flush();
+                                conn->disconnectFromServer();
+                                backend.server()->stop();
+                                app.quit();
+                            } else {
+                                if (mainWindow) {
+                                    mainWindow->show();
+                                    mainWindow->raise();
+                                    mainWindow->requestActivate();
+                                }
+                                conn->write("raised\n");
+                                conn->flush();
+                                conn->disconnectFromServer();
+                            }
+                        }
+                    });
+                    QObject::connect(conn, &QLocalSocket::disconnected, conn, &QObject::deleteLater);
+                }
+            });
+        }
+    }
+
     QQmlApplicationEngine engine;
-    engine.addImageProvider("qr", backend.createQrProvider());
-    engine.addImageProvider("camera", backend.createCameraProvider());
-    QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
-    engine.rootContext()->setContextProperty("translator", &translator);
-    engine.rootContext()->setContextProperty("theme", &theme);
-    engine.rootContext()->setContextProperty("backend", &backend);
-    engine.load(QUrl("qrc:/Main.qml"));
-    if (engine.rootObjects().isEmpty())
-        return 1;
+    if (!daemonMode) {
+        engine.addImageProvider("qr", backend.createQrProvider());
+        engine.addImageProvider("camera", backend.createCameraProvider());
+        QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        if (engine.rootObjects().isEmpty())
+            return 1;
 
-    if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()))
-        backend.setWindow(window);
+        if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst())) {
+            mainWindow = window;
+            backend.setWindow(window);
+        }
 
-    // `omarchy agent look app` runs the app offscreen with these set, to see
-    // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
-    // press the keys in OMARCHY_LOOK_KEYS through the window's Shortcuts,
-    // save it once it has settled, and quit.
-    if (const QString shot = qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT"); !shot.isEmpty()) {
+        if (!lookMode) {
+            QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&]() {
+                instanceServer.close();
+                backend.server()->stop();
+                if (backend.backgroundServiceEnabled()) {
+                    if (const QString systemctl = QStandardPaths::findExecutable("systemctl"); !systemctl.isEmpty())
+                        QProcess::startDetached(systemctl, {"--user", "start", "omarlexy.service"});
+                }
+            });
+        }
+    }
+
+    if (lookMode) {
+        const QString shot = qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT");
         const QStringList size = qEnvironmentVariable("OMARCHY_LOOK_SIZE").split('x');
         if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()); window && size.size() == 2)
             window->resize(size[0].toInt(), size[1].toInt());

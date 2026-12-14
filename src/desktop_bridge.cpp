@@ -479,6 +479,7 @@ QVariantMap DesktopBridge::readSystemStats() {
     stats.insert("liveScreenStreaming", liveScreenStreaming());
     stats.insert("omarchyAvailable", omarchyAvailable());
     stats.insert("grimAvailable", grimAvailable());
+    stats.insert("laptopLocked", isScreenLocked());
 
     return stats;
 }
@@ -623,6 +624,127 @@ void DesktopBridge::lockScreen() {
     const QString loginctl = QStandardPaths::findExecutable("loginctl");
     if (!loginctl.isEmpty())
         QProcess::startDetached(loginctl, {"lock-session"});
+}
+
+bool DesktopBridge::isScreenLocked() const {
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+        return false;
+    QString shellBin = QStandardPaths::findExecutable("omarchy-shell");
+    if (shellBin.isEmpty() && QFileInfo::exists("/usr/share/omarchy/bin/omarchy-shell"))
+        shellBin = QStringLiteral("/usr/share/omarchy/bin/omarchy-shell");
+    if (shellBin.isEmpty())
+        return false;
+    QProcess p;
+    p.start(shellBin, {"lock", "isLocked"});
+    if (!p.waitForFinished(350))
+        return false;
+    return QString::fromUtf8(p.readAllStandardOutput()).trimmed() == QLatin1String("true");
+}
+
+void DesktopBridge::unlockScreenWithPassword(const QString &password) {
+    if (password.isEmpty() || !isScreenLocked())
+        return;
+    QString shellBin = QStandardPaths::findExecutable("omarchy-shell");
+    if (shellBin.isEmpty() && QFileInfo::exists("/usr/share/omarchy/bin/omarchy-shell"))
+        shellBin = QStringLiteral("/usr/share/omarchy/bin/omarchy-shell");
+    if (!shellBin.isEmpty())
+        QProcess::startDetached(shellBin, {"lock", "wake"});
+
+    const QString wtype = QStandardPaths::findExecutable("wtype");
+    if (wtype.isEmpty())
+        return;
+
+    // Wake DPMS and give LockView focus before typing via stdin so the
+    // password never appears in /proc/<pid>/cmdline.
+    QTimer::singleShot(350, this, [this, wtype, password]() {
+        auto *typeProc = new QProcess(this);
+        connect(typeProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                this, [typeProc, wtype](int, QProcess::ExitStatus) {
+                    typeProc->deleteLater();
+                    QProcess::startDetached(wtype, {"-k", "Return"});
+                });
+        typeProc->start(wtype, {"-d", "5", "-"});
+        if (typeProc->waitForStarted(400)) {
+            typeProc->write(password.toUtf8());
+            typeProc->closeWriteChannel();
+        } else {
+            typeProc->deleteLater();
+        }
+    });
+}
+
+bool DesktopBridge::backgroundServiceEnabled() const {
+    const QString unitPath = QDir::homePath() + QStringLiteral("/.config/systemd/user/omarlexy.service");
+    const QString enabledLink = QDir::homePath()
+        + QStringLiteral("/.config/systemd/user/graphical-session.target.wants/omarlexy.service");
+    const QString defaultLink = QDir::homePath()
+        + QStringLiteral("/.config/systemd/user/default.target.wants/omarlexy.service");
+    return QFileInfo::exists(unitPath)
+        && (QFileInfo::exists(enabledLink) || QFileInfo::exists(defaultLink));
+}
+
+bool DesktopBridge::setBackgroundServiceEnabled(bool enabled, QString *errorOut) {
+    const QString unitDir = QDir::homePath() + QStringLiteral("/.config/systemd/user");
+    const QString unitPath = unitDir + QStringLiteral("/omarlexy.service");
+    const QString systemctl = QStandardPaths::findExecutable("systemctl");
+    if (systemctl.isEmpty()) {
+        if (errorOut)
+            *errorOut = QStringLiteral("systemctl not found");
+        return false;
+    }
+
+    if (enabled) {
+        QDir(unitDir).mkpath(".");
+        QString binPath = QCoreApplication::applicationFilePath();
+        const QString installed = QDir::homePath() + QStringLiteral("/.local/bin/omarlexy");
+        if (QFileInfo::exists(installed))
+            binPath = installed;
+
+        const QString unit = QStringLiteral(
+            "[Unit]\n"
+            "Description=Omarlexy Background Companion Bridge\n"
+            "After=graphical-session.target network-online.target\n"
+            "PartOf=graphical-session.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "ExecStart=%1 --daemon\n"
+            "Restart=on-failure\n"
+            "RestartSec=2\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n").arg(binPath);
+
+        QSaveFile f(unitPath);
+        f.setDirectWriteFallback(false);
+        if (!f.open(QIODevice::WriteOnly)) {
+            if (errorOut)
+                *errorOut = QStringLiteral("Failed to write systemd unit file");
+            return false;
+        }
+        f.write(unit.toUtf8());
+        if (!f.commit()) {
+            if (errorOut)
+                *errorOut = QStringLiteral("Failed to commit systemd unit file");
+            return false;
+        }
+        QProcess p1;
+        p1.start(systemctl, {"--user", "daemon-reload"});
+        p1.waitForFinished(2000);
+        QProcess p2;
+        p2.start(systemctl, {"--user", "enable", "omarlexy.service"});
+        p2.waitForFinished(2000);
+        emit statusMessage(tr("Enabled background Omarlexy service (stays active when closed or locked)"), false);
+        return p2.exitCode() == 0;
+    } else {
+        QProcess p1;
+        p1.start(systemctl, {"--user", "disable", "--now", "omarlexy.service"});
+        p1.waitForFinished(2000);
+        QFile::remove(unitPath);
+        QProcess p2;
+        p2.start(systemctl, {"--user", "daemon-reload"});
+        p2.waitForFinished(2000);
+        emit statusMessage(tr("Disabled background Omarlexy service"), false);
+        return true;
+    }
 }
 
 void DesktopBridge::captureScreenshot(std::function<void(bool, const QByteArray &, const QString &)> callback) {

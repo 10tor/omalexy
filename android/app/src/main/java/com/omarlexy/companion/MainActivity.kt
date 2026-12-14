@@ -27,6 +27,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.inputmethod.EditorInfo
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -81,6 +82,8 @@ class MainActivity : AppCompatActivity() {
 
     // Tab 0: Link & Share
     private lateinit var linkStatusCard: TextView
+    private lateinit var reconnectCard: LinearLayout
+    private lateinit var reconnectBtn: MaterialButton
     private lateinit var connectedActionsCard: LinearLayout
     private lateinit var connectedHostText: TextView
     private lateinit var showPairToggleBtn: MaterialButton
@@ -98,6 +101,9 @@ class MainActivity : AppCompatActivity() {
     private val lockNotices = ArrayList<LinearLayout>()
     private val unlockErrorLabels = ArrayList<TextView>()
     private val unlockButtons = ArrayList<MaterialButton>()
+    private val bioUnlockButtons = ArrayList<MaterialButton>()
+    private val bioScreenUnlockButtons = ArrayList<MaterialButton>()
+    private lateinit var unlockLaptopScreenBtn: MaterialButton
 
     // Tab 1: Screen & Pad
     private lateinit var screenContent: ScrollView
@@ -271,6 +277,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        LinkService.instance?.triggerReconnectNow()
+        updatePairingCardsVisibility()
+        updateBioButtonsVisibility()
         if (currentTab == 3 && LinkState.unlocked.value) {
             startStatsPolling()
         }
@@ -503,6 +512,11 @@ class MainActivity : AppCompatActivity() {
         if (!connected) {
             forceShowPairing = false
         }
+        val savedHost = LinkState.savedHostHint.value.ifBlank { LinkService.instance?.lastSavedHost().orEmpty() }
+        val hasSaved = !connected && (LinkService.instance?.hasSavedLaptop() == true || savedHost.isNotBlank())
+        reconnectCard.visibility = if (hasSaved) View.VISIBLE else View.GONE
+        reconnectBtn.text = if (savedHost.isNotBlank()) "Reconnect to $savedHost" else "Reconnect Now"
+
         connectedActionsCard.visibility = if (connected) View.VISIBLE else View.GONE
         val showPairForms = !connected || forceShowPairing
         pairCard.visibility = if (showPairForms) View.VISIBLE else View.GONE
@@ -512,6 +526,56 @@ class MainActivity : AppCompatActivity() {
         val ip = LinkState.pairedIp.value
         val port = LinkState.pairedPort.value
         connectedHostText.text = if (ip.isNotBlank()) "Connected to $host ($ip:$port)" else "Connected to $host"
+    }
+
+    private fun currentHostKey(): String =
+        LinkState.pairedFingerprint.value.ifBlank {
+            LinkState.pairedHostName.value.ifBlank {
+                LinkState.savedHostHint.value.ifBlank { "default" }
+            }
+        }
+
+    private fun updateBioButtonsVisibility() {
+        val enrolled = BiometricAuthHelper.isAvailable(this) &&
+            BiometricAuthHelper.isEnrolledForHost(this, currentHostKey())
+        val vis = if (enrolled) View.VISIBLE else View.GONE
+        bioUnlockButtons.forEach { it.visibility = vis }
+        bioScreenUnlockButtons.forEach { it.visibility = vis }
+        if (::unlockLaptopScreenBtn.isInitialized) {
+            unlockLaptopScreenBtn.visibility = if (LinkState.laptopLocked.value || enrolled) View.VISIBLE else View.GONE
+            unlockLaptopScreenBtn.text = if (LinkState.laptopLocked.value) {
+                if (enrolled) "Unlock Laptop Screen (Fingerprint)" else "Unlock Laptop Screen"
+            } else {
+                if (enrolled) "Unlock Screen with Fingerprint" else "Unlock Laptop Screen"
+            }
+        }
+    }
+
+    private fun unlockWithFingerprint(alsoUnlockLaptopScreen: Boolean) {
+        if (!LinkState.connected.value) {
+            Toast.makeText(this, "Connect to your Omarchy laptop first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val key = currentHostKey()
+        BiometricAuthHelper.decryptPassword(
+            activity = this,
+            hostKey = key,
+            title = if (alsoUnlockLaptopScreen) "Unlock Laptop Screen" else "Unlock Omarlexy Remote",
+            subtitle = "Use your phone fingerprint to verify your laptop account",
+            onResult = { pw, err ->
+                if (pw != null) {
+                    if (LinkState.unlocked.value && alsoUnlockLaptopScreen) {
+                        LinkService.instance?.unlockLaptopScreen(pw)
+                        Toast.makeText(this, "Unlocking laptop screen...", Toast.LENGTH_SHORT).show()
+                    } else {
+                        LinkService.instance?.authenticateLaptop(pw, unlockScreen = alsoUnlockLaptopScreen)
+                    }
+                } else if (!err.isNullOrBlank() && err != "Cancelled") {
+                    Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                    updateBioButtonsVisibility()
+                }
+            }
+        )
     }
 
     private fun launchQrScanner() {
@@ -614,6 +678,17 @@ class MainActivity : AppCompatActivity() {
             LinkState.connected.collectLatest { ok ->
                 statusHeader.setTextColor(if (ok) palette.success else palette.textSecondary)
                 updatePairingCardsVisibility()
+                updateBioButtonsVisibility()
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.savedHostHint.collectLatest {
+                updatePairingCardsVisibility()
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.laptopLocked.collectLatest {
+                updateBioButtonsVisibility()
             }
         }
         lifecycleScope.launch {
@@ -632,11 +707,21 @@ class MainActivity : AppCompatActivity() {
                     discoveredBox.addView(secondaryLabel("No laptops found yet — tap Scan Wi-Fi", 13f))
                 } else {
                     for (h in hosts) {
-                        val b = tonalButton("${h.host} (${h.ip}:${h.tlsPort})") {
-                            ipInput.setText(h.ip)
-                            portInput.setText(h.tlsPort.toString())
-                            codeInput.requestFocus()
-                            Toast.makeText(this@MainActivity, "Enter 6-digit code shown on ${h.host}", Toast.LENGTH_SHORT).show()
+                        val savedTok = LinkService.instance?.savedTokenFor(h.fingerprint, h.host)
+                        val title = if (!savedTok.isNullOrBlank()) {
+                            "Reconnect: ${h.host} (${h.ip})"
+                        } else {
+                            "${h.host} (${h.ip}:${h.tlsPort})"
+                        }
+                        val b = tonalButton(title) {
+                            if (!savedTok.isNullOrBlank()) {
+                                LinkService.instance?.connectAndPair(h.ip, h.tlsPort, "", h.fingerprint, savedTok)
+                            } else {
+                                ipInput.setText(h.ip)
+                                portInput.setText(h.tlsPort.toString())
+                                codeInput.requestFocus()
+                                Toast.makeText(this@MainActivity, "Enter 6-digit code shown on ${h.host}", Toast.LENGTH_SHORT).show()
+                            }
                         }
                         discoveredBox.addView(b, fullWidthBtnParams(top = 6))
                     }
@@ -653,6 +738,22 @@ class MainActivity : AppCompatActivity() {
                 remoteScroll.visibility = bodyVis
                 omarchyScroll.visibility = bodyVis
                 updateHeaderButtons()
+                updateBioButtonsVisibility()
+
+                if (unlocked) {
+                    val enrollPw = LinkState.pendingBioEnrollPassword.value
+                    if (!enrollPw.isNullOrEmpty()) {
+                        LinkState.pendingBioEnrollPassword.value = null
+                        BiometricAuthHelper.enrollPassword(this@MainActivity, currentHostKey(), enrollPw) { ok, msg ->
+                            if (ok) {
+                                Toast.makeText(this@MainActivity, "Phone Fingerprint Unlock enabled", Toast.LENGTH_SHORT).show()
+                            } else if (!msg.isNullOrBlank() && msg != "Cancelled") {
+                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                            }
+                            updateBioButtonsVisibility()
+                        }
+                    }
+                }
 
                 if (unlocked && currentTab == 2 && !LinkState.ptyOpen.value) {
                     openPtySession()
@@ -847,7 +948,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showPasswordPrompt() {
+    private fun showPasswordPrompt(defaultUnlockScreen: Boolean = false) {
         if (!LinkState.connected.value) {
             Toast.makeText(this, "Connect to your Omarchy laptop first", Toast.LENGTH_SHORT).show()
             return
@@ -861,12 +962,36 @@ class MainActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         wrap.addView(input)
+
+        val bioAvailable = BiometricAuthHelper.isAvailable(this)
+        val saveBioCheck = CheckBox(this).apply {
+            text = "Enable Phone Fingerprint Unlock"
+            isChecked = bioAvailable
+            visibility = if (bioAvailable) View.VISIBLE else View.GONE
+        }
+        val unlockScreenCheck = CheckBox(this).apply {
+            text = "Also unlock laptop lock screen"
+            isChecked = defaultUnlockScreen || LinkState.laptopLocked.value
+        }
+        wrap.addView(saveBioCheck)
+        wrap.addView(unlockScreenCheck)
+
         MaterialAlertDialogBuilder(this)
             .setTitle("Unlock Laptop Remote & Screen")
             .setMessage("Verified directly against your laptop's PAM password.")
             .setView(wrap)
             .setPositiveButton("Unlock") { _, _ ->
-                LinkService.instance?.authenticateLaptop(input.text.toString())
+                val pw = input.text.toString()
+                if (bioAvailable && saveBioCheck.isChecked && pw.isNotEmpty()) {
+                    LinkState.pendingBioEnrollPassword.value = pw
+                } else {
+                    LinkState.pendingBioEnrollPassword.value = null
+                }
+                if (LinkState.unlocked.value && unlockScreenCheck.isChecked) {
+                    LinkService.instance?.unlockLaptopScreen(pw)
+                } else {
+                    LinkService.instance?.authenticateLaptop(pw, unlockScreen = unlockScreenCheck.isChecked)
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -898,9 +1023,21 @@ class MainActivity : AppCompatActivity() {
         unlockErrorLabels.add(errTv)
         card.addView(errTv)
 
+        val bioBtn = primaryButton("Unlock with Phone Fingerprint") {
+            unlockWithFingerprint(alsoUnlockLaptopScreen = false)
+        }.apply { visibility = View.GONE }
+        bioUnlockButtons.add(bioBtn)
+        card.addView(bioBtn, fullWidthBtnParams(top = 4))
+
+        val bioScreenBtn = tonalButton("Unlock Laptop Screen + Remote") {
+            unlockWithFingerprint(alsoUnlockLaptopScreen = true)
+        }.apply { visibility = View.GONE }
+        bioScreenUnlockButtons.add(bioScreenBtn)
+        card.addView(bioScreenBtn, fullWidthBtnParams(top = 8))
+
         val btn = primaryButton("Unlock with Laptop Password") { showPasswordPrompt() }
         unlockButtons.add(btn)
-        card.addView(btn, fullWidthBtnParams(top = 4))
+        card.addView(btn, fullWidthBtnParams(top = 8))
         box.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         lockNotices.add(box)
         return box
@@ -926,6 +1063,18 @@ class MainActivity : AppCompatActivity() {
         col.addView(linkStatusCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(12)
         })
+
+        // Shown when disconnected but previously paired (no rescan needed)
+        reconnectCard = cardContainer().apply { visibility = View.GONE }
+        reconnectCard.addView(accentLabel("Saved Laptop", 14f))
+        reconnectCard.addView(secondaryLabel("Auto-reconnecting over Wi-Fi without rescanning QR.", 12f).apply {
+            setPadding(0, dp(4), 0, dp(10))
+        })
+        reconnectBtn = primaryButton("Reconnect Now") {
+            LinkService.instance?.triggerReconnectNow()
+        }
+        reconnectCard.addView(reconnectBtn, fullWidthBtnParams())
+        col.addView(reconnectCard, cardParams())
 
         // Shown when already connected (replaces Pair/Manual cards unless user asks to switch)
         connectedActionsCard = cardContainer().apply { visibility = View.GONE }
@@ -1598,6 +1747,15 @@ class MainActivity : AppCompatActivity() {
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.lock"))
         }, weightBtnParams(start = 6))
         quickCard.addView(qRow2)
+
+        unlockLaptopScreenBtn = primaryButton("Unlock Laptop Screen (Fingerprint)") {
+            if (BiometricAuthHelper.isAvailable(this) && BiometricAuthHelper.isEnrolledForHost(this, currentHostKey())) {
+                unlockWithFingerprint(alsoUnlockLaptopScreen = true)
+            } else {
+                showPasswordPrompt(defaultUnlockScreen = true)
+            }
+        }.apply { visibility = View.GONE }
+        quickCard.addView(unlockLaptopScreenBtn, fullWidthBtnParams(bottom = 8))
 
         screenshotView = ImageView(this).apply {
             visibility = View.GONE

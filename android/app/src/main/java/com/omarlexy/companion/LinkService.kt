@@ -24,12 +24,17 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.telephony.TelephonyManager
 import android.util.Base64
@@ -78,12 +83,21 @@ class LinkService : Service() {
     }
 
     private val txExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var socket: SSLSocket? = null
     @Volatile
     private var outStream: DataOutputStream? = null
     @Volatile
     private var explicitConnectIssued = false
+    @Volatile
+    private var userDisconnected = false
+    @Volatile
+    private var connectingNow = false
+    @Volatile
+    private var reconnectScheduled = false
+    private var reconnectBackoffMs = 2000L
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private var clipboardManager: ClipboardManager? = null
     private var lastClipText = ""
@@ -164,11 +178,14 @@ class LinkService : Service() {
             this, callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED
         )
 
-        Handler(mainLooper).postDelayed({
-            if (!explicitConnectIssued && !LinkState.connected.value) {
-                autoReconnectIfPaired()
+        registerWifiCallback()
+        LinkState.savedHostHint.value = lastSavedHost()
+
+        mainHandler.postDelayed({
+            if (!explicitConnectIssued && !LinkState.connected.value && !userDisconnected) {
+                triggerReconnectNow()
             }
-        }, 250)
+        }, 200)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -192,6 +209,13 @@ class LinkService : Service() {
 
     override fun onDestroy() {
         instance = null
+        mainHandler.removeCallbacksAndMessages(null)
+        try {
+            networkCallback?.let {
+                (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(it)
+            }
+        } catch (_: Exception) {
+        }
         stopCameraStream()
         PhoneHelpers.stopFindPhoneAlarm(this)
         try {
@@ -275,79 +299,259 @@ class LinkService : Service() {
         }.start()
     }
 
-    fun discoverOnLan() {
-        LinkState.statusText.value = "Scanning Wi-Fi for Omarchy laptops..."
-        Thread {
-            val seen = HashSet<String>()
-            val found = ArrayList<DiscoveredHost>()
-            val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val lock = wifiMgr?.createMulticastLock("omarlexy_discover")?.apply {
-                setReferenceCounted(false)
-                acquire()
+    private fun registerWifiCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!LinkState.connected.value && !userDisconnected && hasSavedLaptop()) {
+                        reconnectBackoffMs = 2000L
+                        mainHandler.postDelayed({ triggerReconnectNow() }, 400)
+                    }
+                }
             }
-            try {
-                DatagramSocket().use { udp ->
-                    udp.broadcast = true
-                    udp.soTimeout = 1500
-                    val msg = "OMARLEXY_DISCOVER".toByteArray()
+            networkCallback = cb
+            cm.registerNetworkCallback(req, cb)
+        } catch (_: Exception) {
+        }
+    }
 
-                    val targets = LinkedHashSet<InetAddress>()
-                    targets.add(InetAddress.getByName("255.255.255.255"))
+    private fun loadSavedLaptops(): JSONArray {
+        val raw = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("saved_laptops", null)
+        return try {
+            if (raw.isNullOrBlank()) JSONArray() else JSONArray(raw)
+        } catch (_: Exception) {
+            JSONArray()
+        }
+    }
+
+    private fun saveLaptopRecord(host: String, ip: String, port: Int, token: String, fp: String) {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val arr = loadSavedLaptops()
+        val updated = JSONArray()
+        val record = JSONObject()
+            .put("host", host)
+            .put("ip", ip)
+            .put("port", port)
+            .put("deviceToken", token)
+            .put("fingerprint", fp)
+        updated.put(record)
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val itemFp = item.optString("fingerprint")
+            val itemHost = item.optString("host")
+            val same = (fp.isNotBlank() && itemFp.equals(fp, ignoreCase = true)) ||
+                (fp.isBlank() && itemHost.equals(host, ignoreCase = true))
+            if (!same) updated.put(item)
+        }
+        prefs.edit()
+            .putString("last_host", host)
+            .putString("last_ip", ip)
+            .putInt("last_port", port)
+            .putString("device_token", token)
+            .putString("fingerprint", fp)
+            .putString("saved_laptops", updated.toString())
+            .apply()
+        LinkState.savedHostHint.value = host
+    }
+
+    private fun clearSavedTokenFor(ip: String, fp: String) {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val arr = loadSavedLaptops()
+        val kept = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val itemFp = item.optString("fingerprint")
+            val itemIp = item.optString("ip")
+            val match = (fp.isNotBlank() && itemFp.equals(fp, ignoreCase = true)) || itemIp == ip
+            if (!match) kept.put(item)
+        }
+        val ed = prefs.edit().putString("saved_laptops", kept.toString())
+        if (prefs.getString("last_ip", "") == ip || (fp.isNotBlank() && prefs.getString("fingerprint", "").equals(fp, true))) {
+            ed.remove("device_token")
+        }
+        ed.apply()
+        LinkState.savedHostHint.value = lastSavedHost()
+    }
+
+    fun hasSavedLaptop(): Boolean {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        return !prefs.getString("device_token", null).isNullOrEmpty() || loadSavedLaptops().length() > 0
+    }
+
+    fun lastSavedHost(): String {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val direct = prefs.getString("last_host", "").orEmpty()
+        if (direct.isNotBlank()) return direct
+        val arr = loadSavedLaptops()
+        return if (arr.length() > 0) arr.optJSONObject(0)?.optString("host").orEmpty() else ""
+    }
+
+    fun savedTokenFor(fingerprint: String, host: String): String? {
+        val arr = loadSavedLaptops()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val fp = item.optString("fingerprint")
+            val h = item.optString("host")
+            val tok = item.optString("deviceToken")
+            if (tok.isBlank()) continue
+            if (fingerprint.isNotBlank() && fp.equals(fingerprint, ignoreCase = true)) return tok
+            if (host.isNotBlank() && h.equals(host, ignoreCase = true)) return tok
+        }
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val lastFp = prefs.getString("fingerprint", "").orEmpty()
+        val lastHost = prefs.getString("last_host", "").orEmpty()
+        val lastTok = prefs.getString("device_token", "").orEmpty()
+        if (lastTok.isNotBlank() && ((fingerprint.isNotBlank() && lastFp.equals(fingerprint, true))
+                || (host.isNotBlank() && lastHost.equals(host, true)))) {
+            return lastTok
+        }
+        return null
+    }
+
+    fun triggerReconnectNow() {
+        userDisconnected = false
+        reconnectBackoffMs = 2000L
+        if (LinkState.connected.value || connectingNow) return
+        if (!hasSavedLaptop()) return
+        Thread { attemptAutoReconnectOnce() }.start()
+    }
+
+    private fun scheduleReconnect() {
+        if (userDisconnected || LinkState.connected.value || !hasSavedLaptop() || reconnectScheduled) return
+        reconnectScheduled = true
+        val delay = reconnectBackoffMs
+        reconnectBackoffMs = (reconnectBackoffMs * 2).coerceAtMost(12000L)
+        mainHandler.postDelayed({
+            reconnectScheduled = false
+            if (!userDisconnected && !LinkState.connected.value && !connectingNow) {
+                Thread { attemptAutoReconnectOnce() }.start()
+            }
+        }, delay)
+    }
+
+    private fun scanLanBeaconsSync(): List<DiscoveredHost> {
+        val seen = HashSet<String>()
+        val found = ArrayList<DiscoveredHost>()
+        val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val lock = wifiMgr?.createMulticastLock("omarlexy_discover")?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+        try {
+            DatagramSocket().use { udp ->
+                udp.broadcast = true
+                udp.soTimeout = 1300
+                val msg = "OMARLEXY_DISCOVER".toByteArray()
+
+                val targets = LinkedHashSet<InetAddress>()
+                targets.add(InetAddress.getByName("255.255.255.255"))
+                try {
+                    val ifaces = NetworkInterface.getNetworkInterfaces()
+                    while (ifaces.hasMoreElements()) {
+                        val iface = ifaces.nextElement()
+                        if (!iface.isUp || iface.isLoopback) continue
+                        for (ia in iface.interfaceAddresses) {
+                            val bcast = ia.broadcast
+                            if (bcast is Inet4Address) targets.add(bcast)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+
+                for (addr in targets) {
                     try {
-                        val ifaces = NetworkInterface.getNetworkInterfaces()
-                        while (ifaces.hasMoreElements()) {
-                            val iface = ifaces.nextElement()
-                            if (!iface.isUp || iface.isLoopback) continue
-                            for (ia in iface.interfaceAddresses) {
-                                val bcast = ia.broadcast
-                                if (bcast is Inet4Address) targets.add(bcast)
+                        udp.send(DatagramPacket(msg, msg.size, addr, 45920))
+                    } catch (_: Exception) {
+                    }
+                }
+
+                val buf = ByteArray(4096)
+                val deadline = System.currentTimeMillis() + 1400
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        udp.receive(pkt)
+                        val json = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
+                        if (json.optString("type") == "omarlexy.beacon") {
+                            val ip = json.optString("ip", pkt.address.hostAddress ?: "")
+                            val port = json.optInt("tlsPort", 45921)
+                            if (seen.add("$ip:$port")) {
+                                found.add(
+                                    DiscoveredHost(
+                                        host = json.optString("host", "Omarchy"),
+                                        ip = ip,
+                                        tlsPort = port,
+                                        httpPort = json.optInt("httpPort", 45922),
+                                        fingerprint = json.optString("fingerprint", ""),
+                                        user = json.optString("user", "")
+                                    )
+                                )
                             }
                         }
                     } catch (_: Exception) {
+                        break
                     }
-
-                    for (addr in targets) {
-                        try {
-                            udp.send(DatagramPacket(msg, msg.size, addr, 45920))
-                        } catch (_: Exception) {
-                        }
-                    }
-
-                    val buf = ByteArray(4096)
-                    val deadline = System.currentTimeMillis() + 1600
-                    while (System.currentTimeMillis() < deadline) {
-                        try {
-                            val pkt = DatagramPacket(buf, buf.size)
-                            udp.receive(pkt)
-                            val json = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
-                            if (json.optString("type") == "omarlexy.beacon") {
-                                val ip = json.optString("ip", pkt.address.hostAddress ?: "")
-                                val port = json.optInt("tlsPort", 45921)
-                                if (seen.add("$ip:$port")) {
-                                    found.add(
-                                        DiscoveredHost(
-                                            host = json.optString("host", "Omarchy"),
-                                            ip = ip,
-                                            tlsPort = port,
-                                            httpPort = json.optInt("httpPort", 45922),
-                                            fingerprint = json.optString("fingerprint", ""),
-                                            user = json.optString("user", "")
-                                        )
-                                    )
-                                }
-                            }
-                        } catch (_: Exception) {
-                            break
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                try {
-                    lock?.release()
-                } catch (_: Exception) {
                 }
             }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                lock?.release()
+            } catch (_: Exception) {
+            }
+        }
+        return found
+    }
+
+    private fun attemptAutoReconnectOnce() {
+        if (LinkState.connected.value || connectingNow || userDisconnected) return
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val lastIp = prefs.getString("last_ip", null)
+        val lastPort = prefs.getInt("last_port", 45921)
+        val lastTok = prefs.getString("device_token", null)
+        val lastFp = prefs.getString("fingerprint", "").orEmpty()
+
+        // 1. Discover current beacons on Wi-Fi first if possible; match by fingerprint/host so IP changes heal automatically.
+        val beacons = scanLanBeaconsSync()
+        if (beacons.isNotEmpty()) {
+            LinkState.discoveredHosts.value = beacons
+            for (b in beacons) {
+                val savedTok = savedTokenFor(b.fingerprint, b.host)
+                if (!savedTok.isNullOrBlank()) {
+                    connectAndPair(b.ip, b.tlsPort, "", b.fingerprint, savedTok)
+                    return
+                }
+            }
+        }
+
+        // 2. Fallback to last known IP/port directly.
+        if (!lastIp.isNullOrBlank() && !lastTok.isNullOrBlank()) {
+            connectAndPair(lastIp, lastPort, "", lastFp, lastTok)
+            return
+        }
+
+        val arr = loadSavedLaptops()
+        if (arr.length() > 0) {
+            val first = arr.optJSONObject(0)
+            val ip = first?.optString("ip").orEmpty()
+            val port = first?.optInt("port", 45921) ?: 45921
+            val tok = first?.optString("deviceToken").orEmpty()
+            val fp = first?.optString("fingerprint").orEmpty()
+            if (ip.isNotBlank() && tok.isNotBlank()) {
+                connectAndPair(ip, port, "", fp, tok)
+                return
+            }
+        }
+    }
+
+    fun discoverOnLan() {
+        LinkState.statusText.value = "Scanning Wi-Fi for Omarchy laptops..."
+        Thread {
+            val found = scanLanBeaconsSync()
             LinkState.discoveredHosts.value = found
             LinkState.statusText.value = if (found.isEmpty()) {
                 "No laptops answered on Wi-Fi (port 45920/udp) — enter IP & code or scan QR"
@@ -355,15 +559,6 @@ class LinkService : Service() {
                 "Found ${found.size} Omarchy laptop(s) on Wi-Fi"
             }
         }.start()
-    }
-
-    private fun autoReconnectIfPaired() {
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val ip = prefs.getString("last_ip", null) ?: return
-        val port = prefs.getInt("last_port", 45921)
-        val token = prefs.getString("device_token", null) ?: return
-        val fp = prefs.getString("fingerprint", "").orEmpty()
-        connectAndPair(ip, port, "", fp, token)
     }
 
     fun connectAndPair(
@@ -374,22 +569,24 @@ class LinkService : Service() {
         existingToken: String = ""
     ) {
         explicitConnectIssued = true
-        disconnect()
+        userDisconnected = false
+        disconnectInternal(manual = false)
+        connectingNow = true
         LinkState.statusText.value = "Connecting to $ip:$port..."
         Thread {
             var mySock: SSLSocket? = null
+            var serverFp = expectedFingerprint
             try {
                 val trustMgr = object : X509TrustManager {
                     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
                     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                         if (chain.isNullOrEmpty()) throw CertificateException("No certificate")
-                        if (expectedFingerprint.isNotEmpty()) {
-                            val digest = MessageDigest.getInstance("SHA-256").digest(chain[0].encoded)
-                            val hex = digest.joinToString("") { "%02x".format(it) }
-                            if (!hex.equals(expectedFingerprint, ignoreCase = true)) {
-                                throw CertificateException("Certificate fingerprint mismatch")
-                            }
+                        val digest = MessageDigest.getInstance("SHA-256").digest(chain[0].encoded)
+                        val hex = digest.joinToString("") { "%02x".format(it) }
+                        if (expectedFingerprint.isNotEmpty() && !hex.equals(expectedFingerprint, ignoreCase = true)) {
+                            throw CertificateException("Certificate fingerprint mismatch")
                         }
+                        serverFp = hex
                     }
                     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
                 }
@@ -397,12 +594,13 @@ class LinkService : Service() {
                 val ctx = SSLContext.getInstance("TLS")
                 ctx.init(null, arrayOf<TrustManager>(trustMgr), null)
                 val sock = ctx.socketFactory.createSocket() as SSLSocket
-                sock.connect(InetSocketAddress(ip, port), 5000)
+                sock.connect(InetSocketAddress(ip, port), 3500)
                 sock.startHandshake()
 
                 mySock = sock
                 socket = sock
                 outStream = DataOutputStream(sock.outputStream)
+                connectingNow = false
 
                 val req = JSONObject()
                     .put("type", "pair.request")
@@ -421,18 +619,19 @@ class LinkService : Service() {
                     val buf = ByteArray(len)
                     input.readFully(buf)
                     val obj = JSONObject(String(buf, Charsets.UTF_8))
-                    handlePacket(ip, port, expectedFingerprint, obj)
+                    handlePacket(ip, port, serverFp, obj)
                 }
             } catch (e: Exception) {
                 if (socket === mySock || socket == null) {
                     val msg = e.message ?: "error"
                     LinkState.statusText.value = if (msg.contains("timed out", true) || msg.contains("refused", true)) {
-                        "Cannot reach $ip:$port — check Omarlexy is open & ports 45920-45922 are allowed"
+                        "Cannot reach $ip:$port — check Omarlexy is running on laptop"
                     } else {
                         "Disconnected: $msg"
                     }
                 }
             } finally {
+                connectingNow = false
                 if (socket === mySock || socket == null) {
                     LinkState.connected.value = false
                     LinkState.unlocked.value = false
@@ -441,12 +640,22 @@ class LinkService : Service() {
                     LinkState.ptyOpen.value = false
                     LinkState.liveScreenActive.value = false
                     updateNotification("Disconnected")
+                    if (!userDisconnected && hasSavedLaptop()) {
+                        scheduleReconnect()
+                    }
                 }
             }
         }.start()
     }
 
     fun disconnect() {
+        disconnectInternal(manual = true)
+    }
+
+    private fun disconnectInternal(manual: Boolean) {
+        if (manual) {
+            userDisconnected = true
+        }
         val old = socket
         socket = null
         outStream = null
@@ -487,10 +696,23 @@ class LinkService : Service() {
         sendPacket(obj)
     }
 
-    fun authenticateLaptop(password: String) {
+    fun authenticateLaptop(password: String, unlockScreen: Boolean = false) {
         LinkState.authError.value = ""
         LinkState.authPending.value = true
-        sendPacket(JSONObject().put("type", "auth.login").put("password", password))
+        sendPacket(
+            JSONObject()
+                .put("type", "auth.login")
+                .put("password", password)
+                .put("unlockScreen", unlockScreen)
+        )
+    }
+
+    fun unlockLaptopScreen(password: String) {
+        sendPrivilegedPacket(
+            JSONObject()
+                .put("type", "system.unlock_screen")
+                .put("password", password)
+        )
     }
 
     fun lockLaptopControl() {
@@ -557,23 +779,22 @@ class LinkService : Service() {
                 if (obj.optBoolean("ok")) {
                     val token = obj.optString("deviceToken")
                     val host = obj.optString("host", "Omarchy")
-                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                        .putString("last_ip", ip)
-                        .putInt("last_port", port)
-                        .putString("device_token", token)
-                        .putString("fingerprint", fingerprint)
-                        .apply()
+                    saveLaptopRecord(host, ip, port, token, fingerprint)
+                    reconnectBackoffMs = 2000L
 
                     LinkState.connected.value = true
                     LinkState.pairedHostName.value = host
                     LinkState.pairedIp.value = ip
                     LinkState.pairedPort.value = port
+                    LinkState.pairedFingerprint.value = fingerprint
+                    LinkState.laptopLocked.value = obj.optBoolean("laptopLocked", false)
                     LinkState.statusText.value = "Connected to $host"
                     updateNotification("Connected to $host")
                     sendPacket(PhoneHelpers.readTelemetry(this))
                 } else {
-                    LinkState.statusText.value = obj.optString("error", "Pairing failed")
-                    disconnect()
+                    clearSavedTokenFor(ip, fingerprint)
+                    LinkState.statusText.value = obj.optString("error", "Pairing failed — scan Pair QR once")
+                    disconnectInternal(manual = true)
                 }
             }
             "theme.palette" -> {
@@ -584,6 +805,7 @@ class LinkService : Service() {
                 if (obj.optBoolean("ok")) {
                     LinkState.authToken.value = obj.optString("authToken")
                     LinkState.unlockedUser.value = obj.optString("user")
+                    LinkState.laptopLocked.value = obj.optBoolean("laptopLocked", false)
                     LinkState.unlocked.value = true
                     LinkState.authError.value = ""
                     sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
@@ -592,6 +814,7 @@ class LinkService : Service() {
                 } else {
                     LinkState.unlocked.value = false
                     LinkState.authToken.value = ""
+                    LinkState.pendingBioEnrollPassword.value = null
                     LinkState.authError.value = obj.optString("error", "Incorrect laptop password")
                 }
             }
@@ -632,6 +855,7 @@ class LinkService : Service() {
             }
             "system.stats" -> {
                 LinkState.laptopStats.value = obj
+                LinkState.laptopLocked.value = obj.optBoolean("laptopLocked", false)
                 obj.optJSONObject("media")?.let { LinkState.mediaState.value = it }
                 if (obj.has("midiAvailable")) {
                     LinkState.midiAvailable.value = obj.optBoolean("midiAvailable", false)
