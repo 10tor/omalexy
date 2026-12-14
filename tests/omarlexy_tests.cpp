@@ -716,6 +716,94 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void telemetryAndCallAnswering() {
+        QTemporaryDir dir;
+        Backend::Options opts;
+        opts.configDir = dir.filePath("cfg");
+        opts.downloadDir = dir.filePath("dl");
+        opts.discoveryPort = 0;
+        opts.tlsPort = 0;
+        opts.httpPort = 0;
+        Backend backend(opts);
+
+        // 1. Telemetry returns bounded CPU %, accurate memory totals, loadavg & uptime
+        const QVariantMap s1 = backend.bridge()->readSystemStats();
+        QVERIFY(s1.contains("cpuPercent"));
+        QVERIFY(s1.value("cpuPercent").toInt() >= 0 && s1.value("cpuPercent").toInt() <= 100);
+        QVERIFY(s1.value("memTotalMb").toInt() > 0);
+        QVERIFY(s1.value("memPercent").toInt() >= 0 && s1.value("memPercent").toInt() <= 100);
+        QVERIFY(s1.contains("uptimeSec"));
+
+        // Back-to-back call within <400ms must preserve valid CPU sample instead of dropping to 0
+        const QVariantMap s2 = backend.bridge()->readSystemStats();
+        QCOMPARE(s2.value("cpuPercent").toInt(), s1.value("cpuPercent").toInt());
+
+        // 2. Call event + Call Answering over TLS
+        QSslSocket phone;
+        phone.setPeerVerifyMode(QSslSocket::VerifyNone);
+        connect(&phone, &QSslSocket::sslErrors, &phone, [&](const QList<QSslError> &) {
+            phone.ignoreSslErrors();
+        });
+        phone.connectToHostEncrypted("127.0.0.1", static_cast<quint16>(backend.tlsPort()));
+        QTRY_VERIFY_WITH_TIMEOUT(phone.isEncrypted(), 5000);
+
+        QByteArray rx;
+        QList<QJsonObject> msgs;
+        auto pump = [&]() {
+            QCoreApplication::processEvents();
+            msgs.append(readTlsFrames(phone, rx));
+        };
+
+        sendTlsFrame(phone, QJsonObject{
+            {"type", "pair.request"},
+            {"deviceId", "call-test-phone"},
+            {"deviceName", "Test Phone"},
+            {"model", "Pixel"},
+            {"code", backend.pairingCode()},
+        });
+        QTRY_VERIFY(([&]() { pump(); return !msgs.isEmpty(); })());
+        msgs.clear();
+        QTRY_VERIFY(backend.phoneConnected());
+
+        sendTlsFrame(phone, QJsonObject{
+            {"type", "call.event"},
+            {"state", "ringing"},
+            {"displayName", "Ada Lovelace"},
+        });
+        QTRY_COMPARE(backend.incomingCallState(), QString("ringing"));
+        QVERIFY(backend.incomingCallText().contains("Ada Lovelace"));
+
+        backend.respondToCall("answer");
+        QString gotAction;
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            pump();
+            while (!msgs.isEmpty()) {
+                const QJsonObject m = msgs.takeFirst();
+                if (m.value("type").toString() == QLatin1String("call.action"))
+                    gotAction = m.value("action").toString();
+            }
+            return gotAction == QLatin1String("answer");
+        })(), 3000);
+
+        sendTlsFrame(phone, QJsonObject{
+            {"type", "call.action_result"},
+            {"action", "answer"},
+            {"ok", true},
+            {"message", "Answered call"},
+        });
+        QTRY_COMPARE(backend.incomingCallState(), QString("offhook"));
+        QVERIFY(backend.incomingCallText().contains("Ada Lovelace"));
+
+        sendTlsFrame(phone, QJsonObject{
+            {"type", "call.action_result"},
+            {"action", "end"},
+            {"ok", true},
+            {"message", "Ended call"},
+        });
+        QTRY_COMPARE(backend.incomingCallState(), QString(""));
+        QCOMPARE(backend.incomingCallText(), QString(""));
+    }
 };
 
 QTEST_MAIN(OmarlexyTests)

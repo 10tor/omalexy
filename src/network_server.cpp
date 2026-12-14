@@ -394,6 +394,8 @@ void NetworkServer::onTlsPendingConnection() {
         auto *socket = qobject_cast<QSslSocket *>(m_tlsServer.nextPendingConnection());
         if (!socket)
             continue;
+        socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+        socket->setSocketOption(QAbstractSocket::KeepAliveOption, 1);
         auto *state = new ClientState{socket, {}, false, {}, {}, {}, {}, {}};
         m_clients.insert(socket, state);
 
@@ -633,13 +635,35 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
 
     if (type == QLatin1String("call.event")) {
         const QVariantMap map = obj.toVariantMap();
+        emit phoneCallEventReceived(map);
         if (m_bridge) {
             const QString state = obj.value("state").toString();
             const QString caller = obj.value("displayName").toString(obj.value("number").toString());
-            if (state == QLatin1String("ringing"))
-                m_bridge->showDesktopNotification(tr("Phone Call"), tr("Incoming call"), caller);
+            if (state == QLatin1String("ringing")) {
+                m_bridge->showIncomingCallNotification(caller, [this](const QString &action) {
+                    sendCallAction(action);
+                });
+            }
         }
-        emit phoneCallEventReceived(map);
+        return;
+    }
+
+    if (type == QLatin1String("call.action_result")) {
+        const bool ok = obj.value("ok").toBool();
+        const QString action = obj.value("action").toString();
+        const QString msg = obj.value("message").toString();
+        emit activityLogged(ok ? (msg.isEmpty() ? tr("Sent call action: %1").arg(action) : msg)
+                               : (msg.isEmpty() ? tr("Call action failed: %1").arg(action) : msg),
+                            !ok);
+        QVariantMap map = obj.toVariantMap();
+        if (ok && !map.contains("state")) {
+            if (action == QLatin1String("answer"))
+                map.insert("state", QStringLiteral("offhook"));
+            else if (action == QLatin1String("decline") || action == QLatin1String("end"))
+                map.insert("state", QStringLiteral("idle"));
+        }
+        if (map.contains("state") || map.contains("muted") || map.contains("speaker"))
+            emit phoneCallEventReceived(map);
         return;
     }
 
@@ -1047,7 +1071,11 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
     } else if (type == QLatin1String("system.brightness")) {
         m_bridge->setBrightness(obj.value("percent").toInt(50));
     } else if (type == QLatin1String("system.media")) {
-        m_bridge->mediaAction(obj.value("action").toString());
+        const QString act = obj.value("action").toString();
+        if (act == QLatin1String("seek_to"))
+            m_bridge->seekMediaTo(obj.value("positionMs").toInteger(0));
+        else
+            m_bridge->mediaAction(act);
         QJsonObject st = QJsonObject::fromVariantMap(m_bridge->readMediaState());
         st.insert("type", "media.state");
         sendJson(client->socket, st);
@@ -1222,6 +1250,13 @@ void NetworkServer::togglePhoneCameraStream(bool start, const QString &facing) {
     sendJsonToActive(QJsonObject{{"type", "camera.stream"}, {"active", start}, {"facing", facing}});
 }
 
+void NetworkServer::sendCallAction(const QString &action) {
+    const QString act = action.trimmed().toLower();
+    if (act.isEmpty())
+        return;
+    sendJsonToActive(QJsonObject{{"type", "call.action"}, {"action", act}});
+}
+
 bool NetworkServer::isWebTokenValid(const QString &token) const {
     return !token.isEmpty() && m_webTokens.contains(token);
 }
@@ -1329,6 +1364,7 @@ void NetworkServer::streamApkResponse(QTcpSocket *sock, bool headOnly, const QSt
 void NetworkServer::onHttpConnection() {
     while (m_httpServer.hasPendingConnections()) {
         QTcpSocket *sock = m_httpServer.nextPendingConnection();
+        sock->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         auto *state = new HttpRequestState();
         state->socket = sock;
 

@@ -82,6 +82,7 @@ public:
     void sendClipboard(const QString &text);
     void sendUrl(const QString &url);
     void ringPhone(bool start);
+    void sendCallAction(const QString &action);
     void sendFiles(const QStringList &paths);
     void requestPhoneDir(const QString &path);
     void downloadPhoneFile(const QString &remotePath);

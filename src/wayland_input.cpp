@@ -71,7 +71,48 @@ QString mapWtypeKey(const QString &keyName) {
         {"pageup", "Prior"},
         {"pagedown", "Next"},
         {"delete", "Delete"},
+        {"del", "Delete"},
+        {"insert", "Insert"},
+        {"ins", "Insert"},
+        {"print", "Print"},
+        {"prtsc", "Print"},
+        {"caps", "Caps_Lock"},
+        {"capslock", "Caps_Lock"},
         {"super", "Super_L"},
+        {"f1", "F1"},
+        {"f2", "F2"},
+        {"f3", "F3"},
+        {"f4", "F4"},
+        {"f5", "F5"},
+        {"f6", "F6"},
+        {"f7", "F7"},
+        {"f8", "F8"},
+        {"f9", "F9"},
+        {"f10", "F10"},
+        {"f11", "F11"},
+        {"f12", "F12"},
+        {"-", "minus"},
+        {"minus", "minus"},
+        {"=", "equal"},
+        {"equal", "equal"},
+        {",", "comma"},
+        {"comma", "comma"},
+        {".", "period"},
+        {"period", "period"},
+        {"/", "slash"},
+        {"slash", "slash"},
+        {"\\", "backslash"},
+        {"backslash", "backslash"},
+        {";", "semicolon"},
+        {"semicolon", "semicolon"},
+        {"'", "apostrophe"},
+        {"apostrophe", "apostrophe"},
+        {"[", "bracketleft"},
+        {"bracketleft", "bracketleft"},
+        {"]", "bracketright"},
+        {"bracketright", "bracketright"},
+        {"`", "grave"},
+        {"grave", "grave"},
     };
     const QString lower = keyName.toLower();
     return kKeys.value(lower, keyName);
@@ -209,7 +250,18 @@ void WaylandInput::sendText(const QString &text) {
     const QString wtype = QStandardPaths::findExecutable("wtype");
     if (wtype.isEmpty())
         return;
-    QProcess::startDetached(wtype, {text});
+    auto *proc = new QProcess(this);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            proc, &QObject::deleteLater);
+    // Read UTF-8 text from stdin (`-`) so leading dashes, spaces, and symbols
+    // are never interpreted as CLI flags.
+    proc->start(wtype, {"-"});
+    if (proc->waitForStarted(200)) {
+        proc->write(text.toUtf8());
+        proc->closeWriteChannel();
+    } else {
+        proc->deleteLater();
+    }
 }
 
 void WaylandInput::sendKey(const QString &keyName, const QStringList &modifiers) {

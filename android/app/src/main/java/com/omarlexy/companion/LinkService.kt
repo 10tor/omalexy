@@ -308,8 +308,33 @@ class LinkService : Service() {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     if (!LinkState.connected.value && !userDisconnected && hasSavedLaptop()) {
-                        reconnectBackoffMs = 2000L
-                        mainHandler.postDelayed({ triggerReconnectNow() }, 400)
+                        reconnectBackoffMs = 1500L
+                        mainHandler.postDelayed({ triggerReconnectNow() }, 500)
+                    }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+                    if (!LinkState.connected.value && !userDisconnected && hasSavedLaptop()) {
+                        reconnectBackoffMs = 1500L
+                        mainHandler.postDelayed({ triggerReconnectNow() }, 250)
+                    }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                        !LinkState.connected.value && !userDisconnected && hasSavedLaptop()
+                    ) {
+                        reconnectBackoffMs = 1500L
+                        mainHandler.postDelayed({ triggerReconnectNow() }, 200)
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    // Close dead socket immediately when Wi-Fi drops so we don't wait 30s on read timeout.
+                    if (LinkState.connected.value && !userDisconnected) {
+                        disconnectInternal(manual = false)
+                        if (hasSavedLaptop()) scheduleReconnect()
                     }
                 }
             }
@@ -420,15 +445,29 @@ class LinkService : Service() {
         Thread { attemptAutoReconnectOnce() }.start()
     }
 
+    private fun isWifiUp(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
     private fun scheduleReconnect() {
         if (userDisconnected || LinkState.connected.value || !hasSavedLaptop() || reconnectScheduled) return
         reconnectScheduled = true
         val delay = reconnectBackoffMs
-        reconnectBackoffMs = (reconnectBackoffMs * 2).coerceAtMost(12000L)
+        reconnectBackoffMs = (reconnectBackoffMs * 2).coerceAtMost(8000L)
         mainHandler.postDelayed({
             reconnectScheduled = false
             if (!userDisconnected && !LinkState.connected.value && !connectingNow) {
-                Thread { attemptAutoReconnectOnce() }.start()
+                Thread {
+                    if (isWifiUp()) {
+                        attemptAutoReconnectOnce()
+                    }
+                    if (!userDisconnected && !LinkState.connected.value) {
+                        mainHandler.post { scheduleReconnect() }
+                    }
+                }.start()
             }
         }, delay)
     }
@@ -594,6 +633,8 @@ class LinkService : Service() {
                 val ctx = SSLContext.getInstance("TLS")
                 ctx.init(null, arrayOf<TrustManager>(trustMgr), null)
                 val sock = ctx.socketFactory.createSocket() as SSLSocket
+                sock.tcpNoDelay = true
+                sock.keepAlive = true
                 sock.connect(InetSocketAddress(ip, port), 3500)
                 sock.startHandshake()
 
@@ -1008,6 +1049,53 @@ class LinkService : Service() {
                     startCameraStream(obj.optString("facing", "back"))
                 } else {
                     stopCameraStream()
+                }
+            }
+            "call.action" -> {
+                val action = obj.optString("action").lowercase()
+                when (action) {
+                    "answer" -> {
+                        val (ok, msg) = PhoneHelpers.answerIncomingCall(this)
+                        sendPacket(
+                            JSONObject()
+                                .put("type", "call.action_result")
+                                .put("action", action)
+                                .put("ok", ok)
+                                .put("message", msg)
+                        )
+                    }
+                    "decline", "end" -> {
+                        val (ok, msg) = PhoneHelpers.endOrDeclineCall(this)
+                        sendPacket(
+                            JSONObject()
+                                .put("type", "call.action_result")
+                                .put("action", action)
+                                .put("ok", ok)
+                                .put("message", msg)
+                        )
+                    }
+                    "mute" -> {
+                        val muted = PhoneHelpers.toggleCallMute(this)
+                        sendPacket(
+                            JSONObject()
+                                .put("type", "call.action_result")
+                                .put("action", action)
+                                .put("ok", true)
+                                .put("muted", muted)
+                                .put("message", if (muted) "Phone mic muted" else "Phone mic unmuted")
+                        )
+                    }
+                    "speaker" -> {
+                        val speaker = PhoneHelpers.toggleCallSpeaker(this)
+                        sendPacket(
+                            JSONObject()
+                                .put("type", "call.action_result")
+                                .put("action", action)
+                                .put("ok", true)
+                                .put("speaker", speaker)
+                                .put("message", if (speaker) "Phone speaker ON" else "Phone speaker OFF")
+                        )
+                    }
                 }
             }
         }

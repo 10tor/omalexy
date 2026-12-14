@@ -176,12 +176,30 @@ void Backend::init(const Options &opts) {
 
     connect(m_server.get(), &NetworkServer::phoneCallEventReceived, this, [this](const QVariantMap &callInfo) {
         const QString state = callInfo.value("state").toString();
+        const QString dn = callInfo.value("displayName").toString();
+        const QString num = callInfo.value("number").toString();
+        const QString who = !dn.isEmpty() ? dn : (!num.isEmpty() ? num : m_callCaller);
+        if (!who.isEmpty())
+            m_callCaller = who;
+        if (callInfo.contains("muted"))
+            m_callMuted = callInfo.value("muted").toBool();
+        if (callInfo.contains("speaker"))
+            m_callSpeaker = callInfo.value("speaker").toBool();
+
         if (state == QLatin1String("ringing")) {
-            const QString dn = callInfo.value("displayName").toString();
-            const QString who = dn.isEmpty() ? callInfo.value("number").toString() : dn;
-            m_incomingCallText = tr("Incoming call: %1").arg(who);
-        } else {
+            m_incomingCallState = QStringLiteral("ringing");
+            m_incomingCallText = tr("Incoming call: %1").arg(m_callCaller.isEmpty() ? tr("Unknown caller") : m_callCaller);
+        } else if (state == QLatin1String("offhook")) {
+            m_incomingCallState = QStringLiteral("offhook");
+            m_incomingCallText = m_callCaller.isEmpty()
+                ? tr("Active call on phone")
+                : tr("In call: %1").arg(m_callCaller);
+        } else if (state == QLatin1String("idle")) {
+            m_incomingCallState.clear();
             m_incomingCallText.clear();
+            m_callCaller.clear();
+            m_callMuted = false;
+            m_callSpeaker = false;
         }
         emit callChanged();
     });
@@ -298,6 +316,14 @@ void Backend::ringPhone(bool active) {
     }
     m_server->ringPhone(active);
     pushLog(active ? tr("Ringing connected device...") : tr("Stopped ringing device"), false);
+}
+
+void Backend::respondToCall(const QString &action) {
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect a device before answering calls"), true);
+        return;
+    }
+    m_server->sendCallAction(action);
 }
 
 void Backend::sendFilesPrompt() {

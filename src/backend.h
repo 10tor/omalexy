@@ -51,6 +51,9 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList smsMessages READ smsMessages NOTIFY smsChanged)
     Q_PROPERTY(QString activeSmsThreadId READ activeSmsThreadId NOTIFY smsChanged)
     Q_PROPERTY(QString incomingCallText READ incomingCallText NOTIFY callChanged)
+    Q_PROPERTY(QString incomingCallState READ incomingCallState NOTIFY callChanged)
+    Q_PROPERTY(bool callMuted READ callMuted NOTIFY callChanged)
+    Q_PROPERTY(bool callSpeaker READ callSpeaker NOTIFY callChanged)
 
     Q_PROPERTY(bool adbAvailable READ adbAvailable NOTIFY toolsChanged)
     Q_PROPERTY(bool scrcpyAvailable READ scrcpyAvailable NOTIFY toolsChanged)
@@ -134,6 +137,9 @@ public:
     QVariantList smsMessages() const { return m_smsMessages; }
     QString activeSmsThreadId() const { return m_activeSmsThreadId; }
     QString incomingCallText() const { return m_incomingCallText; }
+    QString incomingCallState() const { return m_incomingCallState; }
+    bool callMuted() const { return m_callMuted; }
+    bool callSpeaker() const { return m_callSpeaker; }
 
     bool adbAvailable() const { return m_bridge->adbAvailable(); }
     bool scrcpyAvailable() const { return m_bridge->scrcpyAvailable(); }
@@ -173,6 +179,7 @@ public:
     Q_INVOKABLE void disconnectPhone();
     Q_INVOKABLE void unpairDevice(const QString &deviceId);
     Q_INVOKABLE void ringPhone(bool active = true);
+    Q_INVOKABLE void respondToCall(const QString &action);
 
     Q_INVOKABLE void sendFilesPrompt();
     Q_INVOKABLE void sendFilePaths(const QStringList &paths);
@@ -268,6 +275,10 @@ private:
     QVariantList m_smsMessages;
     QString m_activeSmsThreadId;
     QString m_incomingCallText;
+    QString m_incomingCallState;
+    QString m_callCaller;
+    bool m_callMuted = false;
+    bool m_callSpeaker = false;
 
     bool m_phoneCameraStreaming = false;
     int m_cameraFrameCounter = 0;

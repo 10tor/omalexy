@@ -5,10 +5,13 @@
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
+#include <QDBusObjectPath>
 #include <QDBusReply>
 #include <QDBusVariant>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -20,6 +23,7 @@
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
+#include <QThread>
 #include <QUrl>
 #include <QUuid>
 #include <QtMath>
@@ -99,6 +103,11 @@ QVariantMap queryMprisPlayer(QDBusConnection &bus, const QString &svc) {
     out.insert("title", title);
     out.insert("artist", artist);
     out.insert("album", meta.value("xesam:album").toString());
+    out.insert("trackId", meta.value("mpris:trackid").value<QDBusObjectPath>().path());
+    const qint64 lengthUs = meta.value("mpris:length").toLongLong();
+    const qint64 posUs = props.value("Position").toLongLong();
+    out.insert("durationMs", lengthUs > 0 ? static_cast<qint64>(lengthUs / 1000) : 0);
+    out.insert("positionMs", posUs > 0 ? static_cast<qint64>(posUs / 1000) : 0);
     out.insert("canNext", props.value("CanGoNext", true).toBool());
     out.insert("canPrev", props.value("CanGoPrevious", true).toBool());
     out.insert("canSeek", props.value("CanSeek", false).toBool());
@@ -248,6 +257,34 @@ void DesktopBridge::showDesktopNotification(const QString &appName, const QStrin
     QProcess::startDetached(bin, {"-a", sender, title.isEmpty() ? sender : title, body});
 }
 
+void DesktopBridge::showIncomingCallNotification(const QString &caller,
+                                                 std::function<void(const QString &action)> onAction) {
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+        return;
+    const QString bin = QStandardPaths::findExecutable("notify-send");
+    if (bin.isEmpty())
+        return;
+    const QString who = caller.trimmed().isEmpty() ? tr("Unknown caller") : caller.trimmed();
+    auto *proc = new QProcess(this);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [proc, cb = std::move(onAction)](int, QProcess::ExitStatus) {
+                const QString chosen = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+                proc->deleteLater();
+                if ((chosen == QLatin1String("answer") || chosen == QLatin1String("decline")) && cb)
+                    cb(chosen);
+            });
+    proc->start(bin, {
+        "-u", "critical",
+        "-a", QStringLiteral("Omarlexy · Phone Call"),
+        "-A", QStringLiteral("answer=%1").arg(tr("Answer Call")),
+        "-A", QStringLiteral("decline=%1").arg(tr("Decline")),
+        tr("Incoming Call"),
+        who,
+    });
+    if (!proc->waitForStarted(200))
+        proc->deleteLater();
+}
+
 void DesktopBridge::ringLaptop() {
     showDesktopNotification(QStringLiteral("Find My Laptop"),
                             tr("Find My Laptop"),
@@ -306,168 +343,375 @@ QVariantMap DesktopBridge::readMediaState() {
     return state;
 }
 
-QVariantMap DesktopBridge::readSystemStats() {
-    QVariantMap stats;
+namespace {
 
-    // CPU usage from /proc/stat delta.
+bool readProcCpuSample(quint64 &totalOut, quint64 &idleOut) {
     QFile statFile("/proc/stat");
-    if (statFile.open(QIODevice::ReadOnly)) {
-        const QString line = QString::fromLatin1(statFile.readLine()).trimmed();
-        const QStringList parts = line.split(QRegularExpression("\\s+"));
-        if (parts.size() >= 5 && parts[0] == QLatin1String("cpu")) {
-            quint64 total = 0;
-            for (int i = 1; i < parts.size(); ++i)
-                total += parts[i].toULongLong();
-            const quint64 idle = parts[4].toULongLong() + (parts.size() > 5 ? parts[5].toULongLong() : 0);
-            if (m_prevCpuTotal > 0 && total > m_prevCpuTotal) {
-                const double dTotal = static_cast<double>(total - m_prevCpuTotal);
-                const double dIdle = static_cast<double>(idle - m_prevCpuIdle);
-                stats.insert("cpuPercent", qRound(100.0 * (dTotal - dIdle) / dTotal));
-            } else {
-                stats.insert("cpuPercent", 0);
+    if (!statFile.open(QIODevice::ReadOnly))
+        return false;
+    const QString line = QString::fromLatin1(statFile.readLine()).trimmed();
+    const QStringList parts = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    if (parts.size() < 5 || parts[0] != QLatin1String("cpu"))
+        return false;
+    // Sum the first 8 jiffy columns (user..steal); guest columns (9+) are already included in user/nice.
+    const int limit = qMin(parts.size(), 9);
+    quint64 total = 0;
+    for (int i = 1; i < limit; ++i)
+        total += parts[i].toULongLong();
+    const quint64 idle = parts[4].toULongLong() + (parts.size() > 5 ? parts[5].toULongLong() : 0);
+    totalOut = total;
+    idleOut = idle;
+    return total > 0;
+}
+
+int readCpuTemperatureC() {
+    QDir thermDir("/sys/class/thermal");
+    if (!thermDir.exists())
+        return -1;
+    int fallbackTempC = -1;
+    static const QStringList kPreferred = {"x86_pkg_temp", "TCPU", "k10temp", "zenpower", "cpu_thermal"};
+    for (const QString &zone : thermDir.entryList({"thermal_zone*"}, QDir::Dirs)) {
+        QFile typeF(thermDir.filePath(zone + "/type"));
+        QFile tempF(thermDir.filePath(zone + "/temp"));
+        if (!typeF.open(QIODevice::ReadOnly) || !tempF.open(QIODevice::ReadOnly))
+            continue;
+        const QString type = QString::fromLatin1(typeF.readAll()).trimmed();
+        bool ok = false;
+        const long milli = QString::fromLatin1(tempF.readAll()).trimmed().toLong(&ok);
+        if (!ok || milli <= 0 || milli >= 130000)
+            continue;
+        const int degC = static_cast<int>(qRound(milli / 1000.0));
+        if (kPreferred.contains(type, Qt::CaseInsensitive))
+            return degC;
+        if (type.contains(QStringLiteral("acpit"), Qt::CaseInsensitive) && degC > fallbackTempC)
+            fallbackTempC = degC;
+    }
+    return fallbackTempC;
+}
+
+void populateBatteryAndAc(QVariantMap &stats) {
+    QDir psDir("/sys/class/power_supply");
+    if (!psDir.exists())
+        return;
+
+    bool acOnline = false;
+    bool hasAc = false;
+    for (const QString &entry : psDir.entryList({"AC*", "ADP*", "ACAD*"}, QDir::Dirs)) {
+        QFile f(psDir.filePath(entry + "/online"));
+        if (f.open(QIODevice::ReadOnly)) {
+            hasAc = true;
+            if (QString::fromLatin1(f.readAll()).trimmed() == QLatin1String("1"))
+                acOnline = true;
+        }
+    }
+    if (hasAc)
+        stats.insert("acOnline", acOnline);
+
+    quint64 sumEnergyNow = 0;
+    quint64 sumEnergyFull = 0;
+    double sumPowerWatts = 0.0;
+    int batCount = 0;
+    int sumCapacity = 0;
+    QString primaryStatus;
+
+    for (const QString &entry : psDir.entryList({"BAT*"}, QDir::Dirs)) {
+        QFile cap(psDir.filePath(entry + "/capacity"));
+        if (!cap.open(QIODevice::ReadOnly))
+            continue;
+        bool capOk = false;
+        const int pct = QString::fromLatin1(cap.readAll()).trimmed().toInt(&capOk);
+        if (!capOk)
+            continue;
+        ++batCount;
+        sumCapacity += qBound(0, pct, 100);
+
+        QFile st(psDir.filePath(entry + "/status"));
+        if (st.open(QIODevice::ReadOnly)) {
+            const QString s = QString::fromLatin1(st.readAll()).trimmed();
+            if (primaryStatus.isEmpty() || s.compare(QLatin1String("Charging"), Qt::CaseInsensitive) == 0
+                || s.compare(QLatin1String("Discharging"), Qt::CaseInsensitive) == 0) {
+                primaryStatus = s;
             }
-            m_prevCpuTotal = total;
-            m_prevCpuIdle = idle;
+        }
+
+        QFile en(psDir.filePath(entry + "/energy_now"));
+        QFile ef(psDir.filePath(entry + "/energy_full"));
+        if (en.open(QIODevice::ReadOnly) && ef.open(QIODevice::ReadOnly)) {
+            const quint64 nowVal = QString::fromLatin1(en.readAll()).trimmed().toULongLong();
+            const quint64 fullVal = QString::fromLatin1(ef.readAll()).trimmed().toULongLong();
+            if (fullVal > 0) {
+                sumEnergyNow += nowVal;
+                sumEnergyFull += fullVal;
+            }
+        }
+
+        QFile pwr(psDir.filePath(entry + "/power_now"));
+        if (pwr.open(QIODevice::ReadOnly)) {
+            const quint64 uW = QString::fromLatin1(pwr.readAll()).trimmed().toULongLong();
+            sumPowerWatts += static_cast<double>(uW) / 1000000.0;
         }
     }
 
-    // Memory usage from /proc/meminfo.
+    if (batCount > 0) {
+        const int pct = sumEnergyFull > 0
+            ? qBound(0, static_cast<int>(qRound(100.0 * sumEnergyNow / static_cast<double>(sumEnergyFull))), 100)
+            : qRound(static_cast<double>(sumCapacity) / batCount);
+        stats.insert("batteryPercent", pct);
+        if (!primaryStatus.isEmpty())
+            stats.insert("batteryStatus", primaryStatus);
+        if (sumPowerWatts > 0.05)
+            stats.insert("batteryWatts", qRound(sumPowerWatts * 10.0) / 10.0);
+    }
+}
+
+void waitAllConcurrent(const QList<QProcess *> &procs, int budgetMs) {
+    QElapsedTimer timer;
+    timer.start();
+    for (QProcess *p : procs) {
+        if (!p || p->state() == QProcess::NotRunning)
+            continue;
+        const int rem = qMax(10, budgetMs - static_cast<int>(timer.elapsed()));
+        p->waitForFinished(rem);
+        if (p->state() != QProcess::NotRunning) {
+            p->kill();
+            p->waitForFinished(50);
+        }
+    }
+}
+
+} // namespace
+
+QVariantMap DesktopBridge::readSystemStats() {
+    QVariantMap stats;
+
+    // 1. CPU usage from /proc/stat delta (smooth across fast consecutive reads).
+    if (m_prevCpuTotal == 0) {
+        quint64 t1 = 0, i1 = 0, t2 = 0, i2 = 0;
+        if (readProcCpuSample(t1, i1)) {
+            QThread::msleep(45);
+            if (readProcCpuSample(t2, i2) && t2 > t1) {
+                const quint64 dTotal = t2 - t1;
+                const quint64 dIdle = i2 >= i1 ? (i2 - i1) : 0;
+                m_lastCpuPercent = qBound(0, static_cast<int>(qRound(100.0 * (dTotal - qMin(dTotal, dIdle)) / static_cast<double>(dTotal))), 100);
+                m_prevCpuTotal = t2;
+                m_prevCpuIdle = i2;
+            } else {
+                m_prevCpuTotal = t1;
+                m_prevCpuIdle = i1;
+            }
+            m_lastCpuSampleMs = QDateTime::currentMSecsSinceEpoch();
+        }
+    } else {
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (nowMs - m_lastCpuSampleMs >= 400) {
+            quint64 total = 0, idle = 0;
+            if (readProcCpuSample(total, idle) && total > m_prevCpuTotal) {
+                const quint64 dTotal = total - m_prevCpuTotal;
+                const quint64 dIdle = idle >= m_prevCpuIdle ? (idle - m_prevCpuIdle) : 0;
+                if (dTotal >= 10) {
+                    m_lastCpuPercent = qBound(0, static_cast<int>(qRound(100.0 * (dTotal - qMin(dTotal, dIdle)) / static_cast<double>(dTotal))), 100);
+                    m_prevCpuTotal = total;
+                    m_prevCpuIdle = idle;
+                    m_lastCpuSampleMs = nowMs;
+                }
+            }
+        }
+    }
+    stats.insert("cpuPercent", m_lastCpuPercent);
+
+    if (const int tempC = readCpuTemperatureC(); tempC > 0)
+        stats.insert("cpuTempC", tempC);
+
+    // Load average & uptime from /proc.
+    QFile loadF("/proc/loadavg");
+    if (loadF.open(QIODevice::ReadOnly)) {
+        const QString first = QString::fromLatin1(loadF.readLine()).section(QLatin1Char(' '), 0, 0);
+        bool ok = false;
+        const double load1m = first.toDouble(&ok);
+        if (ok)
+            stats.insert("load1m", qRound(load1m * 100.0) / 100.0);
+    }
+    QFile upF("/proc/uptime");
+    if (upF.open(QIODevice::ReadOnly)) {
+        const QString first = QString::fromLatin1(upF.readLine()).section(QLatin1Char(' '), 0, 0);
+        bool ok = false;
+        const int upSec = static_cast<int>(first.toDouble(&ok));
+        if (ok)
+            stats.insert("uptimeSec", upSec);
+    }
+
+    // 2. Memory usage from /proc/meminfo (readAll because /proc pseudofiles report size 0).
     QFile memFile("/proc/meminfo");
     if (memFile.open(QIODevice::ReadOnly)) {
         quint64 totalKb = 0;
         quint64 availKb = 0;
-        while (!memFile.atEnd()) {
-            const QString line = QString::fromLatin1(memFile.readLine());
+        quint64 freeKb = 0;
+        quint64 buffersKb = 0;
+        quint64 cachedKb = 0;
+        const QStringList lines = QString::fromLatin1(memFile.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        for (const QString &line : lines) {
+            const auto parseVal = [&]() {
+                return line.split(QLatin1Char(' '), Qt::SkipEmptyParts).value(1).toULongLong();
+            };
             if (line.startsWith("MemTotal:"))
-                totalKb = line.split(QRegularExpression("\\s+")).value(1).toULongLong();
+                totalKb = parseVal();
             else if (line.startsWith("MemAvailable:"))
-                availKb = line.split(QRegularExpression("\\s+")).value(1).toULongLong();
+                availKb = parseVal();
+            else if (line.startsWith("MemFree:"))
+                freeKb = parseVal();
+            else if (line.startsWith("Buffers:"))
+                buffersKb = parseVal();
+            else if (line.startsWith("Cached:"))
+                cachedKb = parseVal();
         }
+        if (availKb == 0)
+            availKb = freeKb + buffersKb + cachedKb;
         if (totalKb > 0) {
             const quint64 usedKb = totalKb > availKb ? totalKb - availKb : 0;
             stats.insert("memUsedMb", static_cast<int>(usedKb / 1024));
             stats.insert("memTotalMb", static_cast<int>(totalKb / 1024));
-            stats.insert("memPercent", qRound(100.0 * usedKb / totalKb));
+            stats.insert("memPercent", qBound(0, static_cast<int>(qRound(100.0 * usedKb / static_cast<double>(totalKb))), 100));
         }
     }
 
-    // Battery from /sys/class/power_supply/BAT*.
-    QDir psDir("/sys/class/power_supply");
-    for (const QString &entry : psDir.entryList({"BAT*"}, QDir::Dirs)) {
-        QFile cap(psDir.filePath(entry + "/capacity"));
-        QFile st(psDir.filePath(entry + "/status"));
-        if (cap.open(QIODevice::ReadOnly))
-            stats.insert("batteryPercent", QString::fromLatin1(cap.readAll()).trimmed().toInt());
-        if (st.open(QIODevice::ReadOnly))
-            stats.insert("batteryStatus", QString::fromLatin1(st.readAll()).trimmed());
-        break;
+    // 3. Battery & AC from /sys/class/power_supply.
+    populateBatteryAndAc(stats);
+
+    // 4. Launch external probes concurrently so telemetry never stalls the event loop.
+    QProcess wpctlProc;
+    QProcess bctlProc;
+    QProcess hyprProc;
+    QProcess lockProc;
+    QList<QProcess *> started;
+
+    const QString wpctl = QStandardPaths::findExecutable("wpctl");
+    if (!wpctl.isEmpty()) {
+        wpctlProc.start(wpctl, {"get-volume", "@DEFAULT_AUDIO_SINK@"});
+        started << &wpctlProc;
+    }
+    const QString bctl = QStandardPaths::findExecutable("brightnessctl");
+    if (!bctl.isEmpty()) {
+        bctlProc.start(bctl, {"-m"});
+        started << &bctlProc;
+    }
+    const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
+    if (!hyprctl.isEmpty()) {
+        hyprProc.start(hyprctl, {"--batch", "j/activewindow ; j/activeworkspace ; j/workspaces ; j/clients ; j/monitors"});
+        started << &hyprProc;
+    }
+    QString shellBin = QStandardPaths::findExecutable("omarchy-shell");
+    if (shellBin.isEmpty() && QFileInfo::exists("/usr/share/omarchy/bin/omarchy-shell"))
+        shellBin = QStringLiteral("/usr/share/omarchy/bin/omarchy-shell");
+    if (!shellBin.isEmpty() && qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")) {
+        lockProc.start(shellBin, {"lock", "isLocked"});
+        started << &lockProc;
     }
 
-    // Volume via wpctl.
-    if (const QString wpctl = QStandardPaths::findExecutable("wpctl"); !wpctl.isEmpty()) {
-        QProcess p;
-        p.start(wpctl, {"get-volume", "@DEFAULT_AUDIO_SINK@"});
-        if (p.waitForFinished(400)) {
-            const QString out = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
-            const QRegularExpression re("Volume:\\s+([0-9.]+)");
-            if (const auto m = re.match(out); m.hasMatch())
-                stats.insert("volumePercent", qRound(m.captured(1).toDouble() * 100.0));
-            stats.insert("muted", out.contains("[MUTED]"));
+    waitAllConcurrent(started, 400);
+
+    if (wpctlProc.isOpen() && wpctlProc.exitStatus() == QProcess::NormalExit) {
+        const QString out = QString::fromUtf8(wpctlProc.readAllStandardOutput()).trimmed();
+        const QRegularExpression re("Volume:\\s+([0-9.]+)");
+        if (const auto m = re.match(out); m.hasMatch())
+            stats.insert("volumePercent", qRound(m.captured(1).toDouble() * 100.0));
+        stats.insert("muted", out.contains("[MUTED]"));
+    }
+
+    if (bctlProc.isOpen() && bctlProc.exitStatus() == QProcess::NormalExit) {
+        const QString out = QString::fromUtf8(bctlProc.readAllStandardOutput()).trimmed();
+        const QStringList cols = out.split(',');
+        if (cols.size() >= 4) {
+            QString pctStr = cols[3];
+            pctStr.remove('%');
+            bool ok = false;
+            const int pct = pctStr.toInt(&ok);
+            if (ok)
+                stats.insert("brightnessPercent", qBound(0, pct, 100));
         }
     }
 
-    // Brightness via brightnessctl -m.
-    if (const QString bctl = QStandardPaths::findExecutable("brightnessctl"); !bctl.isEmpty()) {
-        QProcess p;
-        p.start(bctl, {"-m"});
-        if (p.waitForFinished(300)) {
-            const QString out = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
-            const QStringList cols = out.split(',');
-            if (cols.size() >= 4) {
-                QString pctStr = cols[3];
-                pctStr.remove('%');
-                bool ok = false;
-                const int pct = pctStr.toInt(&ok);
-                if (ok)
-                    stats.insert("brightnessPercent", pct);
-            }
-        }
-    }
+    if (hyprProc.isOpen() && hyprProc.exitStatus() == QProcess::NormalExit) {
+        const QByteArray raw = hyprProc.readAllStandardOutput();
+        // Hyprland separates batch replies with blank lines (`\n\n\n`).
+        const QStringList jsonBlocks = QString::fromUtf8(raw).split(QStringLiteral("\n\n\n"), Qt::KeepEmptyParts);
 
-    // Active Hyprland window, workspaces, open windows, and monitors.
-    if (const QString hyprctl = QStandardPaths::findExecutable("hyprctl"); !hyprctl.isEmpty()) {
         int activeWs = 1;
-        {
-            QProcess p;
-            p.start(hyprctl, {"activewindow", "-j"});
-            if (p.waitForFinished(300)) {
-                const QJsonObject obj = QJsonDocument::fromJson(p.readAllStandardOutput()).object();
-                stats.insert("activeWindow", obj.value("title").toString());
-                stats.insert("activeClass", obj.value("class").toString());
-                activeWs = obj.value("workspace").toObject().value("id").toInt(1);
-                stats.insert("workspaceId", activeWs);
+        if (jsonBlocks.size() >= 1) {
+            const QJsonObject aw = QJsonDocument::fromJson(jsonBlocks[0].toUtf8()).object();
+            if (!aw.isEmpty()) {
+                stats.insert("activeWindow", aw.value("title").toString());
+                stats.insert("activeClass", aw.value("class").toString());
+                const int wsFromWin = aw.value("workspace").toObject().value("id").toInt(0);
+                if (wsFromWin > 0)
+                    activeWs = wsFromWin;
             }
         }
-        {
-            QProcess p;
-            p.start(hyprctl, {"activeworkspace", "-j"});
-            if (p.waitForFinished(250)) {
-                const QJsonObject obj = QJsonDocument::fromJson(p.readAllStandardOutput()).object();
-                if (obj.contains("id")) {
-                    activeWs = obj.value("id").toInt(activeWs);
-                    stats.insert("workspaceId", activeWs);
-                }
-            }
+        if (jsonBlocks.size() >= 2) {
+            const QJsonObject aws = QJsonDocument::fromJson(jsonBlocks[1].toUtf8()).object();
+            if (aws.contains("id"))
+                activeWs = aws.value("id").toInt(activeWs);
         }
-        {
-            QProcess p;
-            p.start(hyprctl, {"workspaces", "-j"});
-            if (p.waitForFinished(300)) {
-                const QJsonArray arr = QJsonDocument::fromJson(p.readAllStandardOutput()).array();
-                QVariantList wsList;
-                for (const QJsonValue &v : arr) {
-                    const QJsonObject o = v.toObject();
-                    const int id = o.value("id").toInt();
-                    if (id <= 0)
-                        continue;
-                    wsList.append(QVariantMap{
-                        {"id", id},
-                        {"name", o.value("name").toString()},
-                        {"windows", o.value("windows").toInt()},
-                        {"active", id == activeWs},
-                    });
-                }
-                std::sort(wsList.begin(), wsList.end(), [](const QVariant &a, const QVariant &b) {
-                    return a.toMap().value("id").toInt() < b.toMap().value("id").toInt();
+        stats.insert("workspaceId", activeWs);
+
+        if (jsonBlocks.size() >= 3) {
+            const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[2].toUtf8()).array();
+            QVariantList wsList;
+            for (const QJsonValue &v : arr) {
+                const QJsonObject o = v.toObject();
+                const int id = o.value("id").toInt();
+                if (id <= 0)
+                    continue;
+                wsList.append(QVariantMap{
+                    {"id", id},
+                    {"name", o.value("name").toString()},
+                    {"windows", o.value("windows").toInt()},
+                    {"active", id == activeWs},
                 });
-                stats.insert("workspaces", wsList);
             }
+            std::sort(wsList.begin(), wsList.end(), [](const QVariant &a, const QVariant &b) {
+                return a.toMap().value("id").toInt() < b.toMap().value("id").toInt();
+            });
+            stats.insert("workspaces", wsList);
         }
-        {
-            QProcess p;
-            p.start(hyprctl, {"clients", "-j"});
-            if (p.waitForFinished(300)) {
-                const QJsonArray arr = QJsonDocument::fromJson(p.readAllStandardOutput()).array();
-                QVariantList winList;
-                for (const QJsonValue &v : arr) {
-                    const QJsonObject o = v.toObject();
-                    const QString addr = o.value("address").toString();
-                    const QString title = o.value("title").toString();
-                    if (addr.isEmpty() || title.isEmpty())
-                        continue;
-                    winList.append(QVariantMap{
-                        {"address", addr},
-                        {"title", title},
-                        {"appClass", o.value("class").toString()},
-                        {"workspaceId", o.value("workspace").toObject().value("id").toInt()},
-                    });
-                    if (winList.size() >= 25)
-                        break;
-                }
-                stats.insert("windows", winList);
+
+        if (jsonBlocks.size() >= 4) {
+            const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[3].toUtf8()).array();
+            QVariantList winList;
+            for (const QJsonValue &v : arr) {
+                const QJsonObject o = v.toObject();
+                const QString addr = o.value("address").toString();
+                const QString title = o.value("title").toString();
+                if (addr.isEmpty() || title.isEmpty())
+                    continue;
+                winList.append(QVariantMap{
+                    {"address", addr},
+                    {"title", title},
+                    {"appClass", o.value("class").toString()},
+                    {"workspaceId", o.value("workspace").toObject().value("id").toInt()},
+                });
+                if (winList.size() >= 25)
+                    break;
             }
+            stats.insert("windows", winList);
         }
-        stats.insert("monitors", listMonitors());
+
+        if (jsonBlocks.size() >= 5) {
+            const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[4].toUtf8()).array();
+            QVariantList monList;
+            for (const QJsonValue &v : arr) {
+                const QJsonObject o = v.toObject();
+                monList.append(QVariantMap{
+                    {"name", o.value("name").toString()},
+                    {"width", o.value("width").toInt()},
+                    {"height", o.value("height").toInt()},
+                    {"x", o.value("x").toInt()},
+                    {"y", o.value("y").toInt()},
+                    {"scale", o.value("scale").toDouble(1.0)},
+                    {"focused", o.value("focused").toBool()},
+                });
+            }
+            stats.insert("monitors", monList);
+        }
     }
 
     // Active MPRIS media state.
@@ -479,7 +723,10 @@ QVariantMap DesktopBridge::readSystemStats() {
     stats.insert("liveScreenStreaming", liveScreenStreaming());
     stats.insert("omarchyAvailable", omarchyAvailable());
     stats.insert("grimAvailable", grimAvailable());
-    stats.insert("laptopLocked", isScreenLocked());
+    const bool locked = lockProc.isOpen()
+        && lockProc.exitStatus() == QProcess::NormalExit
+        && QString::fromUtf8(lockProc.readAllStandardOutput()).trimmed() == QLatin1String("true");
+    stats.insert("laptopLocked", locked);
 
     return stats;
 }
@@ -559,6 +806,36 @@ void DesktopBridge::mediaAction(const QString &action) {
             QProcess::startDetached(pctl, {"position", "10+"});
         else if (action == QLatin1String("seek_backward"))
             QProcess::startDetached(pctl, {"position", "10-"});
+    }
+}
+
+void DesktopBridge::seekMediaTo(qint64 positionMs) {
+    const qint64 clampedMs = qMax<qint64>(0, positionMs);
+    const qint64 targetUs = clampedMs * 1000LL;
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    QVariantMap best;
+    const QString svc = pickPrimaryMprisService(bus, &best);
+
+    if (!svc.isEmpty()) {
+        const QString trackId = best.value("trackId").toString();
+        if (!trackId.isEmpty()) {
+            QDBusMessage msg = QDBusMessage::createMethodCall(
+                svc, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "SetPosition");
+            msg << QVariant::fromValue(QDBusObjectPath(trackId)) << targetUs;
+            bus.call(msg, QDBus::Block, 200);
+        } else {
+            const qint64 currentUs = best.value("positionMs").toLongLong() * 1000LL;
+            QDBusMessage msg = QDBusMessage::createMethodCall(
+                svc, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Seek");
+            msg << (targetUs - currentUs);
+            bus.call(msg, QDBus::Block, 200);
+        }
+        readMediaState();
+        return;
+    }
+
+    if (const QString pctl = QStandardPaths::findExecutable("playerctl"); !pctl.isEmpty()) {
+        QProcess::startDetached(pctl, {"position", QString::number(clampedMs / 1000.0, 'f', 1)});
     }
 }
 

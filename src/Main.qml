@@ -382,20 +382,70 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         visible: backend.incomingCallText !== ""
                         radius: win.itemRadius
-                        color: win.dangerColor
+                        color: backend.incomingCallState === "offhook" ? win.glassCard : win.dangerColor
                         border.width: 1
                         border.color: win.glassHighlight
-                        implicitHeight: callLabel.implicitHeight + 16
+                        implicitHeight: callCol.implicitHeight + 16
 
-                        Label {
-                            id: callLabel
+                        ColumnLayout {
+                            id: callCol
                             anchors.fill: parent
                             anchors.margins: 8
-                            text: backend.incomingCallText
-                            color: "white"
-                            font.bold: true
-                            wrapMode: Text.Wrap
-                            font.pixelSize: 12
+                            spacing: 8
+
+                            Label {
+                                id: callLabel
+                                Layout.fillWidth: true
+                                text: backend.incomingCallText
+                                color: backend.incomingCallState === "offhook" ? theme.foreground : "white"
+                                font.bold: true
+                                wrapMode: Text.Wrap
+                                font.pixelSize: 12
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                visible: backend.incomingCallState === "ringing"
+
+                                GlassPillButton {
+                                    Layout.fillWidth: true
+                                    text: qsTr("Answer")
+                                    primary: true
+                                    onClicked: backend.respondToCall("answer")
+                                }
+                                GlassPillButton {
+                                    Layout.fillWidth: true
+                                    text: qsTr("Decline")
+                                    danger: true
+                                    onClicked: backend.respondToCall("decline")
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                visible: backend.incomingCallState === "offhook"
+
+                                GlassPillButton {
+                                    Layout.fillWidth: true
+                                    text: backend.callMuted ? qsTr("Unmute") : qsTr("Mute")
+                                    primary: backend.callMuted
+                                    onClicked: backend.respondToCall("mute")
+                                }
+                                GlassPillButton {
+                                    Layout.fillWidth: true
+                                    text: qsTr("Speaker")
+                                    primary: backend.callSpeaker
+                                    onClicked: backend.respondToCall("speaker")
+                                }
+                                GlassPillButton {
+                                    Layout.fillWidth: true
+                                    text: qsTr("End Call")
+                                    danger: true
+                                    onClicked: backend.respondToCall("end")
+                                }
+                            }
                         }
                     }
 

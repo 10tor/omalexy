@@ -20,7 +20,9 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Telephony
+import android.telecom.TelecomManager
 import android.telephony.SmsManager
+import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -201,5 +203,75 @@ object PhoneHelpers {
         } catch (_: Exception) {
         }
         alarmPlayer = null
+    }
+
+    @Suppress("DEPRECATION")
+    fun answerIncomingCall(context: Context): Pair<Boolean, String> {
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+        val isCellularRinging = try {
+            tm?.callState == TelephonyManager.CALL_STATE_RINGING
+        } catch (_: Exception) {
+            false
+        }
+        if (isCellularRinging && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                telecom.acceptRingingCall()
+                return Pair(true, "Answered incoming call")
+            } catch (_: Exception) {
+            }
+        }
+        if (OmarlexyNotificationListener.answerCallFromNotification()) {
+            return Pair(true, "Answered call from notification")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            return try {
+                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                telecom.acceptRingingCall()
+                Pair(true, "Answered incoming call")
+            } catch (e: Exception) {
+                Pair(false, "Unable to answer call: ${e.message}")
+            }
+        }
+        return Pair(false, "Grant Answer Phone Calls or Notification Access on phone")
+    }
+
+    @Suppress("DEPRECATION")
+    fun endOrDeclineCall(context: Context): Pair<Boolean, String> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                if (telecom.endCall()) {
+                    return Pair(true, "Ended call")
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (OmarlexyNotificationListener.declineCallFromNotification()) {
+            return Pair(true, "Declined call")
+        }
+        return Pair(false, "Unable to end call (grant Answer Calls or Notification Access)")
+    }
+
+    @Suppress("DEPRECATION")
+    fun toggleCallMute(context: Context): Boolean {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val next = !am.isMicrophoneMute
+        am.isMicrophoneMute = next
+        return next
+    }
+
+    @Suppress("DEPRECATION")
+    fun toggleCallSpeaker(context: Context): Boolean {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val next = !am.isSpeakerphoneOn
+        am.isSpeakerphoneOn = next
+        return next
     }
 }

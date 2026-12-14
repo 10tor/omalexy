@@ -113,6 +113,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fpsPickerBtn: MaterialButton
     private lateinit var qualityPickerBtn: MaterialButton
     private lateinit var touchClickToggleBtn: MaterialButton
+    private lateinit var fsOverlayToggleBtn: MaterialButton
+    private lateinit var showKeyboardToggleBtn: MaterialButton
+    private lateinit var wirelessKeyboardCard: LinearLayout
+    private lateinit var liveTypeToggleBtn: MaterialButton
+    private lateinit var keyboardTextField: EditText
     private lateinit var monitorChipsRow: LinearLayout
     private lateinit var touchpadView: TouchpadView
     private var liveFps = 10
@@ -121,6 +126,14 @@ class MainActivity : AppCompatActivity() {
     private var liveQuality = 65
     private var selectedMonitor = ""
     private var touchClickEnabled = true
+    private var fullscreenOverlayEnabled = true
+    private var wirelessKeyboardVisible = false
+    private var liveTypeEnabled = false
+    private var suppressLiveType = false
+    private var lastLiveSnapshot = ""
+    private val activeModifiers = LinkedHashSet<String>()
+    private val modifierButtons = LinkedHashMap<String, MaterialButton>()
+    private var fullscreenDialog: Dialog? = null
     private var fullscreenImage: ImageView? = null
 
     // Tab 2: Terminal
@@ -141,7 +154,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var brightBar: SeekBar
     private lateinit var mediaTitleText: TextView
     private lateinit var mediaSubText: TextView
+    private lateinit var mediaSeekBar: SeekBar
+    private lateinit var mediaPosText: TextView
+    private lateinit var mediaDurText: TextView
     private lateinit var mediaPlayBtn: MaterialButton
+    private var draggingMediaSeek = false
+    private var lastMediaSeekSentMs = 0L
+    private var mediaDurationSec = 0
+    private var mediaPlaying = false
     private lateinit var wsRow: LinearLayout
     private lateinit var windowsBox: LinearLayout
     private lateinit var screenshotView: ImageView
@@ -152,6 +172,8 @@ class MainActivity : AppCompatActivity() {
     private var midiChannel = 0
     private var midiExpanded = false
     private var updatingSliders = false
+    private var draggingVol = false
+    private var draggingBright = false
     private var lastVolSentMs = 0L
     private var lastBrightSentMs = 0L
 
@@ -174,6 +196,14 @@ class MainActivity : AppCompatActivity() {
             if (currentTab == 3 && LinkState.unlocked.value && LinkState.connected.value) {
                 LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
                 statsRefreshHandler.postDelayed(this, 2500)
+            }
+        }
+    }
+    private val mediaRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (currentTab == 3 && LinkState.unlocked.value && LinkState.connected.value && mediaPlaying && !draggingMediaSeek) {
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "media.state_req"))
+                statsRefreshHandler.postDelayed(this, 1000)
             }
         }
     }
@@ -203,6 +233,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         currentPreset = ThemeEngine.loadPreset(this)
         palette = ThemeEngine.resolve(this, currentPreset, LinkState.laptopTheme.value)
+        fullscreenOverlayEnabled = getSharedPreferences("omarlexy_prefs", Context.MODE_PRIVATE)
+            .getBoolean("fs_overlay_enabled", true)
 
         startForegroundService(Intent(this, LinkService::class.java))
 
@@ -273,6 +305,20 @@ class MainActivity : AppCompatActivity() {
         observeState()
         handleIncomingIntent(intent)
         requestMissingPermissions()
+
+        val savedTab = savedInstanceState?.getInt("active_tab", 0) ?: 0
+        if (savedTab in pages.indices) {
+            selectTab(savedTab)
+        }
+        if (savedInstanceState?.getBoolean("fullscreen_open", false) == true) {
+            rootLayout.post { openFullscreenScreenDialog() }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("active_tab", currentTab)
+        outState.putBoolean("fullscreen_open", fullscreenDialog?.isShowing == true)
     }
 
     override fun onResume() {
@@ -323,7 +369,10 @@ class MainActivity : AppCompatActivity() {
         pages.forEachIndexed { i, v -> v.visibility = if (i == idx) View.VISIBLE else View.GONE }
         updateNavHighlight()
 
-        if (idx != 3) statsRefreshHandler.removeCallbacks(statsRefreshRunnable)
+        if (idx != 3) {
+            statsRefreshHandler.removeCallbacks(statsRefreshRunnable)
+            statsRefreshHandler.removeCallbacks(mediaRefreshRunnable)
+        }
 
         if (idx == 2 && LinkState.unlocked.value && !LinkState.ptyOpen.value) {
             openPtySession()
@@ -341,6 +390,18 @@ class MainActivity : AppCompatActivity() {
     private fun startStatsPolling() {
         statsRefreshHandler.removeCallbacks(statsRefreshRunnable)
         statsRefreshHandler.postDelayed(statsRefreshRunnable, 2500)
+        statsRefreshHandler.removeCallbacks(mediaRefreshRunnable)
+        if (mediaPlaying) {
+            statsRefreshHandler.postDelayed(mediaRefreshRunnable, 1000)
+        }
+    }
+
+    private fun formatTimeSec(sec: Int): String {
+        val s = sec.coerceAtLeast(0)
+        val hrs = s / 3600
+        val mins = (s % 3600) / 60
+        val rem = s % 60
+        return if (hrs > 0) String.format("%d:%02d:%02d", hrs, mins, rem) else String.format("%d:%02d", mins, rem)
     }
 
     private fun showThemePicker() {
@@ -479,6 +540,15 @@ class MainActivity : AppCompatActivity() {
         updateHeaderButtons()
 
         if (::touchpadView.isInitialized) touchpadView.applyPalette(p)
+        val tint = android.content.res.ColorStateList.valueOf(p.accent)
+        listOf(
+            if (::volBar.isInitialized) volBar else null,
+            if (::brightBar.isInitialized) brightBar else null,
+            if (::mediaSeekBar.isInitialized) mediaSeekBar else null
+        ).forEach { sb ->
+            sb?.progressTintList = tint
+            sb?.thumbTintList = tint
+        }
         LinkState.laptopStats.value?.let { renderWorkspacesAndWindows(it) }
     }
 
@@ -833,29 +903,50 @@ class MainActivity : AppCompatActivity() {
             LinkState.laptopStats.collectLatest { stats ->
                 if (stats == null) return@collectLatest
                 val cpu = stats.optInt("cpuPercent", 0)
+                val tempC = stats.optInt("cpuTempC", -1)
+                val load1m = stats.optDouble("load1m", -1.0)
+                val uptimeSec = stats.optInt("uptimeSec", -1)
                 val mem = stats.optInt("memPercent", 0)
                 val usedMb = stats.optInt("memUsedMb", 0)
                 val totalMb = stats.optInt("memTotalMb", 0)
                 val bat = stats.optInt("batteryPercent", -1)
                 val batSt = stats.optString("batteryStatus", "")
+                val batW = stats.optDouble("batteryWatts", -1.0)
+                val acOnline = stats.optBoolean("acOnline", false)
                 val winTitle = stats.optString("activeWindow", "Desktop").ifBlank { "Desktop" }
                 val ws = stats.optInt("workspaceId", 1)
-                val batStr = if (bat >= 0) "$bat%${if (batSt.equals("Charging", true)) " ⚡" else ""}" else "AC"
-                statsSummaryText.text = "CPU $cpu% · RAM $mem% ($usedMb/$totalMb MB) · Bat $batStr · WS $ws"
-                statsDetailText.text = "Active Window: $winTitle"
+
+                val tempStr = if (tempC > 0) " (${tempC}°C)" else ""
+                val batStr = when {
+                    bat >= 0 -> {
+                        val icon = if (batSt.equals("Charging", true) || acOnline) " ⚡" else ""
+                        val wStr = if (batW > 0.2) " ${String.format("%.1f", batW)}W" else ""
+                        "Bat $bat%$icon$wStr"
+                    }
+                    acOnline -> "AC"
+                    else -> "Power —"
+                }
+                val upStr = if (uptimeSec >= 0) {
+                    val hrs = uptimeSec / 3600
+                    val mins = (uptimeSec % 3600) / 60
+                    if (hrs > 0) "${hrs}h ${mins}m" else "${mins}m"
+                } else "—"
+                val loadStr = if (load1m >= 0.0) String.format("%.2f", load1m) else "—"
+                statsSummaryText.text = "CPU $cpu%$tempStr · RAM $mem% ($usedMb/$totalMb MB) · $batStr · WS $ws"
+                statsDetailText.text = "Window: $winTitle · Load $loadStr · Up $upStr"
 
                 val vol = stats.optInt("volumePercent", -1)
                 val muted = stats.optBoolean("muted", false)
-                if (vol >= 0) {
+                if (vol >= 0 && !draggingVol) {
                     updatingSliders = true
-                    volBar.progress = vol.coerceIn(0, 100)
+                    volBar.progress = vol.coerceIn(0, 150)
                     updatingSliders = false
                     volLabel.text = if (muted) "Volume: $vol% (Muted)" else "Volume: $vol%"
                     muteBtn.text = if (muted) "Unmute" else "Mute"
                 }
 
                 val bright = stats.optInt("brightnessPercent", -1)
-                if (bright >= 0) {
+                if (bright >= 0 && !draggingBright) {
                     updatingSliders = true
                     brightBar.progress = bright.coerceIn(5, 100)
                     updatingSliders = false
@@ -869,18 +960,47 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             LinkState.mediaState.collectLatest { media ->
                 if (media == null || !media.optBoolean("valid", false)) {
+                    mediaPlaying = false
+                    mediaDurationSec = 0
                     mediaTitleText.text = "No active media player"
                     mediaSubText.text = "Play music or video on your laptop (MPRIS)"
                     mediaPlayBtn.text = "▶ Play"
+                    mediaSeekBar.isEnabled = false
+                    mediaSeekBar.max = 100
+                    mediaSeekBar.progress = 0
+                    mediaPosText.text = "0:00"
+                    mediaDurText.text = "0:00"
                     return@collectLatest
                 }
                 val title = media.optString("title", "").ifBlank { media.optString("player", "Media") }
                 val artist = media.optString("artist", "")
                 val player = media.optString("player", "")
                 val status = media.optString("status", "")
+                val wasPlaying = mediaPlaying
+                mediaPlaying = status.equals("Playing", true)
                 mediaTitleText.text = title
                 mediaSubText.text = listOf(artist, player, status).filter { it.isNotBlank() }.joinToString(" · ")
-                mediaPlayBtn.text = if (status.equals("Playing", true)) "⏸ Pause" else "▶ Play"
+                mediaPlayBtn.text = if (mediaPlaying) "⏸ Pause" else "▶ Play"
+
+                val durMs = media.optLong("durationMs", 0L)
+                val posMs = media.optLong("positionMs", 0L)
+                val canSeek = media.optBoolean("canSeek", durMs > 0) && durMs > 0
+                mediaDurationSec = (durMs / 1000L).toInt().coerceAtLeast(0)
+                val posSec = (posMs / 1000L).toInt().coerceIn(0, mediaDurationSec.coerceAtLeast(1))
+                mediaSeekBar.isEnabled = canSeek
+                mediaSeekBar.max = mediaDurationSec.coerceAtLeast(1)
+                if (!draggingMediaSeek) {
+                    updatingSliders = true
+                    mediaSeekBar.progress = posSec
+                    updatingSliders = false
+                    mediaPosText.text = formatTimeSec(posSec)
+                }
+                mediaDurText.text = if (mediaDurationSec > 0) formatTimeSec(mediaDurationSec) else "Live"
+
+                if (mediaPlaying && !wasPlaying && currentTab == 3 && LinkState.unlocked.value) {
+                    statsRefreshHandler.removeCallbacks(mediaRefreshRunnable)
+                    statsRefreshHandler.postDelayed(mediaRefreshRunnable, 1000)
+                }
             }
         }
         lifecycleScope.launch {
@@ -1191,6 +1311,11 @@ class MainActivity : AppCompatActivity() {
         permCard.addView(tonalButton("Enable Notification Sync") {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }, fullWidthBtnParams(top = 10))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            permCard.addView(tonalButton("Allow Call Answer & Control") {
+                permLauncher.launch(arrayOf(Manifest.permission.ANSWER_PHONE_CALLS, Manifest.permission.READ_PHONE_STATE))
+            }, fullWidthBtnParams(top = 8))
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             permCard.addView(tonalButton("Allow Full Phone Storage Browsing") {
                 if (!Environment.isExternalStorageManager()) {
@@ -1276,11 +1401,35 @@ class MainActivity : AppCompatActivity() {
         scFoot.addView(touchClickToggleBtn, weightBtnParams(end = 6))
         scFoot.addView(tonalButton("Fullscreen View") { openFullscreenScreenDialog() }, weightBtnParams(start = 6))
         screenCard.addView(scFoot)
+
+        val scFoot2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        fsOverlayToggleBtn = tonalButton(if (fullscreenOverlayEnabled) "FS Controls: ON" else "FS Controls: OFF") {
+            setFullscreenOverlayEnabled(!fullscreenOverlayEnabled)
+        }
+        scFoot2.addView(fsOverlayToggleBtn, weightBtnParams(end = 6))
+        showKeyboardToggleBtn = primaryButton("Show Wireless Keyboard") {
+            setWirelessKeyboardVisible(!wirelessKeyboardVisible)
+        }
+        scFoot2.addView(showKeyboardToggleBtn, weightBtnParams(start = 6))
+        screenCard.addView(scFoot2)
         col.addView(screenCard, cardParams())
 
         // Touchpad Card
         val padCard = cardContainer()
-        padCard.addView(accentLabel("Wireless Touchpad & Keyboard", 14f))
+        val padHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        padHead.addView(accentLabel("Wireless Touchpad", 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        padHead.addView(compactPillButton("Keyboard") {
+            setWirelessKeyboardVisible(!wirelessKeyboardVisible)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
+        padCard.addView(padHead)
         touchpadView = TouchpadView(this).apply {
             onMove = { dx, dy ->
                 LinkService.instance?.sendPrivilegedPacket(
@@ -1304,7 +1453,7 @@ class MainActivity : AppCompatActivity() {
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, dp(8))
+            setPadding(0, dp(10), 0, dp(4))
         }
         listOf("left" to "Left Click", "middle" to "Middle", "right" to "Right Click").forEachIndexed { idx, (id, cap) ->
             btnRow.addView(tonalButton(cap) {
@@ -1314,56 +1463,259 @@ class MainActivity : AppCompatActivity() {
             }, weightBtnParams(start = if (idx > 0) 4 else 0, end = if (idx < 2) 4 else 0))
         }
         padCard.addView(btnRow)
+        col.addView(padCard, cardParams())
+
+        // Expandable Wireless Keyboard Section
+        wirelessKeyboardCard = cardContainer().apply { visibility = View.GONE }
+        val kbHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        kbHead.addView(accentLabel("Wireless Keyboard", 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        liveTypeToggleBtn = compactPillButton("Live Type: OFF") {
+            liveTypeEnabled = !liveTypeEnabled
+            liveTypeToggleBtn.text = if (liveTypeEnabled) "Live Type: ON" else "Live Type: OFF"
+            themedButtons[liveTypeToggleBtn] = if (liveTypeEnabled) BtnRole.PRIMARY else BtnRole.TONAL
+            styleButton(liveTypeToggleBtn, if (liveTypeEnabled) BtnRole.PRIMARY else BtnRole.TONAL)
+            if (liveTypeEnabled) {
+                suppressLiveType = true
+                keyboardTextField.setText("")
+                lastLiveSnapshot = ""
+                suppressLiveType = false
+                keyboardTextField.requestFocus()
+            }
+        }
+        kbHead.addView(liveTypeToggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
+        kbHead.addView(compactPillButton("Hide") { setWirelessKeyboardVisible(false) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
+        wirelessKeyboardCard.addView(kbHead)
 
         val keyRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, 0)
         }
-        val textField = editField("Type text to send to laptop...")
-        keyRow.addView(textField, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(8) })
-        keyRow.addView(primaryButton("Send") {
-            val t = textField.text.toString()
-            if (t.isNotEmpty()) {
-                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.text").put("text", t))
-                textField.setText("")
+        keyboardTextField = editField("Type to laptop (or enable Live Type)...").apply {
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    sendWirelessTextField()
+                    true
+                } else false
             }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
-        padCard.addView(keyRow)
-
-        val chipRow = HorizontalScrollView(this).apply { setPadding(0, dp(8), 0, 0) }
-        val chipInner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val keys = listOf(
-            "Enter" to ("enter" to emptyList()),
-            "Back" to ("backspace" to emptyList()),
-            "Tab" to ("tab" to emptyList()),
-            "Esc" to ("escape" to emptyList()),
-            "Super" to ("super" to emptyList()),
-            "Ctrl+C" to ("c" to listOf("ctrl")),
-            "Ctrl+V" to ("v" to listOf("ctrl")),
-            "Ctrl+Z" to ("z" to listOf("ctrl")),
-            "←" to ("left" to emptyList()),
-            "↑" to ("up" to emptyList()),
-            "↓" to ("down" to emptyList()),
-            "→" to ("right" to emptyList())
-        )
-        for ((cap, spec) in keys) {
-            chipInner.addView(compactPillButton(cap) {
-                LinkService.instance?.sendPrivilegedPacket(
-                    JSONObject()
-                        .put("type", "input.key")
-                        .put("key", spec.first)
-                        .put("modifiers", JSONArray(spec.second))
-                )
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginEnd = dp(6) })
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (!liveTypeEnabled || suppressLiveType) return
+                    val cur = s?.toString().orEmpty()
+                    val prev = lastLiveSnapshot
+                    if (cur == prev) return
+                    var k = 0
+                    while (k < prev.length && k < cur.length && prev[k] == cur[k]) k++
+                    val deletes = prev.length - k
+                    repeat(deletes) { sendKeyWithModifiers("backspace", useSticky = false) }
+                    val added = cur.substring(k)
+                    if (added.isNotEmpty()) {
+                        if (activeModifiers.isEmpty()) {
+                            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.text").put("text", added))
+                        } else {
+                            added.forEach { ch -> sendKeyWithModifiers(ch.toString()) }
+                        }
+                    }
+                    lastLiveSnapshot = cur
+                    if (cur.length > 80) {
+                        suppressLiveType = true
+                        setText("")
+                        lastLiveSnapshot = ""
+                        suppressLiveType = false
+                    }
+                }
+            })
         }
-        chipRow.addView(chipInner)
-        padCard.addView(chipRow)
-        col.addView(padCard, cardParams())
+        keyRow.addView(keyboardTextField, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(8) })
+        keyRow.addView(primaryButton("Send") { sendWirelessTextField() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
+        wirelessKeyboardCard.addView(keyRow)
+
+        // Sticky Modifier Keys
+        val modRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        modifierButtons.clear()
+        listOf("ctrl" to "Ctrl", "alt" to "Alt", "shift" to "Shift", "super" to "Super").forEachIndexed { idx, (id, label) ->
+            val b = tonalButton(label) { toggleStickyModifier(id) }
+            modifierButtons[id] = b
+            modRow.addView(b, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                if (idx > 0) marginStart = dp(4)
+                if (idx < 3) marginEnd = dp(4)
+            })
+        }
+        wirelessKeyboardCard.addView(modRow)
+
+        // Function & Navigation Bar
+        val fnScroll = HorizontalScrollView(this).apply { setPadding(0, dp(2), 0, dp(6)) }
+        val fnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val fnKeys = listOf(
+            "Esc" to ("escape" to emptyList()),
+            "Tab" to ("tab" to emptyList()),
+            "F1" to ("f1" to emptyList()),
+            "F2" to ("f2" to emptyList()),
+            "F3" to ("f3" to emptyList()),
+            "F4" to ("f4" to emptyList()),
+            "F5" to ("f5" to emptyList()),
+            "F6" to ("f6" to emptyList()),
+            "F7" to ("f7" to emptyList()),
+            "F8" to ("f8" to emptyList()),
+            "F9" to ("f9" to emptyList()),
+            "F10" to ("f10" to emptyList()),
+            "F11" to ("f11" to emptyList()),
+            "F12" to ("f12" to emptyList()),
+            "Home" to ("home" to emptyList()),
+            "End" to ("end" to emptyList()),
+            "PgUp" to ("pageup" to emptyList()),
+            "PgDn" to ("pagedown" to emptyList()),
+            "Del" to ("delete" to emptyList()),
+            "Ins" to ("insert" to emptyList()),
+            "PrtSc" to ("print" to emptyList()),
+            "Super+Space" to ("space" to listOf("super")),
+            "Alt+Tab" to ("tab" to listOf("alt"))
+        )
+        for ((cap, spec) in fnKeys) {
+            fnRow.addView(compactPillButton(cap) {
+                if (spec.second.isNotEmpty()) {
+                    LinkService.instance?.sendPrivilegedPacket(
+                        JSONObject().put("type", "input.key").put("key", spec.first).put("modifiers", JSONArray(spec.second))
+                    )
+                } else {
+                    sendKeyWithModifiers(spec.first)
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
+        }
+        fnScroll.addView(fnRow)
+        wirelessKeyboardCard.addView(fnScroll)
+
+        // Compact Full QWERTY Virtual Keyboard
+        val qwertyRows: List<List<Triple<String, String?, Float>>> = listOf(
+            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=").map { Triple(it, it, 1f) },
+            listOf("Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P").map { Triple(it, it.lowercase(), 1f) },
+            listOf("A", "S", "D", "F", "G", "H", "J", "K", "L", ";", "'").map { Triple(it, it.lowercase(), 1f) },
+            listOf("Z", "X", "C", "V", "B", "N", "M", ",", ".", "/").map { Triple(it, it.lowercase(), 1f) } +
+                listOf(Triple("⌫", "backspace", 1.4f)),
+            listOf(
+                Triple("C+C", null, 1.2f),
+                Triple("C+V", null, 1.2f),
+                Triple("Space", "space", 2.8f),
+                Triple("←", "left", 1f),
+                Triple("↑", "up", 1f),
+                Triple("↓", "down", 1f),
+                Triple("→", "right", 1f),
+                Triple("↵", "enter", 1.4f)
+            )
+        )
+        for (r in qwertyRows) {
+            val rowView = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(3), 0, dp(3))
+            }
+            r.forEachIndexed { idx, (label, keyName, weight) ->
+                val b = baseButton(label, 38, if (keyName == "enter") BtnRole.PRIMARY else BtnRole.TONAL) {
+                    when (label) {
+                        "C+C" -> LinkService.instance?.sendPrivilegedPacket(
+                            JSONObject().put("type", "input.key").put("key", "c").put("modifiers", JSONArray(listOf("ctrl")))
+                        )
+                        "C+V" -> LinkService.instance?.sendPrivilegedPacket(
+                            JSONObject().put("type", "input.key").put("key", "v").put("modifiers", JSONArray(listOf("ctrl")))
+                        )
+                        else -> if (keyName != null) {
+                            if (activeModifiers.isEmpty() && keyName.length == 1) {
+                                LinkService.instance?.sendPrivilegedPacket(
+                                    JSONObject().put("type", "input.text").put("text", keyName)
+                                )
+                            } else {
+                                sendKeyWithModifiers(keyName)
+                            }
+                        }
+                    }
+                }.apply {
+                    textSize = 12f
+                    setPadding(dp(2), 0, dp(2), 0)
+                }
+                rowView.addView(b, LinearLayout.LayoutParams(0, dp(38), weight).apply {
+                    if (idx > 0) marginStart = dp(3)
+                })
+            }
+            wirelessKeyboardCard.addView(rowView)
+        }
+        col.addView(wirelessKeyboardCard, cardParams())
 
         screenContent.addView(col)
         frame.addView(gate)
         frame.addView(screenContent)
         return frame
+    }
+
+    private fun setWirelessKeyboardVisible(visible: Boolean) {
+        wirelessKeyboardVisible = visible
+        wirelessKeyboardCard.visibility = if (visible) View.VISIBLE else View.GONE
+        showKeyboardToggleBtn.text = if (visible) "Hide Wireless Keyboard" else "Show Wireless Keyboard"
+        if (visible) {
+            screenContent.post {
+                screenContent.smoothScrollTo(0, wirelessKeyboardCard.top)
+            }
+        }
+    }
+
+    private fun setFullscreenOverlayEnabled(enabled: Boolean) {
+        fullscreenOverlayEnabled = enabled
+        getSharedPreferences("omarlexy_prefs", Context.MODE_PRIVATE)
+            .edit().putBoolean("fs_overlay_enabled", enabled).apply()
+        if (::fsOverlayToggleBtn.isInitialized) {
+            fsOverlayToggleBtn.text = if (enabled) "FS Controls: ON" else "FS Controls: OFF"
+        }
+    }
+
+    private fun toggleStickyModifier(mod: String) {
+        if (activeModifiers.contains(mod)) activeModifiers.remove(mod) else activeModifiers.add(mod)
+        modifierButtons[mod]?.let { b ->
+            val role = if (activeModifiers.contains(mod)) BtnRole.PRIMARY else BtnRole.TONAL
+            themedButtons[b] = role
+            styleButton(b, role)
+        }
+    }
+
+    private fun clearStickyModifiers() {
+        if (activeModifiers.isEmpty()) return
+        val copy = activeModifiers.toList()
+        activeModifiers.clear()
+        copy.forEach { mod ->
+            modifierButtons[mod]?.let { b ->
+                themedButtons[b] = BtnRole.TONAL
+                styleButton(b, BtnRole.TONAL)
+            }
+        }
+    }
+
+    private fun sendKeyWithModifiers(keyName: String, useSticky: Boolean = true) {
+        val mods = if (useSticky) activeModifiers.toList() else emptyList()
+        LinkService.instance?.sendPrivilegedPacket(
+            JSONObject()
+                .put("type", "input.key")
+                .put("key", keyName)
+                .put("modifiers", JSONArray(mods))
+        )
+        if (useSticky) clearStickyModifiers()
+    }
+
+    private fun sendWirelessTextField() {
+        val t = keyboardTextField.text.toString()
+        if (t.isEmpty()) return
+        LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.text").put("text", t))
+        suppressLiveType = true
+        keyboardTextField.setText("")
+        lastLiveSnapshot = ""
+        suppressLiveType = false
     }
 
     private fun toggleLiveScreen(start: Boolean) {
@@ -1379,23 +1731,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachScreenTouchListener(iv: ImageView) {
+    private fun attachScreenTouchListener(iv: ImageView, trackpadModeProvider: () -> Boolean = { false }) {
         var downX = 0f
         var downY = 0f
+        var prevX = 0f
+        var prevY = 0f
         var downMs = 0L
         iv.setOnTouchListener { v, ev ->
             if (!touchClickEnabled || v.width <= 0 || v.height <= 0) return@setOnTouchListener false
             v.parent?.requestDisallowInterceptTouchEvent(true)
+            val padMode = trackpadModeProvider()
             val nx = (ev.x / v.width.toFloat()).coerceIn(0f, 1f).toDouble()
             val ny = (ev.y / v.height.toFloat()).coerceIn(0f, 1f).toDouble()
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.x
                     downY = ev.y
+                    prevX = ev.x
+                    prevY = ev.y
                     downMs = System.currentTimeMillis()
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (abs(ev.x - downX) + abs(ev.y - downY) > 16f) {
+                    if (padMode) {
+                        val dx = (ev.x - prevX).toDouble() * 1.4
+                        val dy = (ev.y - prevY).toDouble() * 1.4
+                        prevX = ev.x
+                        prevY = ev.y
+                        if (abs(dx) > 0.4 || abs(dy) > 0.4) {
+                            LinkService.instance?.sendPrivilegedPacket(
+                                JSONObject().put("type", "input.mouse_move").put("dx", dx).put("dy", dy)
+                            )
+                        }
+                    } else if (abs(ev.x - downX) + abs(ev.y - downY) > 16f) {
                         LinkService.instance?.sendPrivilegedPacket(
                             JSONObject()
                                 .put("type", "screen.tap")
@@ -1411,15 +1778,21 @@ class MainActivity : AppCompatActivity() {
                     val moved = abs(ev.x - downX) + abs(ev.y - downY)
                     if (moved < 24f) {
                         val btn = if (elapsed >= 450) "right" else "left"
-                        LinkService.instance?.sendPrivilegedPacket(
-                            JSONObject()
-                                .put("type", "screen.tap")
-                                .put("normX", nx)
-                                .put("normY", ny)
-                                .put("monitor", selectedMonitor)
-                                .put("button", btn)
-                                .put("moveOnly", false)
-                        )
+                        if (padMode) {
+                            LinkService.instance?.sendPrivilegedPacket(
+                                JSONObject().put("type", "input.mouse_click").put("button", btn).put("down", true).put("up", true)
+                            )
+                        } else {
+                            LinkService.instance?.sendPrivilegedPacket(
+                                JSONObject()
+                                    .put("type", "screen.tap")
+                                    .put("normX", nx)
+                                    .put("normY", ny)
+                                    .put("monitor", selectedMonitor)
+                                    .put("button", btn)
+                                    .put("moveOnly", false)
+                            )
+                        }
                     }
                 }
             }
@@ -1428,24 +1801,208 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openFullscreenScreenDialog() {
+        if (fullscreenDialog?.isShowing == true) return
         val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            dlg.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+
         val box = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        var fsPadMode = false
+        var fsKeysVisible = false
+
         val iv = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setImageBitmap(LinkState.liveScreenBitmap.value)
         }
         fullscreenImage = iv
-        attachScreenTouchListener(iv)
+        attachScreenTouchListener(iv) { fsPadMode }
         box.addView(iv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        val closeBtn = compactPillButton("Close") { dlg.dismiss() }
-        box.addView(closeBtn, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply {
+        fun hudChip(title: String, active: Boolean = false, onClick: () -> Unit): MaterialButton {
+            return MaterialButton(this).apply {
+                text = title
+                isAllCaps = false
+                textSize = 11.5f
+                isSingleLine = true
+                backgroundTintList = null
+                insetTop = 0
+                insetBottom = 0
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = dp(32)
+                minimumHeight = dp(32)
+                setPadding(dp(10), 0, dp(10), 0)
+                setTextColor(if (active) Color.BLACK else Color.WHITE)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat()
+                    setColor(if (active) Color.argb(220, 235, 240, 250) else Color.argb(145, 28, 34, 44))
+                    setStroke(1, Color.argb(95, 255, 255, 255))
+                }
+                setOnClickListener { onClick() }
+            }
+        }
+
+        fun restyleHudChip(b: MaterialButton, active: Boolean) {
+            b.setTextColor(if (active) Color.BLACK else Color.WHITE)
+            b.background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(if (active) Color.argb(220, 235, 240, 250) else Color.argb(145, 28, 34, 44))
+                setStroke(1, Color.argb(95, 255, 255, 255))
+            }
+        }
+
+        // Translucent Top HUD Bar
+        val topHud = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.argb(155, 12, 16, 22))
+                setStroke(1, Color.argb(75, 255, 255, 255))
+            }
+        }
+
+        lateinit var modeHudBtn: MaterialButton
+        modeHudBtn = hudChip("Touch") {
+            fsPadMode = !fsPadMode
+            modeHudBtn.text = if (fsPadMode) "Pad" else "Touch"
+            restyleHudChip(modeHudBtn, fsPadMode)
+        }
+        lateinit var hudToggleBtn: MaterialButton
+        val bottomDock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.argb(150, 12, 16, 22))
+                setStroke(1, Color.argb(75, 255, 255, 255))
+            }
+            visibility = if (fullscreenOverlayEnabled) View.VISIBLE else View.GONE
+        }
+
+        hudToggleBtn = hudChip(if (fullscreenOverlayEnabled) "Overlay: ON" else "Overlay: OFF", fullscreenOverlayEnabled) {
+            val next = !fullscreenOverlayEnabled
+            setFullscreenOverlayEnabled(next)
+            hudToggleBtn.text = if (next) "Overlay: ON" else "Overlay: OFF"
+            restyleHudChip(hudToggleBtn, next)
+            bottomDock.visibility = if (next) View.VISIBLE else View.GONE
+        }
+
+        topHud.addView(modeHudBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) })
+        topHud.addView(hudToggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) })
+        topHud.addView(hudChip("Close") { dlg.dismiss() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
+
+        box.addView(topHud, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.TOP or Gravity.END
-            topMargin = dp(20)
-            marginEnd = dp(16)
+            topMargin = dp(14)
+            marginEnd = dp(14)
         })
-        dlg.setOnDismissListener { fullscreenImage = null }
+
+        // Inline Translucent Keyboard Drawer (inside Bottom HUD)
+        val inlineKeyDrawer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(8))
+        }
+        val inlineInputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        val inlineEdit = EditText(this).apply {
+            hint = "Type to laptop..."
+            setHintTextColor(Color.argb(165, 220, 225, 235))
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.argb(150, 25, 30, 40))
+                setStroke(1, Color.argb(85, 255, 255, 255))
+            }
+        }
+        inlineInputRow.addView(inlineEdit, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(6) })
+        inlineInputRow.addView(hudChip("Send", active = true) {
+            val txt = inlineEdit.text.toString()
+            if (txt.isNotEmpty()) {
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.text").put("text", txt))
+                inlineEdit.setText("")
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
+        inlineKeyDrawer.addView(inlineInputRow)
+
+        val inlineKeyScroll = HorizontalScrollView(this)
+        val inlineKeyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            "Esc" to ("escape" to emptyList()),
+            "Tab" to ("tab" to emptyList()),
+            "Super" to ("super" to emptyList()),
+            "⌫" to ("backspace" to emptyList()),
+            "↵" to ("enter" to emptyList()),
+            "←" to ("left" to emptyList()),
+            "↑" to ("up" to emptyList()),
+            "↓" to ("down" to emptyList()),
+            "→" to ("right" to emptyList()),
+            "C+C" to ("c" to listOf("ctrl")),
+            "C+V" to ("v" to listOf("ctrl"))
+        ).forEach { (cap, spec) ->
+            inlineKeyRow.addView(hudChip(cap) {
+                LinkService.instance?.sendPrivilegedPacket(
+                    JSONObject().put("type", "input.key").put("key", spec.first).put("modifiers", JSONArray(spec.second))
+                )
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) })
+        }
+        inlineKeyScroll.addView(inlineKeyRow)
+        inlineKeyDrawer.addView(inlineKeyScroll)
+        bottomDock.addView(inlineKeyDrawer)
+
+        // Bottom Translucent Quick Controls Row
+        val dockScroll = HorizontalScrollView(this)
+        val dockRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        lateinit var keysBtn: MaterialButton
+        keysBtn = hudChip("Keys") {
+            fsKeysVisible = !fsKeysVisible
+            inlineKeyDrawer.visibility = if (fsKeysVisible) View.VISIBLE else View.GONE
+            restyleHudChip(keysBtn, fsKeysVisible)
+        }
+        val hudActions = listOf(
+            "L-Click" to { LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.mouse_click").put("button", "left").put("down", true).put("up", true)) },
+            "R-Click" to { LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.mouse_click").put("button", "right").put("down", true).put("up", true)) },
+            "Scroll ↑" to { LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.scroll").put("dx", 0.0).put("dy", -15.0)) },
+            "Scroll ↓" to { LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.scroll").put("dx", 0.0).put("dy", 15.0)) },
+            "Vol -" to {
+                val next = (volBar.progress - 5).coerceIn(0, 150)
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.volume").put("percent", next))
+            },
+            "Vol +" to {
+                val next = (volBar.progress + 5).coerceIn(0, 150)
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.volume").put("percent", next))
+            },
+            "⏯ Play" to { sendMedia("play_pause") }
+        )
+        dockRow.addView(keysBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) })
+        for ((cap, act) in hudActions) {
+            dockRow.addView(hudChip(cap) { act() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) })
+        }
+        dockScroll.addView(dockRow)
+        bottomDock.addView(dockScroll)
+
+        box.addView(bottomDock, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.BOTTOM
+            leftMargin = dp(12)
+            rightMargin = dp(12)
+            bottomMargin = dp(14)
+        })
+
+        dlg.setOnDismissListener {
+            fullscreenImage = null
+            if (fullscreenDialog === dlg) fullscreenDialog = null
+        }
+        fullscreenDialog = dlg
         dlg.setContentView(box)
         dlg.show()
     }
@@ -1622,7 +2179,7 @@ class MainActivity : AppCompatActivity() {
         audioCard.addView(volHead)
 
         volBar = SeekBar(this).apply {
-            max = 100
+            max = 150
             progress = 50
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -1635,8 +2192,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStartTrackingTouch(sb: SeekBar?) { draggingVol = true }
                 override fun onStopTrackingTouch(sb: SeekBar?) {
+                    draggingVol = false
                     sb?.let {
                         LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.volume").put("percent", it.progress))
                     }
@@ -1662,8 +2220,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStartTrackingTouch(sb: SeekBar?) { draggingBright = true }
                 override fun onStopTrackingTouch(sb: SeekBar?) {
+                    draggingBright = false
                     sb?.let {
                         LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.brightness").put("percent", it.progress.coerceAtLeast(5)))
                     }
@@ -1673,13 +2232,61 @@ class MainActivity : AppCompatActivity() {
         audioCard.addView(brightBar, fullFieldParams(top = 4))
         col.addView(audioCard, cardParams())
 
-        // Media Card — clean 2-row layout so no button text ever truncates
+        // Media Card — timeline scrubber + 2-row controls so no button text ever truncates
         val mediaCard = cardContainer()
         mediaCard.addView(accentLabel("Now Playing & Media", 14f))
         mediaTitleText = primaryLabel("No active media player", 14f, bold = true).apply { setPadding(0, dp(8), 0, dp(2)) }
         mediaSubText = secondaryLabel("Play music or video on your laptop (MPRIS)", 12f)
         mediaCard.addView(mediaTitleText)
         mediaCard.addView(mediaSubText)
+
+        mediaSeekBar = SeekBar(this).apply {
+            max = 100
+            progress = 0
+            isEnabled = false
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser && !updatingSliders) {
+                        mediaPosText.text = formatTimeSec(p)
+                        val now = System.currentTimeMillis()
+                        if (now - lastMediaSeekSentMs > 180) {
+                            lastMediaSeekSentMs = now
+                            LinkService.instance?.sendPrivilegedPacket(
+                                JSONObject()
+                                    .put("type", "system.media")
+                                    .put("action", "seek_to")
+                                    .put("positionMs", p.toLong() * 1000L)
+                            )
+                        }
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) { draggingMediaSeek = true }
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    draggingMediaSeek = false
+                    sb?.let {
+                        LinkService.instance?.sendPrivilegedPacket(
+                            JSONObject()
+                                .put("type", "system.media")
+                                .put("action", "seek_to")
+                                .put("positionMs", it.progress.toLong() * 1000L)
+                        )
+                    }
+                }
+            })
+        }
+        mediaCard.addView(mediaSeekBar, fullFieldParams(top = 8))
+
+        val mediaTimeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(4), 0, dp(4), dp(2))
+        }
+        mediaPosText = secondaryLabel("0:00", 11f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        mediaDurText = secondaryLabel("0:00", 11f)
+        mediaTimeRow.addView(mediaPosText)
+        mediaTimeRow.addView(mediaDurText)
+        mediaCard.addView(mediaTimeRow)
 
         val mediaRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2197,6 +2804,9 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.SEND_SMS,
             Manifest.permission.READ_PHONE_STATE
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            needed.add(Manifest.permission.ANSWER_PHONE_CALLS)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
             needed.add(Manifest.permission.READ_MEDIA_IMAGES)

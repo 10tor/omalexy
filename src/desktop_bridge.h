@@ -42,6 +42,7 @@ public:
     QString clipboardText() const;
 
     void showDesktopNotification(const QString &appName, const QString &title, const QString &body);
+    void showIncomingCallNotification(const QString &caller, std::function<void(const QString &action)> onAction);
     void ringLaptop();
     void openSafeUrl(const QString &url);
 
@@ -52,6 +53,7 @@ public:
     void toggleMute();
     void setBrightness(int percent);
     void mediaAction(const QString &action);
+    void seekMediaTo(qint64 positionMs);
     void switchWorkspace(int workspaceId);
     void focusWindow(const QString &address);
     void windowAction(const QString &action);
@@ -155,4 +157,6 @@ private:
 
     quint64 m_prevCpuTotal = 0;
     quint64 m_prevCpuIdle = 0;
+    qint64 m_lastCpuSampleMs = 0;
+    int m_lastCpuPercent = 0;
 };
