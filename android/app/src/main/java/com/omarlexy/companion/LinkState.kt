@@ -45,6 +45,10 @@ object LinkState {
     val terminalText = MutableStateFlow("")
     val ptyOpen = MutableStateFlow(false)
 
+    val omarchyTermVisible = MutableStateFlow(false)
+    val omarchyTermTitle = MutableStateFlow("")
+    val omarchyTermOutput = MutableStateFlow("")
+
     val laptopTheme = MutableStateFlow<JSONObject?>(null)
     val laptopStats = MutableStateFlow<JSONObject?>(null)
     val mediaState = MutableStateFlow<JSONObject?>(null)
@@ -64,15 +68,17 @@ object LinkState {
     val ringingAlarm = MutableStateFlow(false)
 
     private val terminalBuilder = StringBuilder()
+    private val omarchyTermBuilder = StringBuilder()
+
+    private fun cleanAnsi(chunk: String): String = chunk
+        .replace(Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]"), "")
+        .replace(Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)"), "")
+        .replace("\r\n", "\n")
+        .replace("\r", "")
 
     @Synchronized
     fun appendTerminal(chunk: String) {
-        val cleaned = chunk
-            .replace(Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]"), "")
-            .replace(Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)"), "")
-            .replace("\r\n", "\n")
-            .replace("\r", "")
-        terminalBuilder.append(cleaned)
+        terminalBuilder.append(cleanAnsi(chunk))
         if (terminalBuilder.length > 32000) {
             terminalBuilder.delete(0, terminalBuilder.length - 24000)
         }
@@ -83,5 +89,23 @@ object LinkState {
     fun clearTerminal() {
         terminalBuilder.setLength(0)
         terminalText.value = ""
+    }
+
+    @Synchronized
+    fun startOmarchyTerm(title: String, command: String) {
+        omarchyTermBuilder.setLength(0)
+        omarchyTermBuilder.append("$ ").append(command).append("\n")
+        omarchyTermTitle.value = title
+        omarchyTermOutput.value = omarchyTermBuilder.toString()
+        omarchyTermVisible.value = true
+    }
+
+    @Synchronized
+    fun appendOmarchyTerm(chunk: String) {
+        omarchyTermBuilder.append(cleanAnsi(chunk))
+        if (omarchyTermBuilder.length > 24000) {
+            omarchyTermBuilder.delete(0, omarchyTermBuilder.length - 18000)
+        }
+        omarchyTermOutput.value = omarchyTermBuilder.toString()
     }
 }

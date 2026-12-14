@@ -251,7 +251,7 @@ class LinkService : Service() {
         } catch (_: Exception) {
             null
         }
-        return sysName?.takeIf { it.isNotBlank() } ?: (Build.MODEL ?: "Android Device")
+        return sysName?.takeIf { it.isNotBlank() } ?: Build.MODEL.orEmpty().ifBlank { "Android Device" }
     }
 
     fun fetchHttpInfo(urlString: String, onResult: (JSONObject?) -> Unit) {
@@ -605,12 +605,30 @@ class LinkService : Service() {
             }
             "pty.opened" -> LinkState.ptyOpen.value = true
             "pty.exited" -> {
-                LinkState.ptyOpen.value = false
-                LinkState.appendTerminal("\n[Shell exited (${obj.optInt("exitCode")})]\n")
+                val sid = obj.optString("sessionId")
+                val code = obj.optInt("exitCode")
+                if (sid == "omarchy") {
+                    LinkState.appendOmarchyTerm("\n[Finished (exit $code)]\n")
+                } else {
+                    LinkState.ptyOpen.value = false
+                    LinkState.appendTerminal("\n[Shell exited ($code)]\n")
+                }
             }
             "pty.output" -> {
+                val sid = obj.optString("sessionId")
                 val raw = Base64.decode(obj.optString("dataBase64"), Base64.DEFAULT)
-                LinkState.appendTerminal(String(raw, Charsets.UTF_8))
+                val txt = String(raw, Charsets.UTF_8)
+                if (sid == "omarchy") {
+                    LinkState.appendOmarchyTerm(txt)
+                } else {
+                    LinkState.appendTerminal(txt)
+                }
+            }
+            "omarchy.term_started" -> {
+                LinkState.startOmarchyTerm(
+                    obj.optString("title", "Omarchy Task"),
+                    obj.optString("command", "")
+                )
             }
             "system.stats" -> {
                 LinkState.laptopStats.value = obj

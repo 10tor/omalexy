@@ -69,6 +69,7 @@ public:
 
     // Omarchy Menu integration
     QVariantList omarchyMenuItems(const QString &parentId, const QString &searchQuery = QString());
+    bool resolveOmarchyMenuAction(const QString &itemId, QString *labelOut, QString *terminalCmdOut, QString *errorOut);
     bool execOmarchyMenuItem(const QString &itemId, QString *labelOut = nullptr, QString *errorOut = nullptr);
     bool triggerOmarchyMenuOnLaptop(const QString &verb, const QString &route = QStringLiteral("root"));
 

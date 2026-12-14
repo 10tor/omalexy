@@ -747,7 +747,7 @@ void DesktopBridge::startLiveScreen(const QString &monitor, double scale, int qu
     m_screenQuality = qBound(25, quality, 90);
     m_screenFrameCallback = std::move(onFrame);
 
-    const int clampedFps = qBound(2, fps, 18);
+    const int clampedFps = qBound(2, fps, 24);
     m_screenTimer.setInterval(1000 / clampedFps);
     m_screenTimer.start();
     emit liveScreenChanged();
@@ -955,6 +955,84 @@ QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
         }
     }
 
+    // Dynamically populate desktop applications under "apps".
+    {
+        struct DesktopAppEntry {
+            QString desktopId;
+            QString name;
+            QString comment;
+        };
+        QList<DesktopAppEntry> appEntries;
+        QSet<QString> seenDesktopIds;
+        const QStringList appDirs = {
+            QDir::homePath() + QStringLiteral("/.local/share/applications"),
+            QStringLiteral("/usr/local/share/applications"),
+            QStringLiteral("/usr/share/applications"),
+        };
+        for (const QString &dirPath : appDirs) {
+            const QFileInfoList files = QDir(dirPath).entryInfoList({"*.desktop"}, QDir::Files);
+            for (const QFileInfo &fi : files) {
+                const QString desktopId = fi.fileName();
+                if (seenDesktopIds.contains(desktopId))
+                    continue;
+                seenDesktopIds.insert(desktopId);
+
+                QFile f(fi.filePath());
+                if (!f.open(QIODevice::ReadOnly))
+                    continue;
+
+                bool inDesktopEntry = false;
+                bool hidden = false;
+                bool isApp = false;
+                QString name;
+                QString comment;
+                QString execLine;
+                while (!f.atEnd()) {
+                    const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                    if (line.startsWith('[')) {
+                        inDesktopEntry = (line == QLatin1String("[Desktop Entry]"));
+                        continue;
+                    }
+                    if (!inDesktopEntry || line.isEmpty() || line.startsWith('#'))
+                        continue;
+                    if (line == QLatin1String("NoDisplay=true") || line == QLatin1String("Hidden=true")) {
+                        hidden = true;
+                        break;
+                    }
+                    if (line == QLatin1String("Type=Application"))
+                        isApp = true;
+                    else if (line.startsWith("Name=") && name.isEmpty())
+                        name = line.mid(5).trimmed();
+                    else if (line.startsWith("Comment=") && comment.isEmpty())
+                        comment = line.mid(8).trimmed();
+                    else if (line.startsWith("Exec=") && execLine.isEmpty())
+                        execLine = line.mid(5).trimmed();
+                }
+                if (hidden || !isApp || name.isEmpty() || execLine.isEmpty())
+                    continue;
+                appEntries.append(DesktopAppEntry{desktopId, name, comment});
+            }
+        }
+        std::sort(appEntries.begin(), appEntries.end(), [](const DesktopAppEntry &a, const DesktopAppEntry &b) {
+            return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+        });
+        for (const DesktopAppEntry &app : appEntries) {
+            QString slug = app.desktopId;
+            slug.replace('.', '_');
+            QString escapedId = app.desktopId;
+            escapedId.replace('\'', "'\\''");
+            OmarchyMenuItem appItem;
+            appItem.id = QStringLiteral("apps.%1").arg(slug);
+            appItem.parent = QStringLiteral("apps");
+            appItem.kind = QStringLiteral("action");
+            appItem.label = app.name;
+            appItem.description = app.comment.isEmpty() ? QStringLiteral("Launch application on laptop") : app.comment;
+            appItem.action = QStringLiteral("setsid gtk-launch '%1' >/dev/null 2>&1 &").arg(escapedId);
+            appItem.order = static_cast<int>(items.size());
+            items.append(appItem);
+        }
+    }
+
     return items;
 }
 
@@ -985,16 +1063,61 @@ QVariantList DesktopBridge::omarchyMenuItems(const QString &parentId, const QStr
         if (it.action.isEmpty() && !hasChildrenSet.contains(it.id))
             continue;
 
+        const bool treatAsMenu = (isSubmenu && it.action.isEmpty())
+            || (it.id == QLatin1String("apps") && hasChildrenSet.contains(it.id));
+
         result.append(QVariantMap{
             {"id", it.id},
             {"parent", it.parent},
-            {"kind", isSubmenu && it.action.isEmpty() ? QStringLiteral("menu") : it.kind},
+            {"kind", treatAsMenu ? QStringLiteral("menu") : it.kind},
             {"hasChildren", hasChildrenSet.contains(it.id)},
             {"label", it.label},
             {"description", it.description},
         });
     }
     return result;
+}
+
+bool DesktopBridge::resolveOmarchyMenuAction(const QString &itemId, QString *labelOut, QString *terminalCmdOut, QString *errorOut) {
+    const QList<OmarchyMenuItem> all = parseOmarchyMenu();
+    for (const OmarchyMenuItem &it : all) {
+        if (it.id != itemId)
+            continue;
+        if (it.action.isEmpty()) {
+            if (errorOut)
+                *errorOut = QStringLiteral("Menu item has no action");
+            return false;
+        }
+        if (labelOut)
+            *labelOut = it.label;
+
+        const QString act = it.action.trimmed();
+        QString inner;
+        const QString presPrefix = QStringLiteral("omarchy-launch-floating-terminal-with-presentation ");
+        const QString xdgTermRe = QStringLiteral("^xdg-terminal-exec\\s+(?:--[^\\s]+\\s+)*(.+)$");
+        if (act.startsWith(presPrefix)) {
+            inner = act.mid(presPrefix.size()).trimmed();
+            if (inner.size() >= 2 && ((inner.startsWith('\'') && inner.endsWith('\''))
+                                      || (inner.startsWith('"') && inner.endsWith('"')))) {
+                inner = inner.mid(1, inner.size() - 2);
+            }
+        } else if (const auto m = QRegularExpression(xdgTermRe).match(act); m.hasMatch()) {
+            inner = m.captured(1).trimmed();
+        } else if (itemId.startsWith("install.") || itemId.startsWith("remove.") || itemId.startsWith("update")) {
+            if (!act.contains("omarchy-theme-bg") && !act.contains("omarchy-webapp-")
+                && !act.contains("omarchy-tui-") && !act.contains("omarchy-theme-remove")
+                && !act.contains("omarchy-icons-remove")) {
+                inner = act;
+            }
+        }
+
+        if (terminalCmdOut)
+            *terminalCmdOut = inner;
+        return true;
+    }
+    if (errorOut)
+        *errorOut = QStringLiteral("Unknown Omarchy menu item");
+    return false;
 }
 
 bool DesktopBridge::execOmarchyMenuItem(const QString &itemId, QString *labelOut, QString *errorOut) {

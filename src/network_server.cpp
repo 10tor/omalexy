@@ -934,9 +934,79 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
             });
             return;
         }
+        const QString itemId = obj.value("id").toString();
         QString label;
+        QString terminalCmd;
         QString err;
-        const bool ok = m_bridge->execOmarchyMenuItem(obj.value("id").toString(), &label, &err);
+        if (!m_bridge->resolveOmarchyMenuAction(itemId, &label, &terminalCmd, &err)) {
+            sendJson(client->socket, QJsonObject{
+                {"type", "omarchy.menu_exec_resp"},
+                {"ok", false},
+                {"label", label},
+                {"error", err},
+            });
+            return;
+        }
+
+        if (!terminalCmd.isEmpty()) {
+            const QString sid = QStringLiteral("omarchy");
+            if (auto *existing = client->ptys.take(sid)) {
+                existing->stop();
+                existing->deleteLater();
+            }
+            auto *pty = new PtySession(sid, this);
+            QPointer<QSslSocket> sockGuard(client->socket);
+            connect(pty, &PtySession::outputReady, this, [this, sockGuard](const QString &id, const QByteArray &data) {
+                if (!sockGuard)
+                    return;
+                sendJson(sockGuard.data(), QJsonObject{
+                    {"type", "pty.output"},
+                    {"sessionId", id},
+                    {"dataBase64", QString::fromLatin1(data.toBase64())},
+                });
+            });
+            connect(pty, &PtySession::exited, this, [this, sockGuard](const QString &id, int code) {
+                if (!sockGuard)
+                    return;
+                if (ClientState *c = m_clients.value(sockGuard.data())) {
+                    if (auto *p = c->ptys.take(id))
+                        p->deleteLater();
+                }
+                sendJson(sockGuard.data(), QJsonObject{
+                    {"type", "pty.exited"},
+                    {"sessionId", id},
+                    {"exitCode", code},
+                });
+            });
+            if (pty->start(84, 24)) {
+                client->ptys.insert(sid, pty);
+                pty->writeInput((terminalCmd + QStringLiteral("\n")).toUtf8());
+                sendJson(client->socket, QJsonObject{
+                    {"type", "omarchy.term_started"},
+                    {"sessionId", sid},
+                    {"title", label},
+                    {"command", terminalCmd},
+                });
+                sendJson(client->socket, QJsonObject{
+                    {"type", "omarchy.menu_exec_resp"},
+                    {"ok", true},
+                    {"label", label},
+                    {"terminal", true},
+                });
+                emit activityLogged(tr("Omarchy Menu: %1").arg(label), false);
+            } else {
+                pty->deleteLater();
+                sendJson(client->socket, QJsonObject{
+                    {"type", "omarchy.menu_exec_resp"},
+                    {"ok", false},
+                    {"label", label},
+                    {"error", "Failed to open terminal preview session"},
+                });
+            }
+            return;
+        }
+
+        const bool ok = m_bridge->execOmarchyMenuItem(itemId, &label, &err);
         sendJson(client->socket, QJsonObject{
             {"type", "omarchy.menu_exec_resp"},
             {"ok", ok},

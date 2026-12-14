@@ -7,7 +7,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -28,7 +27,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.inputmethod.EditorInfo
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -42,6 +40,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -54,6 +53,8 @@ import org.json.JSONObject
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
+
+    private enum class BtnRole { PRIMARY, TONAL, DANGER }
 
     private lateinit var palette: ResolvedPalette
     private var currentPreset: ThemePreset = ThemePreset.ANDROID_DYNAMIC
@@ -72,9 +73,7 @@ class MainActivity : AppCompatActivity() {
     // Themeable widget registries for instant live re-theming
     private val themedCards = ArrayList<View>()
     private val themedInsetCards = ArrayList<View>()
-    private val themedPrimaryButtons = ArrayList<MaterialButton>()
-    private val themedTonalButtons = ArrayList<MaterialButton>()
-    private val themedDangerButtons = ArrayList<MaterialButton>()
+    private val themedButtons = LinkedHashMap<MaterialButton, BtnRole>()
     private val themedEdits = ArrayList<EditText>()
     private val themedPrimaryTexts = ArrayList<TextView>()
     private val themedSecondaryTexts = ArrayList<TextView>()
@@ -82,12 +81,18 @@ class MainActivity : AppCompatActivity() {
 
     // Tab 0: Link & Share
     private lateinit var linkStatusCard: TextView
+    private lateinit var connectedActionsCard: LinearLayout
+    private lateinit var connectedHostText: TextView
+    private lateinit var showPairToggleBtn: MaterialButton
+    private lateinit var pairCard: LinearLayout
+    private lateinit var manualCard: LinearLayout
     private lateinit var ipInput: EditText
     private lateinit var portInput: EditText
     private lateinit var codeInput: EditText
     private lateinit var urlShareInput: EditText
     private lateinit var discoveredBox: LinearLayout
     private lateinit var stopAlarmBtn: MaterialButton
+    private var forceShowPairing = false
 
     // Unlock gates
     private val lockNotices = ArrayList<LinearLayout>()
@@ -99,12 +104,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var liveScreenImg: ImageView
     private lateinit var liveScreenStatus: TextView
     private lateinit var liveScreenToggleBtn: MaterialButton
+    private lateinit var fpsPickerBtn: MaterialButton
+    private lateinit var qualityPickerBtn: MaterialButton
     private lateinit var touchClickToggleBtn: MaterialButton
     private lateinit var monitorChipsRow: LinearLayout
     private lateinit var touchpadView: TouchpadView
     private var liveFps = 10
+    private var liveQualityIndex = 1
     private var liveScale = 0.45
-    private var liveQuality = 62
+    private var liveQuality = 65
     private var selectedMonitor = ""
     private var touchClickEnabled = true
     private var fullscreenImage: ImageView? = null
@@ -141,12 +149,17 @@ class MainActivity : AppCompatActivity() {
     private var lastVolSentMs = 0L
     private var lastBrightSentMs = 0L
 
-    // Tab 4: Omarchy Menu
+    // Tab 4: Omarchy Menu + Live Terminal Preview
     private lateinit var omarchyScroll: LinearLayout
     private lateinit var omarchyBreadcrumb: TextView
     private lateinit var omarchyNoticeText: TextView
     private lateinit var omarchySearchInput: EditText
     private lateinit var omarchyListBox: LinearLayout
+    private lateinit var omarchyTermCard: LinearLayout
+    private lateinit var omarchyTermTitleView: TextView
+    private lateinit var omarchyTermScroll: ScrollView
+    private lateinit var omarchyTermOutputView: TextView
+    private lateinit var omarchyTermInput: EditText
     private val menuHistory = ArrayDeque<String>()
 
     private val statsRefreshHandler = Handler(Looper.getMainLooper())
@@ -338,6 +351,82 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showFpsPicker() {
+        val options = listOf(2, 5, 8, 10, 12, 15, 20, 24)
+        val labels = options.map { "$it FPS" }.toTypedArray()
+        val checked = options.indexOf(liveFps).let { if (it >= 0) it else 3 }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Live Screen Frame Rate")
+            .setSingleChoiceItems(labels, checked) { dlg, which ->
+                liveFps = options[which]
+                fpsPickerBtn.text = "FPS: $liveFps ▾"
+                if (LinkState.liveScreenActive.value) {
+                    toggleLiveScreen(true)
+                }
+                dlg.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showQualityPicker() {
+        val presets = listOf(
+            Triple("Data Saver (35%)", 0.35, 50),
+            Triple("Balanced (45%)", 0.45, 65),
+            Triple("Sharp (65%)", 0.65, 80),
+            Triple("Ultra (85%)", 0.85, 88),
+        )
+        val shortNames = listOf("Eco", "Balanced", "Sharp", "Ultra")
+        val labels = presets.map { it.first }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Live Screen Quality")
+            .setSingleChoiceItems(labels, liveQualityIndex) { dlg, which ->
+                liveQualityIndex = which
+                liveScale = presets[which].second
+                liveQuality = presets[which].third
+                qualityPickerBtn.text = "Quality: ${shortNames[which]} ▾"
+                if (LinkState.liveScreenActive.value) {
+                    toggleLiveScreen(true)
+                }
+                dlg.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun styleButton(b: MaterialButton, role: BtnRole) {
+        val p = palette
+        when (role) {
+            BtnRole.PRIMARY -> {
+                b.background = ThemeEngine.pillDrawable(p.accent, ColorUtils.setAlphaComponent(p.onAccent, 40))
+                b.setTextColor(p.onAccent)
+            }
+            BtnRole.TONAL -> {
+                b.background = ThemeEngine.pillDrawable(p.surfaceHigh, p.outline)
+                b.setTextColor(p.textPrimary)
+            }
+            BtnRole.DANGER -> {
+                b.background = ThemeEngine.pillDrawable(
+                    ColorUtils.setAlphaComponent(p.danger, 42),
+                    ColorUtils.setAlphaComponent(p.danger, 140)
+                )
+                b.setTextColor(p.danger)
+            }
+        }
+    }
+
+    private fun pruneDynamicButtons(container: ViewGroup) {
+        for (i in 0 until container.childCount) {
+            val child = container.getChildAt(i)
+            if (child is MaterialButton) {
+                themedButtons.remove(child)
+            } else if (child is ViewGroup) {
+                pruneDynamicButtons(child)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun applyPaletteToUi() {
         val p = palette
         rootLayout.background = GradientDrawable(
@@ -346,25 +435,17 @@ class MainActivity : AppCompatActivity() {
         )
         window.statusBarColor = p.bgTop
         window.navigationBarColor = p.bgBottom
+        WindowCompat.getInsetsController(window, rootLayout).apply {
+            isAppearanceLightStatusBars = p.isLight
+            isAppearanceLightNavigationBars = p.isLight
+        }
 
         titleView.setTextColor(p.textPrimary)
         statusHeader.setTextColor(if (LinkState.connected.value) p.success else p.textSecondary)
 
         themedCards.forEach { it.background = ThemeEngine.cardDrawable(p.surface, p.outline, dp(16).toFloat()) }
         themedInsetCards.forEach { it.background = ThemeEngine.cardDrawable(p.surfaceInset, p.outline, dp(14).toFloat()) }
-
-        themedPrimaryButtons.forEach { b ->
-            b.background = ThemeEngine.pillDrawable(p.accent, ColorUtils.setAlphaComponent(p.onAccent, 40))
-            b.setTextColor(p.onAccent)
-        }
-        themedTonalButtons.forEach { b ->
-            b.background = ThemeEngine.pillDrawable(p.surfaceHigh, p.outline)
-            b.setTextColor(p.textPrimary)
-        }
-        themedDangerButtons.forEach { b ->
-            b.background = ThemeEngine.pillDrawable(ColorUtils.setAlphaComponent(p.danger, 42), ColorUtils.setAlphaComponent(p.danger, 140))
-            b.setTextColor(p.danger)
-        }
+        themedButtons.forEach { (btn, role) -> styleButton(btn, role) }
 
         themedEdits.forEach { e ->
             e.setTextColor(p.textPrimary)
@@ -381,6 +462,8 @@ class MainActivity : AppCompatActivity() {
         linkStatusCard.background = ThemeEngine.cardDrawable(p.surface, p.outline, dp(16).toFloat())
         termScroll.background = ThemeEngine.cardDrawable(p.surfaceInset, p.outline, dp(14).toFloat())
         termOutput.setTextColor(p.textPrimary)
+        omarchyTermScroll.background = ThemeEngine.cardDrawable(p.surfaceInset, p.outline, dp(12).toFloat())
+        omarchyTermOutputView.setTextColor(p.textPrimary)
 
         navBar.background = ThemeEngine.pillDrawable(p.surface, p.outline)
         updateNavHighlight()
@@ -415,6 +498,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updatePairingCardsVisibility() {
+        val connected = LinkState.connected.value
+        if (!connected) {
+            forceShowPairing = false
+        }
+        connectedActionsCard.visibility = if (connected) View.VISIBLE else View.GONE
+        val showPairForms = !connected || forceShowPairing
+        pairCard.visibility = if (showPairForms) View.VISIBLE else View.GONE
+        manualCard.visibility = if (showPairForms) View.VISIBLE else View.GONE
+        showPairToggleBtn.text = if (forceShowPairing) "Hide Pair Options" else "Switch Laptop"
+        val host = LinkState.pairedHostName.value.ifBlank { "Omarchy Laptop" }
+        val ip = LinkState.pairedIp.value
+        val port = LinkState.pairedPort.value
+        connectedHostText.text = if (ip.isNotBlank()) "Connected to $host ($ip:$port)" else "Connected to $host"
+    }
+
     private fun launchQrScanner() {
         val opts = ScanOptions().apply {
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -434,18 +533,19 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if ((uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrEmpty()) {
-            ipInput.setText(uri.host)
+            val host = uri.host.orEmpty()
+            ipInput.setText(host)
             portInput.setText("45921")
-            LinkState.statusText.value = "Reading laptop info from ${uri.host}..."
+            LinkState.statusText.value = "Reading laptop info from $host..."
             LinkService.instance?.fetchHttpInfo(trimmed) { info ->
                 if (info != null) {
                     val tlsP = info.optInt("tlsPort", 45921)
                     portInput.setText(tlsP.toString())
                     codeInput.requestFocus()
-                    LinkState.statusText.value = "Found ${info.optString("host", uri.host)} — enter the 6-digit code or scan the left Pair QR"
+                    LinkState.statusText.value = "Found ${info.optString("host", host)} — enter the 6-digit code or scan the left Pair QR"
                 } else {
                     codeInput.requestFocus()
-                    LinkState.statusText.value = "Filled IP ${uri.host} — enter the 6-digit code"
+                    LinkState.statusText.value = "Filled IP $host — enter the 6-digit code"
                 }
             }
             return
@@ -513,6 +613,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             LinkState.connected.collectLatest { ok ->
                 statusHeader.setTextColor(if (ok) palette.success else palette.textSecondary)
+                updatePairingCardsVisibility()
             }
         }
         lifecycleScope.launch {
@@ -525,6 +626,7 @@ class MainActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             LinkState.discoveredHosts.collectLatest { hosts ->
+                pruneDynamicButtons(discoveredBox)
                 discoveredBox.removeAllViews()
                 if (hosts.isEmpty()) {
                     discoveredBox.addView(secondaryLabel("No laptops found yet — tap Scan Wi-Fi", 13f))
@@ -598,7 +700,7 @@ class MainActivity : AppCompatActivity() {
             LinkState.liveScreenActive.collectLatest { active ->
                 liveScreenToggleBtn.text = if (active) "Stop Live Screen" else "Start Live Screen"
                 liveScreenStatus.text = if (active) {
-                    "Streaming ${if (selectedMonitor.isEmpty()) "All Displays" else selectedMonitor} · ${liveFps}fps"
+                    "Streaming ${if (selectedMonitor.isEmpty()) "All Displays" else selectedMonitor} · $liveFps FPS"
                 } else {
                     LinkState.liveScreenError.value.ifBlank { "Live screen stream paused" }
                 }
@@ -608,6 +710,22 @@ class MainActivity : AppCompatActivity() {
             LinkState.terminalText.collectLatest { text ->
                 termOutput.text = text
                 termScroll.post { termScroll.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.omarchyTermVisible.collectLatest { vis ->
+                omarchyTermCard.visibility = if (vis) View.VISIBLE else View.GONE
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.omarchyTermTitle.collectLatest { title ->
+                omarchyTermTitleView.text = if (title.isBlank()) "Terminal Preview" else "Terminal · $title"
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.omarchyTermOutput.collectLatest { text ->
+                omarchyTermOutputView.text = text
+                omarchyTermScroll.post { omarchyTermScroll.fullScroll(View.FOCUS_DOWN) }
             }
         }
         lifecycleScope.launch {
@@ -652,7 +770,7 @@ class MainActivity : AppCompatActivity() {
                 if (media == null || !media.optBoolean("valid", false)) {
                     mediaTitleText.text = "No active media player"
                     mediaSubText.text = "Play music or video on your laptop (MPRIS)"
-                    mediaPlayBtn.text = "Play"
+                    mediaPlayBtn.text = "▶ Play"
                     return@collectLatest
                 }
                 val title = media.optString("title", "").ifBlank { media.optString("player", "Media") }
@@ -661,7 +779,7 @@ class MainActivity : AppCompatActivity() {
                 val status = media.optString("status", "")
                 mediaTitleText.text = title
                 mediaSubText.text = listOf(artist, player, status).filter { it.isNotBlank() }.joinToString(" · ")
-                mediaPlayBtn.text = if (status.equals("Playing", true)) "Pause" else "Play"
+                mediaPlayBtn.text = if (status.equals("Playing", true)) "⏸ Pause" else "▶ Play"
             }
         }
         lifecycleScope.launch {
@@ -684,6 +802,7 @@ class MainActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             LinkState.customCommands.collectLatest { cmds ->
+                pruneDynamicButtons(customCmdsBox)
                 customCmdsBox.removeAllViews()
                 for (c in cmds) {
                     customCmdsBox.addView(tonalButton(c.label) {
@@ -808,7 +927,24 @@ class MainActivity : AppCompatActivity() {
             bottomMargin = dp(12)
         })
 
-        val pairCard = cardContainer()
+        // Shown when already connected (replaces Pair/Manual cards unless user asks to switch)
+        connectedActionsCard = cardContainer().apply { visibility = View.GONE }
+        connectedActionsCard.addView(accentLabel("Active Connection", 14f))
+        connectedHostText = primaryLabel("Connected to laptop", 13f).apply { setPadding(0, dp(6), 0, dp(10)) }
+        connectedActionsCard.addView(connectedHostText)
+        val connBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        showPairToggleBtn = tonalButton("Switch Laptop") {
+            forceShowPairing = !forceShowPairing
+            updatePairingCardsVisibility()
+        }
+        connBtns.addView(showPairToggleBtn, weightBtnParams(end = 6))
+        connBtns.addView(dangerButton("Disconnect") {
+            LinkService.instance?.disconnect()
+        }, weightBtnParams(start = 6))
+        connectedActionsCard.addView(connBtns)
+        col.addView(connectedActionsCard, cardParams())
+
+        pairCard = cardContainer()
         pairCard.addView(accentLabel("Connect & Pair", 14f))
         val pairBtns = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -832,7 +968,7 @@ class MainActivity : AppCompatActivity() {
         pairCard.addView(discoveredBox)
         col.addView(pairCard, cardParams())
 
-        val manualCard = cardContainer()
+        manualCard = cardContainer()
         manualCard.addView(accentLabel("Manual Pair", 14f))
         ipInput = editField("Laptop IP (e.g. 192.168.1.16)")
         portInput = editField("TLS Port (45921)").apply { setText("45921") }
@@ -953,23 +1089,16 @@ class MainActivity : AppCompatActivity() {
         scHeader.addView(liveScreenToggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)))
         screenCard.addView(scHeader)
 
-        val qualityRow = LinearLayout(this).apply {
+        // Single clean FPS selector button + Quality selector button
+        val pickerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, dp(8))
         }
-        listOf(
-            Triple("Eco 5fps", 5, 0.35 to 52),
-            Triple("Balanced 10fps", 10, 0.45 to 64),
-            Triple("Sharp 15fps", 15, 0.65 to 78),
-        ).forEachIndexed { idx, (cap, fps, sq) ->
-            qualityRow.addView(compactPillButton(cap) {
-                liveFps = fps
-                liveScale = sq.first
-                liveQuality = sq.second
-                if (LinkState.liveScreenActive.value) toggleLiveScreen(true)
-            }, weightBtnParams(start = if (idx > 0) 4 else 0, end = if (idx < 2) 4 else 0))
-        }
-        screenCard.addView(qualityRow)
+        fpsPickerBtn = tonalButton("FPS: $liveFps ▾") { showFpsPicker() }
+        qualityPickerBtn = tonalButton("Quality: Balanced ▾") { showQualityPicker() }
+        pickerRow.addView(fpsPickerBtn, weightBtnParams(end = 6))
+        pickerRow.addView(qualityPickerBtn, weightBtnParams(start = 6))
+        screenCard.addView(pickerRow)
 
         val monScroll = HorizontalScrollView(this)
         monitorChipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1174,19 +1303,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderMonitors(stats: JSONObject) {
         val mons = stats.optJSONArray("monitors") ?: return
+        pruneDynamicButtons(monitorChipsRow)
         monitorChipsRow.removeAllViews()
-        monitorChipsRow.addView(compactPillButton(if (selectedMonitor.isEmpty()) "All ✓" else "All") {
+        val allBtn = if (selectedMonitor.isEmpty()) primaryButton("All ✓") {
             selectedMonitor = ""
             if (LinkState.liveScreenActive.value) toggleLiveScreen(true)
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
+        } else compactPillButton("All") {
+            selectedMonitor = ""
+            if (LinkState.liveScreenActive.value) toggleLiveScreen(true)
+        }
+        monitorChipsRow.addView(allBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
         for (i in 0 until mons.length()) {
             val m = mons.optJSONObject(i) ?: continue
             val name = m.optString("name")
-            val label = if (selectedMonitor == name) "$name ✓" else name
-            monitorChipsRow.addView(compactPillButton(label) {
+            val active = selectedMonitor == name
+            val btn = if (active) primaryButton("$name ✓") {
                 selectedMonitor = name
                 if (LinkState.liveScreenActive.value) toggleLiveScreen(true)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
+            } else compactPillButton(name) {
+                selectedMonitor = name
+                if (LinkState.liveScreenActive.value) toggleLiveScreen(true)
+            }
+            monitorChipsRow.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
         }
     }
 
@@ -1196,10 +1334,10 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun sendPtyBytes(bytes: ByteArray) {
+    private fun sendPtyBytes(bytes: ByteArray, sessionId: String = "device") {
         val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
         LinkService.instance?.sendPrivilegedPacket(
-            JSONObject().put("type", "pty.input").put("sessionId", "device").put("dataBase64", b64)
+            JSONObject().put("type", "pty.input").put("sessionId", sessionId).put("dataBase64", b64)
         )
     }
 
@@ -1386,7 +1524,7 @@ class MainActivity : AppCompatActivity() {
         audioCard.addView(brightBar, fullFieldParams(top = 4))
         col.addView(audioCard, cardParams())
 
-        // Media Card
+        // Media Card — clean 2-row layout so no button text ever truncates
         val mediaCard = cardContainer()
         mediaCard.addView(accentLabel("Now Playing & Media", 14f))
         mediaTitleText = primaryLabel("No active media player", 14f, bold = true).apply { setPadding(0, dp(8), 0, dp(2)) }
@@ -1394,17 +1532,23 @@ class MainActivity : AppCompatActivity() {
         mediaCard.addView(mediaTitleText)
         mediaCard.addView(mediaSubText)
 
-        val mediaRow = LinearLayout(this).apply {
+        val mediaRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, 0)
         }
-        mediaRow.addView(tonalButton("Prev") { sendMedia("previous") }, weightBtnParams(end = 4))
-        mediaRow.addView(tonalButton("-10s") { sendMedia("seek_backward") }, weightBtnParams(start = 4, end = 4))
-        mediaPlayBtn = primaryButton("Play") { sendMedia("play_pause") }
-        mediaRow.addView(mediaPlayBtn, weightBtnParams(start = 4, end = 4))
-        mediaRow.addView(tonalButton("+10s") { sendMedia("seek_forward") }, weightBtnParams(start = 4, end = 4))
-        mediaRow.addView(tonalButton("Next") { sendMedia("next") }, weightBtnParams(start = 4))
-        mediaCard.addView(mediaRow)
+        mediaRow1.addView(tonalButton("⏮ Prev") { sendMedia("previous") }, weightBtnParams(end = 4))
+        mediaPlayBtn = primaryButton("▶ Play") { sendMedia("play_pause") }
+        mediaRow1.addView(mediaPlayBtn, weightBtnParams(start = 4, end = 4))
+        mediaRow1.addView(tonalButton("Next ⏭") { sendMedia("next") }, weightBtnParams(start = 4))
+        mediaCard.addView(mediaRow1)
+
+        val mediaRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        mediaRow2.addView(tonalButton("↺ -10s") { sendMedia("seek_backward") }, weightBtnParams(end = 4))
+        mediaRow2.addView(tonalButton("+10s ↻") { sendMedia("seek_forward") }, weightBtnParams(start = 4))
+        mediaCard.addView(mediaRow2)
         col.addView(mediaCard, cardParams())
 
         // Hyprland Workspaces & Windows Card
@@ -1419,10 +1563,10 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(8))
         }
-        winActions.addView(tonalButton("Toggle Fullscreen") {
+        winActions.addView(tonalButton("Fullscreen") {
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.window_action").put("action", "fullscreen"))
         }, weightBtnParams(end = 6))
-        winActions.addView(dangerButton("Close Active Window") {
+        winActions.addView(dangerButton("Close Window") {
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.window_action").put("action", "close"))
         }, weightBtnParams(start = 6))
         hyprCard.addView(winActions)
@@ -1460,7 +1604,7 @@ class MainActivity : AppCompatActivity() {
             adjustViewBounds = true
             setPadding(0, dp(6), 0, dp(6))
         }
-        saveShotBtn = tonalButton("Save Screenshot to Phone Downloads") {
+        saveShotBtn = tonalButton("Save Screenshot to Downloads") {
             val bmp = LinkState.laptopScreenshot.value ?: return@tonalButton
             val saved = LinkService.instance?.saveBitmapToDownloads(bmp)
             Toast.makeText(this, if (saved != null) "Saved $saved" else "Failed to save screenshot", Toast.LENGTH_SHORT).show()
@@ -1577,6 +1721,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderWorkspacesAndWindows(stats: JSONObject) {
+        val p = palette
+        pruneDynamicButtons(wsRow)
         wsRow.removeAllViews()
         val arr = stats.optJSONArray("workspaces")
         if (arr != null && arr.length() > 0) {
@@ -1585,13 +1731,13 @@ class MainActivity : AppCompatActivity() {
                 val id = w.optInt("id")
                 val active = w.optBoolean("active", false)
                 val btn = if (active) primaryButton("$id") { switchWs(id) } else tonalButton("$id") { switchWs(id) }
-                wsRow.addView(btn, LinearLayout.LayoutParams(dp(48), dp(40)).apply { marginEnd = dp(6) })
+                wsRow.addView(btn, LinearLayout.LayoutParams(dp(50), dp(38)).apply { marginEnd = dp(6) })
             }
         } else {
             val activeWs = stats.optInt("workspaceId", 1)
             for (id in 1..6) {
                 val btn = if (id == activeWs) primaryButton("$id") { switchWs(id) } else tonalButton("$id") { switchWs(id) }
-                wsRow.addView(btn, LinearLayout.LayoutParams(dp(48), dp(40)).apply { marginEnd = dp(6) })
+                wsRow.addView(btn, LinearLayout.LayoutParams(dp(50), dp(38)).apply { marginEnd = dp(6) })
             }
         }
 
@@ -1604,12 +1750,40 @@ class MainActivity : AppCompatActivity() {
             val title = winObj.optString("title")
             val cls = winObj.optString("appClass")
             val wsId = winObj.optInt("workspaceId")
-            val b = tonalButton("[WS $wsId] $cls · $title") {
-                LinkService.instance?.sendPrivilegedPacket(
-                    JSONObject().put("type", "system.window_focus").put("address", addr)
-                )
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = ThemeEngine.cardDrawable(p.surfaceHigh, p.outline, dp(12).toFloat())
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setOnClickListener {
+                    LinkService.instance?.sendPrivilegedPacket(
+                        JSONObject().put("type", "system.window_focus").put("address", addr)
+                    )
+                }
             }
-            windowsBox.addView(b, fullWidthBtnParams(top = 6))
+            val wsBadge = TextView(this).apply {
+                text = "WS $wsId"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(p.accent)
+                background = ThemeEngine.pillDrawable(p.accentSoft, Color.TRANSPARENT, 0)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+            }
+            val labelTv = TextView(this).apply {
+                text = if (cls.isNotBlank()) "$cls · $title" else title
+                textSize = 13f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(p.textPrimary)
+                setPadding(dp(10), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(wsBadge)
+            row.addView(labelTv)
+            windowsBox.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            })
         }
     }
 
@@ -1654,7 +1828,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(8))
         }
-        laptopBar.addView(primaryButton("Toggle Menu on Laptop") {
+        laptopBar.addView(primaryButton("Toggle Laptop Menu") {
             LinkService.instance?.sendPrivilegedPacket(
                 JSONObject().put("type", "omarchy.menu_laptop").put("verb", "toggle").put("route", "root")
             )
@@ -1670,11 +1844,12 @@ class MainActivity : AppCompatActivity() {
         val catRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf(
             "Root" to "root",
+            "Apps" to "apps",
+            "Install" to "install",
+            "Remove" to "remove",
             "Appearance" to "appearance",
             "Themes" to "appearance.theme",
             "Trigger" to "trigger",
-            "Toggles" to "trigger.toggle",
-            "Capture" to "trigger.capture",
             "Setup" to "setup",
             "System" to "system"
         ).forEach { (label, route) ->
@@ -1692,7 +1867,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, dp(8))
         }
-        omarchySearchInput = editField("Search Omarchy menu & themes...")
+        omarchySearchInput = editField("Search apps, install, themes, settings...")
         omarchySearchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -1723,9 +1898,72 @@ class MainActivity : AppCompatActivity() {
         listScroll.addView(omarchyListBox)
         omarchyScroll.addView(listScroll)
 
+        // Live Terminal Preview Card for Install / Update / Remove commands
+        omarchyTermCard = cardContainer().apply {
+            visibility = View.GONE
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val otHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        omarchyTermTitleView = accentLabel("Terminal Preview", 13f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        otHead.addView(omarchyTermTitleView)
+        otHead.addView(compactPillButton("Ctrl+C") {
+            sendPtyBytes(byteArrayOf(0x03), "omarchy")
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) })
+        otHead.addView(compactPillButton("Hide") {
+            LinkState.omarchyTermVisible.value = false
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
+        omarchyTermCard.addView(otHead)
+
+        omarchyTermScroll = ScrollView(this).apply {
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        omarchyTermOutputView = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextIsSelectable(true)
+        }
+        omarchyTermScroll.addView(omarchyTermOutputView)
+        omarchyTermCard.addView(omarchyTermScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(165)).apply {
+            topMargin = dp(8)
+        })
+
+        val otInputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        omarchyTermInput = editField("Reply (e.g. y, password)...").apply {
+            typeface = Typeface.MONOSPACE
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setOnEditorActionListener { _, _, _ -> sendOmarchyTermInput(); true }
+        }
+        otInputRow.addView(omarchyTermInput, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) })
+        otInputRow.addView(compactPillButton("y+↵") {
+            sendPtyBytes("y\n".toByteArray(Charsets.UTF_8), "omarchy")
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { marginEnd = dp(6) })
+        otInputRow.addView(primaryButton("Send") { sendOmarchyTermInput() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)))
+        omarchyTermCard.addView(otInputRow)
+
+        omarchyScroll.addView(omarchyTermCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        })
+
         frame.addView(gate)
         frame.addView(omarchyScroll)
         return frame
+    }
+
+    private fun sendOmarchyTermInput() {
+        val txt = omarchyTermInput.text.toString()
+        sendPtyBytes((txt + "\n").toByteArray(Charsets.UTF_8), "omarchy")
+        omarchyTermInput.setText("")
     }
 
     private fun loadOmarchyMenu(parent: String, query: String = "") {
@@ -1757,7 +1995,7 @@ class MainActivity : AppCompatActivity() {
                         LinkService.instance?.sendPrivilegedPacket(
                             JSONObject().put("type", "omarchy.menu_exec").put("id", entry.id)
                         )
-                        Toast.makeText(this@MainActivity, "Executed: ${entry.label}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@MainActivity, "Running: ${entry.label}", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -1775,6 +2013,8 @@ class MainActivity : AppCompatActivity() {
                 textCol.addView(TextView(this).apply {
                     text = entry.description
                     textSize = 12f
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
                     setTextColor(p.textSecondary)
                 })
             }
@@ -1845,7 +2085,7 @@ class MainActivity : AppCompatActivity() {
         themedEdits.add(this)
     }
 
-    private fun baseButton(title: String, minH: Int, onClick: () -> Unit) = MaterialButton(this).apply {
+    private fun baseButton(title: String, minH: Int, role: BtnRole, onClick: () -> Unit) = MaterialButton(this).apply {
         text = title
         isAllCaps = false
         textSize = 13f
@@ -1858,28 +2098,25 @@ class MainActivity : AppCompatActivity() {
         minimumWidth = 0
         minHeight = dp(minH)
         minimumHeight = dp(minH)
-        setPadding(dp(14), 0, dp(14), 0)
+        setPadding(dp(12), 0, dp(12), 0)
         setOnClickListener { onClick() }
+        themedButtons[this] = role
+        if (::palette.isInitialized) styleButton(this, role)
     }
 
-    private fun primaryButton(title: String, onClick: () -> Unit) = baseButton(title, 44, onClick).apply {
+    private fun primaryButton(title: String, onClick: () -> Unit) = baseButton(title, 44, BtnRole.PRIMARY, onClick).apply {
         setTypeface(null, Typeface.BOLD)
-        themedPrimaryButtons.add(this)
     }
 
-    private fun tonalButton(title: String, onClick: () -> Unit) = baseButton(title, 44, onClick).apply {
-        themedTonalButtons.add(this)
-    }
+    private fun tonalButton(title: String, onClick: () -> Unit) = baseButton(title, 44, BtnRole.TONAL, onClick)
 
-    private fun dangerButton(title: String, onClick: () -> Unit) = baseButton(title, 44, onClick).apply {
+    private fun dangerButton(title: String, onClick: () -> Unit) = baseButton(title, 44, BtnRole.DANGER, onClick).apply {
         setTypeface(null, Typeface.BOLD)
-        themedDangerButtons.add(this)
     }
 
-    private fun compactPillButton(title: String, onClick: () -> Unit) = baseButton(title, 34, onClick).apply {
+    private fun compactPillButton(title: String, onClick: () -> Unit) = baseButton(title, 34, BtnRole.TONAL, onClick).apply {
         textSize = 12f
         setPadding(dp(12), 0, dp(12), 0)
-        themedTonalButtons.add(this)
     }
 
     private fun cardParams() = LinearLayout.LayoutParams(
