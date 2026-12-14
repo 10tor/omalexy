@@ -838,6 +838,13 @@ QVariantMap DesktopBridge::readSystemStats() {
     // Omarchy state indicators.
     const QString stayAwakeFlag = QDir::homePath() + "/.local/state/omarchy/indicators/stay-awake";
     stats.insert("stayAwake", QFileInfo::exists(stayAwakeFlag));
+    bool dndOn = false;
+    QFile quietF(QDir::homePath() + "/.local/state/omarchy/notifications/quiet.json");
+    if (quietF.open(QIODevice::ReadOnly)) {
+        const QJsonObject qObj = QJsonDocument::fromJson(quietF.readAll()).object();
+        dndOn = qObj.value("dnd").toBool(false);
+    }
+    stats.insert("dnd", dndOn);
     stats.insert("liveScreenStreaming", liveScreenStreaming());
     stats.insert("omarchyAvailable", omarchyAvailable());
     stats.insert("grimAvailable", grimAvailable());
@@ -957,55 +964,94 @@ void DesktopBridge::seekMediaTo(qint64 positionMs) {
     }
 }
 
-void DesktopBridge::switchWorkspace(int workspaceId) {
+namespace {
+
+bool runHyprDispatch(const QString &luaExpr, const QStringList &classicArgs) {
     const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
-    if (hyprctl.isEmpty() || workspaceId < 1 || workspaceId > 99)
+    if (hyprctl.isEmpty())
+        return false;
+
+    auto tryCall = [&](const QStringList &args) {
+        QProcess p;
+        p.start(hyprctl, args);
+        if (!p.waitForFinished(250) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0)
+            return false;
+        const QString reply = QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError()).trimmed();
+        return !reply.contains(QLatin1String("error"), Qt::CaseInsensitive)
+            && !reply.contains(QLatin1String("unknown"), Qt::CaseInsensitive);
+    };
+
+    if (!luaExpr.isEmpty() && tryCall({"dispatch", luaExpr}))
+        return true;
+    return !classicArgs.isEmpty() && tryCall(QStringList{"dispatch"} + classicArgs);
+}
+
+} // namespace
+
+void DesktopBridge::switchWorkspace(int workspaceId) {
+    if (workspaceId < 1 || workspaceId > 99)
         return;
-    QProcess p;
-    p.start(hyprctl, {"dispatch", "workspace", QString::number(workspaceId)});
-    p.waitForFinished(200);
+    runHyprDispatch(QStringLiteral("hl.dsp.focus({ workspace = %1 })").arg(workspaceId),
+                    {"workspace", QString::number(workspaceId)});
 }
 
 void DesktopBridge::focusWindow(const QString &address) {
-    const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
-    if (hyprctl.isEmpty() || address.trimmed().isEmpty())
+    const QString clean = address.trimmed();
+    if (clean.isEmpty())
         return;
-    QProcess p;
-    p.start(hyprctl, {"dispatch", "focuswindow", QStringLiteral("address:%1").arg(address.trimmed())});
-    p.waitForFinished(200);
+    const QString prefixed = clean.startsWith(QLatin1String("address:")) ? clean : QStringLiteral("address:%1").arg(clean);
+    runHyprDispatch(QStringLiteral("hl.dsp.focus({ window = \"%1\" })").arg(prefixed),
+                    {"focuswindow", prefixed});
 }
 
 void DesktopBridge::windowAction(const QString &action) {
-    const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
-    if (hyprctl.isEmpty())
-        return;
-    QStringList args;
-    if (action == QLatin1String("fullscreen"))
-        args = {"dispatch", "fullscreen", "0"};
-    else if (action == QLatin1String("float"))
-        args = {"dispatch", "togglefloating"};
-    else if (action == QLatin1String("close"))
-        args = {"dispatch", "killactive"};
-    if (args.isEmpty())
-        return;
-    QProcess p;
-    p.start(hyprctl, args);
-    p.waitForFinished(200);
+    if (action == QLatin1String("fullscreen")) {
+        runHyprDispatch(QStringLiteral("hl.dsp.window.fullscreen({ mode = \"fullscreen\" })"),
+                        {"fullscreen", "0"});
+    } else if (action == QLatin1String("float")) {
+        runHyprDispatch(QStringLiteral("hl.dsp.window.float({ action = \"toggle\" })"),
+                        {"togglefloating"});
+    } else if (action == QLatin1String("close")) {
+        runHyprDispatch(QStringLiteral("hl.dsp.window.close()"),
+                        {"killactive"});
+    }
 }
 
 void DesktopBridge::quickToggle(const QString &toggleId) {
     if (toggleId == QLatin1String("nightlight")) {
-        const QString bin = QStandardPaths::findExecutable("omarchy-toggle-nightlight");
+        QString bin = QStandardPaths::findExecutable("omarchy-toggle-nightlight");
+        if (bin.isEmpty() && QFileInfo::exists("/usr/share/omarchy/bin/omarchy-toggle-nightlight"))
+            bin = QStringLiteral("/usr/share/omarchy/bin/omarchy-toggle-nightlight");
         if (!bin.isEmpty())
             QProcess::startDetached(bin, {});
     } else if (toggleId == QLatin1String("idle")) {
-        const QString bin = QStandardPaths::findExecutable("omarchy-toggle-idle");
-        if (!bin.isEmpty())
-            QProcess::startDetached(bin, {});
+        QString bin = QStandardPaths::findExecutable("omarchy-toggle-idle");
+        if (bin.isEmpty() && QFileInfo::exists("/usr/share/omarchy/bin/omarchy-toggle-idle"))
+            bin = QStringLiteral("/usr/share/omarchy/bin/omarchy-toggle-idle");
+        if (!bin.isEmpty()) {
+            QProcess p;
+            p.start(bin, {});
+            p.waitForFinished(300);
+        }
     } else if (toggleId == QLatin1String("dnd")) {
-        const QString bin = QStandardPaths::findExecutable("omarchy-toggle-notification-silencing");
-        if (!bin.isEmpty())
-            QProcess::startDetached(bin, {});
+        QString shellBin = QStandardPaths::findExecutable("omarchy-shell");
+        if (shellBin.isEmpty() && QFileInfo::exists("/usr/share/omarchy/bin/omarchy-shell"))
+            shellBin = QStringLiteral("/usr/share/omarchy/bin/omarchy-shell");
+        if (!shellBin.isEmpty()) {
+            QProcess p;
+            p.start(shellBin, {"notifications", "toggleDnd"});
+            p.waitForFinished(350);
+            QProcess::startDetached(shellBin, {"-q", "omarchy.indicators", "refresh"});
+            return;
+        }
+        QString bin = QStandardPaths::findExecutable("omarchy-toggle-notification-silencing");
+        if (bin.isEmpty() && QFileInfo::exists("/usr/share/omarchy/bin/omarchy-toggle-notification-silencing"))
+            bin = QStringLiteral("/usr/share/omarchy/bin/omarchy-toggle-notification-silencing");
+        if (!bin.isEmpty()) {
+            QProcess p;
+            p.start(bin, {});
+            p.waitForFinished(350);
+        }
     } else if (toggleId == QLatin1String("lock")) {
         lockScreen();
     } else if (toggleId == QLatin1String("suspend")) {

@@ -169,6 +169,9 @@ class MainActivity : AppCompatActivity() {
     private var mediaPlaying = false
     private lateinit var wsRow: LinearLayout
     private lateinit var windowsBox: LinearLayout
+    private lateinit var nightLightBtn: MaterialButton
+    private lateinit var stayAwakeBtn: MaterialButton
+    private lateinit var dndBtn: MaterialButton
     private lateinit var screenshotView: ImageView
     private lateinit var saveShotBtn: MaterialButton
     private lateinit var customCmdsBox: LinearLayout
@@ -974,6 +977,21 @@ class MainActivity : AppCompatActivity() {
 
                 renderWorkspacesAndWindows(stats)
                 renderMonitors(stats)
+
+                val stayAwake = stats.optBoolean("stayAwake", false)
+                val dndOn = stats.optBoolean("dnd", false)
+                if (::stayAwakeBtn.isInitialized) {
+                    stayAwakeBtn.text = if (stayAwake) "Awake: ON" else "Stay Awake"
+                    val role = if (stayAwake) BtnRole.PRIMARY else BtnRole.TONAL
+                    themedButtons[stayAwakeBtn] = role
+                    styleButton(stayAwakeBtn, role)
+                }
+                if (::dndBtn.isInitialized) {
+                    dndBtn.text = if (dndOn) "DND: ON" else "DND"
+                    val role = if (dndOn) BtnRole.PRIMARY else BtnRole.TONAL
+                    themedButtons[dndBtn] = role
+                    styleButton(dndBtn, role)
+                }
             }
         }
         lifecycleScope.launch {
@@ -2340,10 +2358,18 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(8))
         }
         winActions.addView(tonalButton("Fullscreen") {
+            lastHyprUiSig = ""
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.window_action").put("action", "fullscreen"))
+            statsRefreshHandler.postDelayed({
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+            }, 150)
         }, weightBtnParams(end = 6))
         winActions.addView(dangerButton("Close Window") {
+            lastHyprUiSig = ""
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.window_action").put("action", "close"))
+            statsRefreshHandler.postDelayed({
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+            }, 150)
         }, weightBtnParams(start = 6))
         hyprCard.addView(winActions)
 
@@ -2358,9 +2384,12 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, dp(6))
         }
-        qRow1.addView(tonalButton("Night Light") { sendQuickToggle("nightlight") }, weightBtnParams(end = 4))
-        qRow1.addView(tonalButton("Stay Awake") { sendQuickToggle("idle") }, weightBtnParams(start = 4, end = 4))
-        qRow1.addView(tonalButton("DND") { sendQuickToggle("dnd") }, weightBtnParams(start = 4))
+        nightLightBtn = tonalButton("Night Light") { sendQuickToggle("nightlight") }
+        stayAwakeBtn = tonalButton("Stay Awake") { sendQuickToggle("idle") }
+        dndBtn = tonalButton("DND") { sendQuickToggle("dnd") }
+        qRow1.addView(nightLightBtn, weightBtnParams(end = 4))
+        qRow1.addView(stayAwakeBtn, weightBtnParams(start = 4, end = 4))
+        qRow1.addView(dndBtn, weightBtnParams(start = 4))
         quickCard.addView(qRow1)
 
         val qRow2 = LinearLayout(this).apply {
@@ -2597,14 +2626,34 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val actionTag = TextView(this).apply {
-                text = if (isActive) "Active" else "Select"
+                text = if (isActive) "Active" else "Focus"
                 textSize = 11f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(if (isActive) p.accent else p.textSecondary)
+                setPadding(0, 0, dp(8), 0)
+            }
+            val closeWinBtn = TextView(this).apply {
+                text = "✕"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setTextColor(p.danger)
+                background = ThemeEngine.pillDrawable(ColorUtils.setAlphaComponent(p.danger, 36), Color.TRANSPARENT, 0)
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                setOnClickListener {
+                    lastHyprUiSig = ""
+                    LinkService.instance?.sendPrivilegedPacket(
+                        JSONObject().put("type", "system.window_action").put("action", "close").put("address", addr)
+                    )
+                    statsRefreshHandler.postDelayed({
+                        LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+                    }, 150)
+                }
             }
             row.addView(wsBadge)
             row.addView(labelTv)
             row.addView(actionTag)
+            row.addView(closeWinBtn)
             windowsBox.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
             })
@@ -2625,7 +2674,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendQuickToggle(id: String) {
         LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.quick_toggle").put("id", id))
-        Toast.makeText(this, "Toggled $id", Toast.LENGTH_SHORT).show()
+        statsRefreshHandler.postDelayed({
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+        }, if (id == "nightlight") 500 else 180)
     }
 
     private fun sendMidi(kind: String, d1: Int, d2: Int) {

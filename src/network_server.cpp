@@ -1099,6 +1099,9 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
         sendJson(client->socket, resp);
     } else if (type == QLatin1String("system.window_action")) {
+        const QString targetAddr = obj.value("address").toString();
+        if (!targetAddr.isEmpty())
+            m_bridge->focusWindow(targetAddr);
         m_bridge->windowAction(obj.value("action").toString());
         QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
         resp.insert("type", "system.stats");
@@ -1106,6 +1109,10 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         sendJson(client->socket, resp);
     } else if (type == QLatin1String("system.quick_toggle")) {
         m_bridge->quickToggle(obj.value("id").toString());
+        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
+        resp.insert("type", "system.stats");
+        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
+        sendJson(client->socket, resp);
     } else if (type == QLatin1String("system.lock")) {
         m_bridge->lockScreen();
     } else if (type == QLatin1String("system.unlock_screen")) {
