@@ -65,6 +65,7 @@ void Backend::init(const Options &opts) {
     m_pamAuth = std::make_unique<PamAuth>(this, opts.authVerifier);
     m_bridge = std::make_unique<DesktopBridge>(opts.configDir, this);
     m_input = std::make_unique<WaylandInput>(this);
+    m_midi = std::make_unique<MidiBridge>(this);
 
     NetworkServer::Config netCfg;
     netCfg.configDir = opts.configDir;
@@ -73,7 +74,7 @@ void Backend::init(const Options &opts) {
     netCfg.discoveryPort = opts.discoveryPort;
     netCfg.tlsPort = opts.tlsPort;
     netCfg.httpPort = opts.httpPort;
-    m_server = std::make_unique<NetworkServer>(netCfg, m_pamAuth.get(), m_bridge.get(), m_input.get(), this);
+    m_server = std::make_unique<NetworkServer>(netCfg, m_pamAuth.get(), m_bridge.get(), m_input.get(), m_midi.get(), this);
 
     connect(m_picker, &FilePicker::filesPicked, this, &Backend::sendFilePaths);
     connect(m_picker, &FilePicker::failed, this, [this](const QString &msg) {
@@ -89,8 +90,11 @@ void Backend::init(const Options &opts) {
     connect(m_bridge.get(), &DesktopBridge::toolsChanged, this, &Backend::toolsChanged);
     connect(m_bridge.get(), &DesktopBridge::adbChanged, this, &Backend::adbChanged);
     connect(m_bridge.get(), &DesktopBridge::scrcpyRunningChanged, this, &Backend::scrcpyRunningChanged);
+    connect(m_bridge.get(), &DesktopBridge::liveScreenChanged, this, &Backend::liveScreenChanged);
     connect(m_bridge.get(), &DesktopBridge::customCommandsChanged, this, &Backend::customCommandsChanged);
+    connect(m_bridge.get(), &DesktopBridge::mediaChanged, this, &Backend::mediaChanged);
     connect(m_bridge.get(), &DesktopBridge::statusMessage, this, &Backend::pushLog);
+    connect(m_midi.get(), &MidiBridge::statusChanged, this, &Backend::midiChanged);
 
     connect(m_pamAuth.get(), &PamAuth::sessionsChanged, this, &Backend::securityChanged);
     connect(m_pamAuth.get(), &PamAuth::failedAttemptsChanged, this, &Backend::securityChanged);
@@ -125,7 +129,7 @@ void Backend::init(const Options &opts) {
     connect(m_server.get(), &NetworkServer::phoneClipboardReceived, this, [this](const QString &text) {
         m_latestClipboard = text;
         emit latestClipboardChanged();
-        pushLog(tr("Clipboard updated from Samsung S25"), false);
+        pushLog(tr("Clipboard updated from connected device"), false);
     });
 
     connect(m_server.get(), &NetworkServer::phoneNotificationReceived, this, [this](const QVariantMap &n) {
@@ -208,6 +212,24 @@ void Backend::init(const Options &opts) {
     refreshQrPayloads();
 }
 
+void Backend::setThemePalette(const QVariantMap &palette) {
+    m_server->setThemePalette(palette);
+}
+
+void Backend::setAllowLiveScreen(bool allow) {
+    if (m_server->allowLiveScreen() == allow)
+        return;
+    m_server->setAllowLiveScreen(allow);
+    emit remotePolicyChanged();
+}
+
+void Backend::setAllowOmarchyMenu(bool allow) {
+    if (m_server->allowOmarchyMenu() == allow)
+        return;
+    m_server->setAllowOmarchyMenu(allow);
+    emit remotePolicyChanged();
+}
+
 QrProvider *Backend::createQrProvider() {
     m_qrProvider = new QrProvider();
     refreshQrPayloads();
@@ -264,15 +286,15 @@ void Backend::unpairDevice(const QString &deviceId) {
 
 void Backend::ringPhone(bool active) {
     if (!m_server->isPhoneConnected()) {
-        pushLog(tr("No phone connected to ring"), true);
+        pushLog(tr("No device connected to ring"), true);
         return;
     }
     m_server->ringPhone(active);
-    pushLog(active ? tr("Ringing Samsung S25...") : tr("Stopped ringing Samsung S25"), false);
+    pushLog(active ? tr("Ringing connected device...") : tr("Stopped ringing device"), false);
 }
 
 void Backend::sendFilesPrompt() {
-    m_picker->openFiles(m_window, tr("Send files to Samsung S25"));
+    m_picker->openFiles(m_window, tr("Send files to connected device"));
 }
 
 void Backend::sendFilePaths(const QStringList &paths) {
@@ -289,7 +311,7 @@ void Backend::sendClipboardNow() {
     m_latestClipboard = text;
     emit latestClipboardChanged();
     m_server->sendClipboard(text);
-    pushLog(tr("Sent desktop clipboard to Samsung S25"), false);
+    pushLog(tr("Sent desktop clipboard to device"), false);
 }
 
 void Backend::sendTextToPhone(const QString &text) {
@@ -298,19 +320,24 @@ void Backend::sendTextToPhone(const QString &text) {
     m_latestClipboard = text;
     emit latestClipboardChanged();
     m_server->sendClipboard(text);
-    pushLog(tr("Sent text to Samsung S25"), false);
+    pushLog(tr("Sent text to device"), false);
 }
 
 void Backend::sendUrlToPhone(const QString &url) {
     if (url.trimmed().isEmpty())
         return;
     m_server->sendUrl(url.trimmed());
-    pushLog(tr("Sent link to Samsung S25"), false);
+    pushLog(tr("Sent link to device"), false);
+}
+
+void Backend::copyPairingCode() {
+    m_bridge->setClipboardText(m_server->pairingCode());
+    pushLog(tr("Copied pairing code %1").arg(m_server->pairingCode()), false);
 }
 
 void Backend::browsePhonePath(const QString &path) {
     if (!m_server->isPhoneConnected()) {
-        pushLog(tr("Connect your Samsung S25 to browse files"), true);
+        pushLog(tr("Connect a device to browse files"), true);
         return;
     }
     m_server->requestPhoneDir(path.isEmpty() ? m_phonePath : path);
@@ -392,9 +419,14 @@ void Backend::stopScrcpy() {
     m_bridge->stopScrcpy();
 }
 
+void Backend::stopLiveScreen() {
+    m_bridge->stopLiveScreen();
+    pushLog(tr("Stopped live screen stream"), false);
+}
+
 void Backend::togglePhoneCameraStream(const QString &facing) {
     if (!m_server->isPhoneConnected()) {
-        pushLog(tr("Connect your Samsung S25 to stream its camera"), true);
+        pushLog(tr("Connect a device to stream its camera"), true);
         return;
     }
     m_phoneCameraStreaming = !m_phoneCameraStreaming;
@@ -403,6 +435,7 @@ void Backend::togglePhoneCameraStream(const QString &facing) {
 }
 
 void Backend::lockRemoteAccess() {
+    m_bridge->stopLiveScreen();
     m_pamAuth->revokeAll();
     pushLog(tr("Locked remote laptop & terminal access"), false);
 }

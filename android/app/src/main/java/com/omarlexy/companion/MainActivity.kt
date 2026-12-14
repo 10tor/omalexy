@@ -1,11 +1,13 @@
 package com.omarlexy.companion
 
 import android.Manifest
-import android.content.ClipData
+import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -13,12 +15,18 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
-import android.util.Base64
+import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
@@ -31,51 +39,125 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.tabs.TabLayout
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var palette: ResolvedPalette
+    private var currentPreset: ThemePreset = ThemePreset.ANDROID_DYNAMIC
+
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var titleView: TextView
     private lateinit var statusHeader: TextView
+    private lateinit var themeBtn: MaterialButton
+    private lateinit var lockHeaderBtn: MaterialButton
+    private lateinit var navBar: LinearLayout
+    private val navTabs = ArrayList<TextView>()
     private lateinit var pageContainer: FrameLayout
     private lateinit var pages: List<View>
     private var currentTab = 0
 
-    // Page 0: Link & Share
+    // Themeable widget registries for instant live re-theming
+    private val themedCards = ArrayList<View>()
+    private val themedInsetCards = ArrayList<View>()
+    private val themedPrimaryButtons = ArrayList<MaterialButton>()
+    private val themedTonalButtons = ArrayList<MaterialButton>()
+    private val themedDangerButtons = ArrayList<MaterialButton>()
+    private val themedEdits = ArrayList<EditText>()
+    private val themedPrimaryTexts = ArrayList<TextView>()
+    private val themedSecondaryTexts = ArrayList<TextView>()
+    private val themedAccentTexts = ArrayList<TextView>()
+
+    // Tab 0: Link & Share
     private lateinit var linkStatusCard: TextView
     private lateinit var ipInput: EditText
     private lateinit var portInput: EditText
     private lateinit var codeInput: EditText
+    private lateinit var urlShareInput: EditText
     private lateinit var discoveredBox: LinearLayout
-    private lateinit var stopAlarmBtn: Button
+    private lateinit var stopAlarmBtn: MaterialButton
 
-    // Page 1: Touchpad & Keys
-    private lateinit var touchpadLockNotice: LinearLayout
-    private lateinit var touchpadContent: LinearLayout
+    // Unlock gates
+    private val lockNotices = ArrayList<LinearLayout>()
+    private val unlockErrorLabels = ArrayList<TextView>()
+    private val unlockButtons = ArrayList<MaterialButton>()
 
-    // Page 2: Terminal (PTY)
-    private lateinit var termLockNotice: LinearLayout
+    // Tab 1: Screen & Pad
+    private lateinit var screenContent: ScrollView
+    private lateinit var liveScreenImg: ImageView
+    private lateinit var liveScreenStatus: TextView
+    private lateinit var liveScreenToggleBtn: MaterialButton
+    private lateinit var touchClickToggleBtn: MaterialButton
+    private lateinit var monitorChipsRow: LinearLayout
+    private lateinit var touchpadView: TouchpadView
+    private var liveFps = 10
+    private var liveScale = 0.45
+    private var liveQuality = 62
+    private var selectedMonitor = ""
+    private var touchClickEnabled = true
+    private var fullscreenImage: ImageView? = null
+
+    // Tab 2: Terminal
     private lateinit var termContent: LinearLayout
     private lateinit var termOutput: TextView
     private lateinit var termScroll: ScrollView
     private lateinit var termInput: EditText
+    private var termFontSp = 12f
 
-    // Page 3: Laptop Remote
-    private lateinit var remoteLockNotice: LinearLayout
-    private lateinit var remoteContent: LinearLayout
-    private lateinit var statsText: TextView
+    // Tab 3: Remote
+    private lateinit var remoteScroll: ScrollView
+    private lateinit var statsSummaryText: TextView
+    private lateinit var statsDetailText: TextView
+    private lateinit var volLabel: TextView
+    private lateinit var volBar: SeekBar
+    private lateinit var muteBtn: MaterialButton
+    private lateinit var brightLabel: TextView
+    private lateinit var brightBar: SeekBar
+    private lateinit var mediaTitleText: TextView
+    private lateinit var mediaSubText: TextView
+    private lateinit var mediaPlayBtn: MaterialButton
+    private lateinit var wsRow: LinearLayout
+    private lateinit var windowsBox: LinearLayout
     private lateinit var screenshotView: ImageView
+    private lateinit var saveShotBtn: MaterialButton
     private lateinit var customCmdsBox: LinearLayout
+    private lateinit var midiStatusText: TextView
+    private lateinit var midiPanelBody: LinearLayout
+    private var midiChannel = 0
+    private var midiExpanded = false
+    private var updatingSliders = false
+    private var lastVolSentMs = 0L
+    private var lastBrightSentMs = 0L
+
+    // Tab 4: Omarchy Menu
+    private lateinit var omarchyScroll: LinearLayout
+    private lateinit var omarchyBreadcrumb: TextView
+    private lateinit var omarchyNoticeText: TextView
+    private lateinit var omarchySearchInput: EditText
+    private lateinit var omarchyListBox: LinearLayout
+    private val menuHistory = ArrayDeque<String>()
+
+    private val statsRefreshHandler = Handler(Looper.getMainLooper())
+    private val statsRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (currentTab == 3 && LinkState.unlocked.value && LinkState.connected.value) {
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+                statsRefreshHandler.postDelayed(this, 2500)
+            }
+        }
+    }
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { res ->
         val raw = res.contents ?: return@registerForActivityResult
@@ -83,39 +165,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val cameraPermForQrLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            launchQrScanner()
-        } else {
-            Toast.makeText(this, "Camera permission is needed to scan the QR code", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun launchQrScanner() {
-        val opts = ScanOptions().apply {
-            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("Scan the LEFT 'Pair Device QR' on Omarlexy")
-            setOrientationLocked(false)
-            setBeepEnabled(true)
-            setCameraId(0)
-        }
-        qrLauncher.launch(opts)
-    }
-
-    private fun handleScannedText(raw: String) {
-        val uri = Uri.parse(raw.trim())
-        if (uri.scheme == "omarlexy" && uri.host == "pair") {
-            handlePairUri(uri)
-            return
-        }
-        if ((uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrEmpty()) {
-            ipInput.setText(uri.host)
-            portInput.setText("45921")
-            codeInput.requestFocus()
-            LinkState.statusText.value = "Scanned laptop IP (${uri.host}). Now scan the LEFT Pair QR or enter the 6-digit code."
-            Toast.makeText(this, "Filled IP ${uri.host} — enter the 6-digit code or scan the left Pair QR", Toast.LENGTH_LONG).show()
-            return
-        }
-        Toast.makeText(this, "Unrecognized QR code: $raw", Toast.LENGTH_SHORT).show()
+        if (granted) launchQrScanner()
+        else Toast.makeText(this, "Camera permission is needed to scan QR codes", Toast.LENGTH_LONG).show()
     }
 
     private val pickFilesLauncher = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -131,83 +182,90 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        currentPreset = ThemeEngine.loadPreset(this)
+        palette = ThemeEngine.resolve(this, currentPreset, LinkState.laptopTheme.value)
+
         startForegroundService(Intent(this, LinkService::class.java))
 
-        val root = LinearLayout(this).apply {
+        rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#161822"), Color.parseColor("#0A0B0F"))
-            )
-            setPadding(dp(12), dp(34), dp(12), dp(10))
+            setPadding(dp(12), dp(34), dp(12), dp(8))
         }
 
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(10))
+            setPadding(dp(4), dp(4), dp(4), dp(10))
         }
-        val title = TextView(this).apply {
-            text = "Omarlexy"
-            textSize = 22f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleView = TextView(this).apply {
+            text = "Omarlexy"
+            textSize = 21f
+            setTypeface(null, Typeface.BOLD)
         }
         statusHeader = TextView(this).apply {
             text = "Disconnected"
             textSize = 11f
-            setTextColor(Color.parseColor("#D4D4D8"))
-            background = glassPill("#1EFFFFFF", "#38FFFFFF")
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
-        headerRow.addView(title)
-        headerRow.addView(statusHeader)
-        root.addView(headerRow)
+        titleCol.addView(titleView)
+        titleCol.addView(statusHeader)
 
-        val tabs = TabLayout(this).apply {
-            background = glassPill("#18FFFFFF", "#30FFFFFF")
-            setTabTextColors(Color.parseColor("#A1A1AA"), Color.parseColor("#111111"))
-            setSelectedTabIndicator(glassPill("#FFD60A", "#66FFFFFF"))
-            setSelectedTabIndicatorGravity(TabLayout.INDICATOR_GRAVITY_STRETCH)
-            tabMode = TabLayout.MODE_FIXED
-            addTab(newTab().setText("Link"))
-            addTab(newTab().setText("Touchpad"))
-            addTab(newTab().setText("Terminal"))
-            addTab(newTab().setText("Remote"))
+        themeBtn = compactPillButton("Theme") { showThemePicker() }
+        lockHeaderBtn = compactPillButton("Unlock") {
+            if (LinkState.unlocked.value) LinkService.instance?.lockLaptopControl()
+            else showPasswordPrompt()
         }
-        root.addView(tabs)
+        headerRow.addView(titleCol)
+        headerRow.addView(themeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply {
+            marginEnd = dp(6)
+        })
+        headerRow.addView(lockHeaderBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
+        rootLayout.addView(headerRow)
 
         pageContainer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        pages = listOf(buildLinkPage(), buildTouchpadPage(), buildTerminalPage(), buildRemotePage())
+        pages = listOf(
+            buildLinkPage(),
+            buildScreenAndPadPage(),
+            buildTerminalPage(),
+            buildRemotePage(),
+            buildOmarchyPage()
+        )
         pages.forEachIndexed { idx, v ->
             v.visibility = if (idx == 0) View.VISIBLE else View.GONE
             pageContainer.addView(v)
         }
-        root.addView(pageContainer)
-        setContentView(root)
+        rootLayout.addView(pageContainer)
 
-        tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
-            override fun onTabSelected(tab: TabLayout.Tab) {
-                currentTab = tab.position
-                pages.forEachIndexed { idx, v -> v.visibility = if (idx == currentTab) View.VISIBLE else View.GONE }
-                if (currentTab == 2 && LinkState.unlocked.value && !LinkState.ptyOpen.value) {
-                    openPtySession()
-                }
-                if (currentTab == 3 && LinkState.unlocked.value) {
-                    LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
-                    LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.commands_req"))
-                }
-            }
-            override fun onTabUnselected(tab: TabLayout.Tab) {}
-            override fun onTabReselected(tab: TabLayout.Tab) {}
+        navBar = buildBottomNavBar()
+        rootLayout.addView(navBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
         })
+
+        setContentView(rootLayout)
+        applyPaletteToUi()
 
         observeState()
         handleIncomingIntent(intent)
         requestMissingPermissions()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (currentTab == 3 && LinkState.unlocked.value) {
+            startStatsPolling()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        statsRefreshHandler.removeCallbacks(statsRefreshRunnable)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -215,11 +273,192 @@ class MainActivity : AppCompatActivity() {
         handleIncomingIntent(intent)
     }
 
+    private fun buildBottomNavBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        val names = listOf("Link", "Screen", "Terminal", "Remote", "Omarchy")
+        names.forEachIndexed { idx, name ->
+            val tab = TextView(this).apply {
+                text = name
+                textSize = 12f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+                setOnClickListener { selectTab(idx) }
+            }
+            navTabs.add(tab)
+            bar.addView(tab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        return bar
+    }
+
+    private fun selectTab(idx: Int) {
+        currentTab = idx
+        pages.forEachIndexed { i, v -> v.visibility = if (i == idx) View.VISIBLE else View.GONE }
+        updateNavHighlight()
+
+        if (idx != 3) statsRefreshHandler.removeCallbacks(statsRefreshRunnable)
+
+        if (idx == 2 && LinkState.unlocked.value && !LinkState.ptyOpen.value) {
+            openPtySession()
+        }
+        if (idx == 3 && LinkState.unlocked.value) {
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.commands_req"))
+            startStatsPolling()
+        }
+        if (idx == 4 && LinkState.unlocked.value && LinkState.omarchyMenuItems.value.isEmpty()) {
+            loadOmarchyMenu("root")
+        }
+    }
+
+    private fun startStatsPolling() {
+        statsRefreshHandler.removeCallbacks(statsRefreshRunnable)
+        statsRefreshHandler.postDelayed(statsRefreshRunnable, 2500)
+    }
+
+    private fun showThemePicker() {
+        val presets = ThemePreset.entries
+        val labels = presets.map { it.displayName }.toTypedArray()
+        val checked = presets.indexOf(currentPreset).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Android Color Scheme")
+            .setSingleChoiceItems(labels, checked) { dlg, which ->
+                currentPreset = presets[which]
+                ThemeEngine.savePreset(this, currentPreset)
+                palette = ThemeEngine.resolve(this, currentPreset, LinkState.laptopTheme.value)
+                applyPaletteToUi()
+                dlg.dismiss()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun applyPaletteToUi() {
+        val p = palette
+        rootLayout.background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(p.bgTop, p.bgBottom)
+        )
+        window.statusBarColor = p.bgTop
+        window.navigationBarColor = p.bgBottom
+
+        titleView.setTextColor(p.textPrimary)
+        statusHeader.setTextColor(if (LinkState.connected.value) p.success else p.textSecondary)
+
+        themedCards.forEach { it.background = ThemeEngine.cardDrawable(p.surface, p.outline, dp(16).toFloat()) }
+        themedInsetCards.forEach { it.background = ThemeEngine.cardDrawable(p.surfaceInset, p.outline, dp(14).toFloat()) }
+
+        themedPrimaryButtons.forEach { b ->
+            b.background = ThemeEngine.pillDrawable(p.accent, ColorUtils.setAlphaComponent(p.onAccent, 40))
+            b.setTextColor(p.onAccent)
+        }
+        themedTonalButtons.forEach { b ->
+            b.background = ThemeEngine.pillDrawable(p.surfaceHigh, p.outline)
+            b.setTextColor(p.textPrimary)
+        }
+        themedDangerButtons.forEach { b ->
+            b.background = ThemeEngine.pillDrawable(ColorUtils.setAlphaComponent(p.danger, 42), ColorUtils.setAlphaComponent(p.danger, 140))
+            b.setTextColor(p.danger)
+        }
+
+        themedEdits.forEach { e ->
+            e.setTextColor(p.textPrimary)
+            e.setHintTextColor(ColorUtils.setAlphaComponent(p.textSecondary, 170))
+            e.background = ThemeEngine.cardDrawable(p.surfaceInset, p.outline, dp(12).toFloat())
+        }
+
+        themedPrimaryTexts.forEach { it.setTextColor(p.textPrimary) }
+        themedSecondaryTexts.forEach { it.setTextColor(p.textSecondary) }
+        themedAccentTexts.forEach { it.setTextColor(p.accent) }
+
+        unlockErrorLabels.forEach { it.setTextColor(p.danger) }
+        linkStatusCard.setTextColor(p.textPrimary)
+        linkStatusCard.background = ThemeEngine.cardDrawable(p.surface, p.outline, dp(16).toFloat())
+        termScroll.background = ThemeEngine.cardDrawable(p.surfaceInset, p.outline, dp(14).toFloat())
+        termOutput.setTextColor(p.textPrimary)
+
+        navBar.background = ThemeEngine.pillDrawable(p.surface, p.outline)
+        updateNavHighlight()
+        updateHeaderButtons()
+
+        if (::touchpadView.isInitialized) touchpadView.applyPalette(p)
+        LinkState.laptopStats.value?.let { renderWorkspacesAndWindows(it) }
+    }
+
+    private fun updateNavHighlight() {
+        val p = palette
+        navTabs.forEachIndexed { idx, tv ->
+            val active = idx == currentTab
+            tv.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+            tv.setTextColor(if (active) p.accent else p.textSecondary)
+            tv.background = if (active) ThemeEngine.pillDrawable(p.accentSoft, Color.TRANSPARENT, 0) else null
+        }
+    }
+
+    private fun updateHeaderButtons() {
+        val p = palette
+        themeBtn.background = ThemeEngine.pillDrawable(p.surfaceHigh, p.outline)
+        themeBtn.setTextColor(p.textPrimary)
+        if (LinkState.unlocked.value) {
+            lockHeaderBtn.text = "Unlocked"
+            lockHeaderBtn.background = ThemeEngine.pillDrawable(p.accentSoft, p.accent)
+            lockHeaderBtn.setTextColor(p.accent)
+        } else {
+            lockHeaderBtn.text = "Unlock"
+            lockHeaderBtn.background = ThemeEngine.pillDrawable(p.surfaceHigh, p.outline)
+            lockHeaderBtn.setTextColor(p.textPrimary)
+        }
+    }
+
+    private fun launchQrScanner() {
+        val opts = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Scan Pair QR or Web/APK QR on Omarlexy")
+            setOrientationLocked(false)
+            setBeepEnabled(true)
+            setCameraId(0)
+        }
+        qrLauncher.launch(opts)
+    }
+
+    private fun handleScannedText(raw: String) {
+        val trimmed = raw.trim()
+        val uri = Uri.parse(trimmed)
+        if (uri.scheme == "omarlexy" && uri.host == "pair") {
+            handlePairUri(uri)
+            return
+        }
+        if ((uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrEmpty()) {
+            ipInput.setText(uri.host)
+            portInput.setText("45921")
+            LinkState.statusText.value = "Reading laptop info from ${uri.host}..."
+            LinkService.instance?.fetchHttpInfo(trimmed) { info ->
+                if (info != null) {
+                    val tlsP = info.optInt("tlsPort", 45921)
+                    portInput.setText(tlsP.toString())
+                    codeInput.requestFocus()
+                    LinkState.statusText.value = "Found ${info.optString("host", uri.host)} — enter the 6-digit code or scan the left Pair QR"
+                } else {
+                    codeInput.requestFocus()
+                    LinkState.statusText.value = "Filled IP ${uri.host} — enter the 6-digit code"
+                }
+            }
+            return
+        }
+        Toast.makeText(this, "Unrecognized QR code: $trimmed", Toast.LENGTH_SHORT).show()
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         if (intent.action == Intent.ACTION_VIEW) {
             intent.data?.let { handlePairUri(it) }
         } else if (intent.action == Intent.ACTION_SEND) {
+            @Suppress("DEPRECATION")
             val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
             if (uri != null) {
                 LinkService.instance?.sendUriFiles(listOf(uri))
@@ -231,6 +470,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } else if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            @Suppress("DEPRECATION")
             val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
             if (!uris.isNullOrEmpty()) {
                 LinkService.instance?.sendUriFiles(uris)
@@ -272,25 +512,31 @@ class MainActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             LinkState.connected.collectLatest { ok ->
-                statusHeader.setTextColor(
-                    Color.parseColor(if (ok) "#30D158" else "#A1A1AA")
-                )
+                statusHeader.setTextColor(if (ok) palette.success else palette.textSecondary)
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.laptopTheme.collectLatest {
+                if (currentPreset == ThemePreset.OMARCHY_SYNC) {
+                    palette = ThemeEngine.resolve(this@MainActivity, currentPreset, it)
+                    applyPaletteToUi()
+                }
             }
         }
         lifecycleScope.launch {
             LinkState.discoveredHosts.collectLatest { hosts ->
                 discoveredBox.removeAllViews()
                 if (hosts.isEmpty()) {
-                    discoveredBox.addView(label("No laptops found yet — tap Scan Wi-Fi", "#71717A"))
+                    discoveredBox.addView(secondaryLabel("No laptops found yet — tap Scan Wi-Fi", 13f))
                 } else {
                     for (h in hosts) {
-                        val b = actionButton("${h.host} (${h.ip}:${h.tlsPort})") {
+                        val b = tonalButton("${h.host} (${h.ip}:${h.tlsPort})") {
                             ipInput.setText(h.ip)
                             portInput.setText(h.tlsPort.toString())
                             codeInput.requestFocus()
                             Toast.makeText(this@MainActivity, "Enter 6-digit code shown on ${h.host}", Toast.LENGTH_SHORT).show()
                         }
-                        discoveredBox.addView(b)
+                        discoveredBox.addView(b, fullWidthBtnParams(top = 6))
                     }
                 }
             }
@@ -299,14 +545,62 @@ class MainActivity : AppCompatActivity() {
             LinkState.unlocked.collectLatest { unlocked ->
                 val lockVis = if (unlocked) View.GONE else View.VISIBLE
                 val bodyVis = if (unlocked) View.VISIBLE else View.GONE
-                touchpadLockNotice.visibility = lockVis
-                touchpadContent.visibility = bodyVis
-                termLockNotice.visibility = lockVis
+                lockNotices.forEach { it.visibility = lockVis }
+                screenContent.visibility = bodyVis
                 termContent.visibility = bodyVis
-                remoteLockNotice.visibility = lockVis
-                remoteContent.visibility = bodyVis
+                remoteScroll.visibility = bodyVis
+                omarchyScroll.visibility = bodyVis
+                updateHeaderButtons()
+
                 if (unlocked && currentTab == 2 && !LinkState.ptyOpen.value) {
                     openPtySession()
+                }
+                if (unlocked && currentTab == 3) {
+                    LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+                    LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.commands_req"))
+                    startStatsPolling()
+                } else if (!unlocked) {
+                    statsRefreshHandler.removeCallbacks(statsRefreshRunnable)
+                }
+                if (unlocked && currentTab == 4 && LinkState.omarchyMenuItems.value.isEmpty()) {
+                    loadOmarchyMenu("root")
+                }
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.authPending.collectLatest { pending ->
+                unlockButtons.forEach { b ->
+                    b.isEnabled = !pending
+                    b.text = if (pending) "Verifying PAM password..." else "Unlock with Laptop Password"
+                }
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.authError.collectLatest { err ->
+                unlockErrorLabels.forEach { tv ->
+                    tv.text = err
+                    tv.visibility = if (err.isBlank()) View.GONE else View.VISIBLE
+                }
+                if (err.isNotBlank()) {
+                    Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.liveScreenBitmap.collectLatest { bmp ->
+                if (bmp != null) {
+                    liveScreenImg.setImageBitmap(bmp)
+                    fullscreenImage?.setImageBitmap(bmp)
+                }
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.liveScreenActive.collectLatest { active ->
+                liveScreenToggleBtn.text = if (active) "Stop Live Screen" else "Start Live Screen"
+                liveScreenStatus.text = if (active) {
+                    "Streaming ${if (selectedMonitor.isEmpty()) "All Displays" else selectedMonitor} · ${liveFps}fps"
+                } else {
+                    LinkState.liveScreenError.value.ifBlank { "Live screen stream paused" }
                 }
             }
         }
@@ -321,11 +615,62 @@ class MainActivity : AppCompatActivity() {
                 if (stats == null) return@collectLatest
                 val cpu = stats.optInt("cpuPercent", 0)
                 val mem = stats.optInt("memPercent", 0)
+                val usedMb = stats.optInt("memUsedMb", 0)
+                val totalMb = stats.optInt("memTotalMb", 0)
                 val bat = stats.optInt("batteryPercent", -1)
-                val winTitle = stats.optString("activeWindow", "—")
+                val batSt = stats.optString("batteryStatus", "")
+                val winTitle = stats.optString("activeWindow", "Desktop").ifBlank { "Desktop" }
                 val ws = stats.optInt("workspaceId", 1)
-                val batStr = if (bat >= 0) "$bat%" else "AC"
-                statsText.text = "CPU $cpu% · RAM $mem% · Bat $batStr · WS $ws\n$winTitle"
+                val batStr = if (bat >= 0) "$bat%${if (batSt.equals("Charging", true)) " ⚡" else ""}" else "AC"
+                statsSummaryText.text = "CPU $cpu% · RAM $mem% ($usedMb/$totalMb MB) · Bat $batStr · WS $ws"
+                statsDetailText.text = "Active Window: $winTitle"
+
+                val vol = stats.optInt("volumePercent", -1)
+                val muted = stats.optBoolean("muted", false)
+                if (vol >= 0) {
+                    updatingSliders = true
+                    volBar.progress = vol.coerceIn(0, 100)
+                    updatingSliders = false
+                    volLabel.text = if (muted) "Volume: $vol% (Muted)" else "Volume: $vol%"
+                    muteBtn.text = if (muted) "Unmute" else "Mute"
+                }
+
+                val bright = stats.optInt("brightnessPercent", -1)
+                if (bright >= 0) {
+                    updatingSliders = true
+                    brightBar.progress = bright.coerceIn(5, 100)
+                    updatingSliders = false
+                    brightLabel.text = "Brightness: $bright%"
+                }
+
+                renderWorkspacesAndWindows(stats)
+                renderMonitors(stats)
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.mediaState.collectLatest { media ->
+                if (media == null || !media.optBoolean("valid", false)) {
+                    mediaTitleText.text = "No active media player"
+                    mediaSubText.text = "Play music or video on your laptop (MPRIS)"
+                    mediaPlayBtn.text = "Play"
+                    return@collectLatest
+                }
+                val title = media.optString("title", "").ifBlank { media.optString("player", "Media") }
+                val artist = media.optString("artist", "")
+                val player = media.optString("player", "")
+                val status = media.optString("status", "")
+                mediaTitleText.text = title
+                mediaSubText.text = listOf(artist, player, status).filter { it.isNotBlank() }.joinToString(" · ")
+                mediaPlayBtn.text = if (status.equals("Playing", true)) "Pause" else "Play"
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.midiAvailable.collectLatest { ok ->
+                midiStatusText.text = if (ok) {
+                    "Virtual ALSA MIDI port active (Omarlexy MIDI)"
+                } else {
+                    "Virtual MIDI unavailable on laptop"
+                }
             }
         }
         lifecycleScope.launch {
@@ -333,6 +678,7 @@ class MainActivity : AppCompatActivity() {
                 if (bmp != null) {
                     screenshotView.visibility = View.VISIBLE
                     screenshotView.setImageBitmap(bmp)
+                    saveShotBtn.visibility = View.VISIBLE
                 }
             }
         }
@@ -340,11 +686,38 @@ class MainActivity : AppCompatActivity() {
             LinkState.customCommands.collectLatest { cmds ->
                 customCmdsBox.removeAllViews()
                 for (c in cmds) {
-                    customCmdsBox.addView(actionButton(c.label) {
+                    customCmdsBox.addView(tonalButton(c.label) {
                         LinkService.instance?.sendPrivilegedPacket(
                             JSONObject().put("type", "system.command_run").put("id", c.id)
                         )
-                    })
+                        Toast.makeText(this@MainActivity, "Ran ${c.label}", Toast.LENGTH_SHORT).show()
+                    }, fullWidthBtnParams(top = 6))
+                }
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.omarchyMenuItems.collectLatest { items ->
+                renderOmarchyMenu(items)
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.omarchyMenuParent.collectLatest { parent ->
+                omarchyBreadcrumb.text = if (parent == "root" || parent.isBlank()) "Omarchy Root Menu" else "Menu › $parent"
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.omarchyMenuNotice.collectLatest { msg ->
+                if (msg.isNotBlank()) {
+                    omarchyNoticeText.text = msg
+                    omarchyNoticeText.visibility = View.VISIBLE
+                }
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.omarchyMenuError.collectLatest { err ->
+                if (err.isNotBlank()) {
+                    omarchyNoticeText.text = err
+                    omarchyNoticeText.visibility = View.VISIBLE
                 }
             }
         }
@@ -360,14 +733,19 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Connect to your Omarchy laptop first", Toast.LENGTH_SHORT).show()
             return
         }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
         val input = EditText(this).apply {
-            hint = "Omarchy laptop login password"
+            hint = "Laptop login password"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        AlertDialog.Builder(this)
-            .setTitle("Unlock Laptop Control & Terminal")
-            .setMessage("Verified directly against your Omarchy laptop's PAM password.")
-            .setView(input)
+        wrap.addView(input)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Unlock Laptop Remote & Screen")
+            .setMessage("Verified directly against your laptop's PAM password.")
+            .setView(wrap)
             .setPositiveButton("Unlock") { _, _ ->
                 LinkService.instance?.authenticateLaptop(input.text.toString())
             }
@@ -375,77 +753,100 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun buildUnlockGate(): Pair<LinearLayout, Button> {
+    private fun buildUnlockGate(): LinearLayout {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(24), dp(48), dp(24), dp(24))
+            setPadding(dp(20), dp(36), dp(20), dp(20))
         }
-        box.addView(label("Protected by Omarchy Laptop Password (PAM)", "#F4F4F5", 16f).apply {
+        val card = cardContainer().apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+        card.addView(primaryLabel("Protected by Laptop Password (PAM)", 16f, bold = true).apply {
             gravity = Gravity.CENTER
         })
-        box.addView(label("Enter your laptop password to unlock full terminal access, touchpad, keyboard, and laptop controls.", "#A1A1AA", 13f).apply {
+        card.addView(secondaryLabel("Unlock once to access live laptop screen, Omarchy Menu, terminal, touchpad, media, and system controls.", 13f).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(16))
+            setPadding(0, dp(8), 0, dp(14))
         })
+        val errTv = TextView(this).apply {
+            textSize = 13f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(10))
+        }
+        unlockErrorLabels.add(errTv)
+        card.addView(errTv)
+
         val btn = primaryButton("Unlock with Laptop Password") { showPasswordPrompt() }
-        box.addView(btn)
-        return Pair(box, btn)
+        unlockButtons.add(btn)
+        card.addView(btn, fullWidthBtnParams(top = 4))
+        box.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        lockNotices.add(box)
+        return box
     }
 
     private fun buildLinkPage(): View {
         val scroll = ScrollView(this)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(24))
+            setPadding(dp(4), dp(8), dp(4), dp(16))
         }
 
-        stopAlarmBtn = primaryButton("STOP FIND-MY-PHONE ALARM") {
+        stopAlarmBtn = dangerButton("STOP FIND-MY-DEVICE ALARM") {
             PhoneHelpers.stopFindPhoneAlarm(this)
         }.apply { visibility = View.GONE }
-        col.addView(stopAlarmBtn)
+        col.addView(stopAlarmBtn, fullWidthBtnParams(bottom = 10))
 
-        linkStatusCard = label("Not connected", "#F4F4F5", 13f).apply {
-            background = glassCard("#1CFFFFFF", "#36FFFFFF", 18)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+        linkStatusCard = TextView(this).apply {
+            text = "Not connected"
+            textSize = 14f
+            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        col.addView(linkStatusCard)
+        col.addView(linkStatusCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(12)
+        })
 
-        val qrBtn = primaryButton("Scan Pairing QR on Laptop") {
+        val pairCard = cardContainer()
+        pairCard.addView(accentLabel("Connect & Pair", 14f))
+        val pairBtns = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        pairBtns.addView(primaryButton("Scan Pair QR") {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                 launchQrScanner()
             } else {
                 cameraPermForQrLauncher.launch(Manifest.permission.CAMERA)
             }
-        }
-        col.addView(qrBtn)
-
-        col.addView(actionButton("Scan Wi-Fi for Omarchy Laptops") {
+        }, weightBtnParams(end = 6))
+        pairBtns.addView(tonalButton("Scan Wi-Fi") {
             val svc = LinkService.instance
             if (svc != null) svc.discoverOnLan()
             else startForegroundService(Intent(this, LinkService::class.java).apply { action = LinkService.ACTION_DISCOVER })
-        })
+        }, weightBtnParams(start = 6))
+        pairCard.addView(pairBtns)
 
         discoveredBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(discoveredBox)
+        pairCard.addView(discoveredBox)
+        col.addView(pairCard, cardParams())
 
-        col.addView(label("Manual Pair", "#FFD60A", 14f).apply { setPadding(0, dp(14), 0, dp(4)) })
-        ipInput = editField("Laptop IP (e.g. 192.168.1.20)")
+        val manualCard = cardContainer()
+        manualCard.addView(accentLabel("Manual Pair", 14f))
+        ipInput = editField("Laptop IP (e.g. 192.168.1.16)")
         portInput = editField("TLS Port (45921)").apply { setText("45921") }
-        codeInput = editField("6-digit Pairing Code").apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        col.addView(ipInput)
-        col.addView(portInput)
-        col.addView(codeInput)
-        col.addView(actionButton("Connect & Pair") {
+        codeInput = editField("6-digit Pairing Code").apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        manualCard.addView(ipInput, fullFieldParams(top = 10))
+        manualCard.addView(portInput, fullFieldParams(top = 8))
+        manualCard.addView(codeInput, fullFieldParams(top = 8))
+        manualCard.addView(primaryButton("Connect & Pair") {
             val ip = ipInput.text.toString().trim()
             val port = portInput.text.toString().toIntOrNull() ?: 45921
             val code = codeInput.text.toString().trim()
             val svc = LinkService.instance
-            if (svc != null) {
-                svc.connectAndPair(ip, port, code)
-            } else {
+            if (svc != null) svc.connectAndPair(ip, port, code)
+            else {
                 startForegroundService(
                     Intent(this, LinkService::class.java).apply {
                         action = LinkService.ACTION_CONNECT
@@ -455,56 +856,154 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
             }
-        })
+        }, fullWidthBtnParams(top = 10))
+        col.addView(manualCard, cardParams())
 
-        col.addView(label("Quick Actions", "#FFD60A", 14f).apply { setPadding(0, dp(14), 0, dp(4)) })
-        col.addView(primaryButton("Send Files / Photos to Laptop") {
+        val shareCard = cardContainer()
+        shareCard.addView(accentLabel("Quick Share & Clipboard", 14f))
+        shareCard.addView(primaryButton("Send Files / Photos to Laptop") {
             pickFilesLauncher.launch(arrayOf("*/*"))
-        })
-        col.addView(actionButton("Push S25 Clipboard to Laptop") {
+        }, fullWidthBtnParams(top = 10))
+
+        val clipRingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        clipRingRow.addView(tonalButton("Push Clipboard") {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
             if (txt.isNotEmpty()) {
                 LinkService.instance?.sendPacket(JSONObject().put("type", "clipboard.push").put("text", txt))
-                Toast.makeText(this, "Sent clipboard", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Sent clipboard to laptop", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Phone clipboard is empty", Toast.LENGTH_SHORT).show()
             }
-        })
-        col.addView(actionButton("Find My Laptop (Ring)") {
+        }, weightBtnParams(end = 6))
+        clipRingRow.addView(tonalButton("Ring Laptop") {
             LinkService.instance?.sendPacket(JSONObject().put("type", "find.laptop"))
-        })
+        }, weightBtnParams(start = 6))
+        shareCard.addView(clipRingRow)
 
-        col.addView(label("Android Permissions", "#FFD60A", 14f).apply { setPadding(0, dp(14), 0, dp(4)) })
-        col.addView(actionButton("Enable Notification Sync") {
+        val urlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        urlShareInput = editField("Open URL on laptop...")
+        urlRow.addView(urlShareInput, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(8) })
+        urlRow.addView(tonalButton("Open") {
+            val u = urlShareInput.text.toString().trim()
+            if (u.isNotEmpty()) {
+                LinkService.instance?.sendPacket(JSONObject().put("type", "share.url").put("url", u))
+                urlShareInput.setText("")
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
+        shareCard.addView(urlRow)
+        col.addView(shareCard, cardParams())
+
+        val permCard = cardContainer()
+        permCard.addView(accentLabel("Android Permissions", 14f))
+        permCard.addView(tonalButton("Enable Notification Sync") {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-        })
+        }, fullWidthBtnParams(top = 10))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            col.addView(actionButton("Allow Full Phone Storage Browsing") {
+            permCard.addView(tonalButton("Allow Full Phone Storage Browsing") {
                 if (!Environment.isExternalStorageManager()) {
                     startActivity(
-                        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                            Uri.parse("package:$packageName"))
+                        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
                     )
                 } else {
                     Toast.makeText(this, "Storage permission already granted", Toast.LENGTH_SHORT).show()
                 }
-            })
+            }, fullWidthBtnParams(top = 8))
         }
+        col.addView(permCard, cardParams())
 
         scroll.addView(col)
         return scroll
     }
 
-    private fun buildTouchpadPage(): View {
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildScreenAndPadPage(): View {
         val frame = FrameLayout(this)
-        touchpadLockNotice = buildUnlockGate().first
-        touchpadContent = LinearLayout(this).apply {
+        val gate = buildUnlockGate()
+
+        screenContent = ScrollView(this).apply { visibility = View.GONE }
+        val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            visibility = View.GONE
+            setPadding(dp(4), dp(8), dp(4), dp(16))
         }
 
-        val pad = TouchpadView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        // Live Laptop Screen Card
+        val screenCard = cardContainer()
+        val scHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val scTitles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        scTitles.addView(accentLabel("Live Laptop Screen", 14f))
+        liveScreenStatus = secondaryLabel("Tap Start to view & tap your laptop screen live", 12f)
+        scTitles.addView(liveScreenStatus)
+        scHeader.addView(scTitles)
+
+        liveScreenToggleBtn = primaryButton("Start Live Screen") { toggleLiveScreen(!LinkState.liveScreenActive.value) }
+        scHeader.addView(liveScreenToggleBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)))
+        screenCard.addView(scHeader)
+
+        val qualityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        listOf(
+            Triple("Eco 5fps", 5, 0.35 to 52),
+            Triple("Balanced 10fps", 10, 0.45 to 64),
+            Triple("Sharp 15fps", 15, 0.65 to 78),
+        ).forEachIndexed { idx, (cap, fps, sq) ->
+            qualityRow.addView(compactPillButton(cap) {
+                liveFps = fps
+                liveScale = sq.first
+                liveQuality = sq.second
+                if (LinkState.liveScreenActive.value) toggleLiveScreen(true)
+            }, weightBtnParams(start = if (idx > 0) 4 else 0, end = if (idx < 2) 4 else 0))
+        }
+        screenCard.addView(qualityRow)
+
+        val monScroll = HorizontalScrollView(this)
+        monitorChipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        monScroll.addView(monitorChipsRow)
+        screenCard.addView(monScroll)
+
+        liveScreenImg = ImageView(this).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            minimumHeight = dp(180)
+            setBackgroundColor(Color.BLACK)
+        }
+        attachScreenTouchListener(liveScreenImg)
+        screenCard.addView(liveScreenImg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        })
+
+        val scFoot = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        touchClickToggleBtn = tonalButton("Touch Click: ON") {
+            touchClickEnabled = !touchClickEnabled
+            touchClickToggleBtn.text = if (touchClickEnabled) "Touch Click: ON" else "Touch Click: OFF"
+        }
+        scFoot.addView(touchClickToggleBtn, weightBtnParams(end = 6))
+        scFoot.addView(tonalButton("Fullscreen View") { openFullscreenScreenDialog() }, weightBtnParams(start = 6))
+        screenCard.addView(scFoot)
+        col.addView(screenCard, cardParams())
+
+        // Touchpad Card
+        val padCard = cardContainer()
+        padCard.addView(accentLabel("Wireless Touchpad & Keyboard", 14f))
+        touchpadView = TouchpadView(this).apply {
             onMove = { dx, dy ->
                 LinkService.instance?.sendPrivilegedPacket(
                     JSONObject().put("type", "input.mouse_move").put("dx", dx.toDouble()).put("dy", dy.toDouble())
@@ -521,38 +1020,39 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
-        touchpadContent.addView(pad)
+        padCard.addView(touchpadView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)).apply {
+            topMargin = dp(10)
+        })
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, dp(4))
+            setPadding(0, dp(10), 0, dp(8))
         }
-        listOf("left" to "Left Click", "middle" to "Middle", "right" to "Right Click").forEach { (id, cap) ->
-            btnRow.addView(actionButton(cap) {
+        listOf("left" to "Left Click", "middle" to "Middle", "right" to "Right Click").forEachIndexed { idx, (id, cap) ->
+            btnRow.addView(tonalButton(cap) {
                 LinkService.instance?.sendPrivilegedPacket(
                     JSONObject().put("type", "input.mouse_click").put("button", id).put("down", true).put("up", true)
                 )
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
+            }, weightBtnParams(start = if (idx > 0) 4 else 0, end = if (idx < 2) 4 else 0))
         }
-        touchpadContent.addView(btnRow)
+        padCard.addView(btnRow)
 
-        val keyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val textField = editField("Type text to send to laptop...").apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        val keyRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        keyRow.addView(textField)
+        val textField = editField("Type text to send to laptop...")
+        keyRow.addView(textField, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(8) })
         keyRow.addView(primaryButton("Send") {
             val t = textField.text.toString()
             if (t.isNotEmpty()) {
                 LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.text").put("text", t))
                 textField.setText("")
             }
-        })
-        touchpadContent.addView(keyRow)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
+        padCard.addView(keyRow)
 
-        val chipRow = HorizontalScrollView(this)
+        val chipRow = HorizontalScrollView(this).apply { setPadding(0, dp(8), 0, 0) }
         val chipInner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val keys = listOf(
             "Enter" to ("enter" to emptyList()),
@@ -569,69 +1069,191 @@ class MainActivity : AppCompatActivity() {
             "→" to ("right" to emptyList())
         )
         for ((cap, spec) in keys) {
-            chipInner.addView(actionButton(cap) {
+            chipInner.addView(compactPillButton(cap) {
                 LinkService.instance?.sendPrivilegedPacket(
                     JSONObject()
                         .put("type", "input.key")
                         .put("key", spec.first)
                         .put("modifiers", JSONArray(spec.second))
                 )
-            })
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginEnd = dp(6) })
         }
         chipRow.addView(chipInner)
-        touchpadContent.addView(chipRow)
+        padCard.addView(chipRow)
+        col.addView(padCard, cardParams())
 
-        frame.addView(touchpadLockNotice)
-        frame.addView(touchpadContent)
+        screenContent.addView(col)
+        frame.addView(gate)
+        frame.addView(screenContent)
         return frame
+    }
+
+    private fun toggleLiveScreen(start: Boolean) {
+        LinkService.instance?.sendPrivilegedPacket(
+            JSONObject()
+                .put("type", "screen.stream")
+                .put("active", start)
+                .put("monitor", selectedMonitor)
+                .put("scale", liveScale)
+                .put("quality", liveQuality)
+                .put("fps", liveFps)
+        )
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachScreenTouchListener(iv: ImageView) {
+        var downX = 0f
+        var downY = 0f
+        var downMs = 0L
+        iv.setOnTouchListener { v, ev ->
+            if (!touchClickEnabled || v.width <= 0 || v.height <= 0) return@setOnTouchListener false
+            v.parent?.requestDisallowInterceptTouchEvent(true)
+            val nx = (ev.x / v.width.toFloat()).coerceIn(0f, 1f).toDouble()
+            val ny = (ev.y / v.height.toFloat()).coerceIn(0f, 1f).toDouble()
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    downMs = System.currentTimeMillis()
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (abs(ev.x - downX) + abs(ev.y - downY) > 16f) {
+                        LinkService.instance?.sendPrivilegedPacket(
+                            JSONObject()
+                                .put("type", "screen.tap")
+                                .put("normX", nx)
+                                .put("normY", ny)
+                                .put("monitor", selectedMonitor)
+                                .put("moveOnly", true)
+                        )
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    val elapsed = System.currentTimeMillis() - downMs
+                    val moved = abs(ev.x - downX) + abs(ev.y - downY)
+                    if (moved < 24f) {
+                        val btn = if (elapsed >= 450) "right" else "left"
+                        LinkService.instance?.sendPrivilegedPacket(
+                            JSONObject()
+                                .put("type", "screen.tap")
+                                .put("normX", nx)
+                                .put("normY", ny)
+                                .put("monitor", selectedMonitor)
+                                .put("button", btn)
+                                .put("moveOnly", false)
+                        )
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    private fun openFullscreenScreenDialog() {
+        val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val box = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val iv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(LinkState.liveScreenBitmap.value)
+        }
+        fullscreenImage = iv
+        attachScreenTouchListener(iv)
+        box.addView(iv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val closeBtn = compactPillButton("Close") { dlg.dismiss() }
+        box.addView(closeBtn, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply {
+            gravity = Gravity.TOP or Gravity.END
+            topMargin = dp(20)
+            marginEnd = dp(16)
+        })
+        dlg.setOnDismissListener { fullscreenImage = null }
+        dlg.setContentView(box)
+        dlg.show()
+    }
+
+    private fun renderMonitors(stats: JSONObject) {
+        val mons = stats.optJSONArray("monitors") ?: return
+        monitorChipsRow.removeAllViews()
+        monitorChipsRow.addView(compactPillButton(if (selectedMonitor.isEmpty()) "All ✓" else "All") {
+            selectedMonitor = ""
+            if (LinkState.liveScreenActive.value) toggleLiveScreen(true)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
+        for (i in 0 until mons.length()) {
+            val m = mons.optJSONObject(i) ?: continue
+            val name = m.optString("name")
+            val label = if (selectedMonitor == name) "$name ✓" else name
+            monitorChipsRow.addView(compactPillButton(label) {
+                selectedMonitor = name
+                if (LinkState.liveScreenActive.value) toggleLiveScreen(true)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
+        }
     }
 
     private fun openPtySession() {
         LinkService.instance?.sendPrivilegedPacket(
-            JSONObject().put("type", "pty.open").put("sessionId", "s25").put("cols", 80).put("rows", 28)
+            JSONObject().put("type", "pty.open").put("sessionId", "device").put("cols", 80).put("rows", 28)
         )
     }
 
     private fun sendPtyBytes(bytes: ByteArray) {
-        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
         LinkService.instance?.sendPrivilegedPacket(
-            JSONObject().put("type", "pty.input").put("sessionId", "s25").put("dataBase64", b64)
+            JSONObject().put("type", "pty.input").put("sessionId", "device").put("dataBase64", b64)
         )
     }
 
     private fun buildTerminalPage(): View {
         val frame = FrameLayout(this)
-        termLockNotice = buildUnlockGate().first
+        val gate = buildUnlockGate()
+
         termContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
             visibility = View.GONE
         }
 
-        val topBar = HorizontalScrollView(this)
+        val topBar = HorizontalScrollView(this).apply { setPadding(0, 0, 0, dp(6)) }
         val topBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        topBtns.addView(actionButton("Ctrl+C") { sendPtyBytes(byteArrayOf(0x03)) })
-        topBtns.addView(actionButton("Ctrl+D") { sendPtyBytes(byteArrayOf(0x04)) })
-        topBtns.addView(actionButton("Ctrl+Z") { sendPtyBytes(byteArrayOf(0x1A)) })
-        topBtns.addView(actionButton("Tab") { sendPtyBytes(byteArrayOf(0x09)) })
-        topBtns.addView(actionButton("Esc") { sendPtyBytes(byteArrayOf(0x1B)) })
-        topBtns.addView(actionButton("↑") { sendPtyBytes("\u001B[A".toByteArray()) })
-        topBtns.addView(actionButton("↓") { sendPtyBytes("\u001B[B".toByteArray()) })
-        topBtns.addView(actionButton("Clear") { LinkState.clearTerminal() })
-        topBtns.addView(actionButton("New Shell") { openPtySession() })
-        topBtns.addView(actionButton("Lock") { LinkService.instance?.lockLaptopControl() })
+        val termActions = listOf(
+            "Ctrl+C" to { sendPtyBytes(byteArrayOf(0x03)) },
+            "Ctrl+D" to { sendPtyBytes(byteArrayOf(0x04)) },
+            "Ctrl+Z" to { sendPtyBytes(byteArrayOf(0x1A)) },
+            "Ctrl+L" to { sendPtyBytes(byteArrayOf(0x0C)) },
+            "Tab" to { sendPtyBytes(byteArrayOf(0x09)) },
+            "Esc" to { sendPtyBytes(byteArrayOf(0x1B)) },
+            "↑" to { sendPtyBytes("\u001B[A".toByteArray()) },
+            "↓" to { sendPtyBytes("\u001B[B".toByteArray()) },
+            "A-" to { termFontSp = (termFontSp - 1.5f).coerceAtLeast(9f); termOutput.textSize = termFontSp },
+            "A+" to { termFontSp = (termFontSp + 1.5f).coerceAtMost(20f); termOutput.textSize = termFontSp },
+            "Clear" to { LinkState.clearTerminal() },
+            "New Shell" to { openPtySession() },
+        )
+        for ((cap, act) in termActions) {
+            topBtns.addView(compactPillButton(cap, act), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply {
+                marginEnd = dp(6)
+            })
+        }
         topBar.addView(topBtns)
         termContent.addView(topBar)
 
+        val snippetBar = HorizontalScrollView(this).apply { setPadding(0, 0, 0, dp(8)) }
+        val snippetBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("ls -la", "git status", "htop", "free -h", "fastfetch").forEach { cmd ->
+            snippetBtns.addView(compactPillButton(cmd) {
+                sendPtyBytes((cmd + "\n").toByteArray(Charsets.UTF_8))
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) })
+        }
+        snippetBar.addView(snippetBtns)
+        termContent.addView(snippetBar)
+
         termScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            background = glassCard("#CC08090D", "#33FFFFFF", 18)
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }
         termOutput = TextView(this).apply {
             typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextColor(Color.parseColor("#E4E4E7"))
+            textSize = termFontSp
             setTextIsSelectable(true)
         }
         termScroll.addView(termOutput)
@@ -639,22 +1261,19 @@ class MainActivity : AppCompatActivity() {
 
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6), 0, 0)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
         }
         termInput = editField("Command (e.g. ls -la)").apply {
             typeface = Typeface.MONOSPACE
             imeOptions = EditorInfo.IME_ACTION_SEND
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnEditorActionListener { _, _, _ ->
-                sendTermLine()
-                true
-            }
+            setOnEditorActionListener { _, _, _ -> sendTermLine(); true }
         }
-        inputRow.addView(termInput)
-        inputRow.addView(primaryButton("Run") { sendTermLine() })
+        inputRow.addView(termInput, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(8) })
+        inputRow.addView(primaryButton("Run") { sendTermLine() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
         termContent.addView(inputRow)
 
-        frame.addView(termLockNotice)
+        frame.addView(gate)
         frame.addView(termContent)
         return frame
     }
@@ -667,98 +1286,510 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildRemotePage(): View {
         val frame = FrameLayout(this)
-        remoteLockNotice = buildUnlockGate().first
-        val scroll = ScrollView(this).apply { visibility = View.GONE }
-        remoteContent = LinearLayout(this).apply {
+        val gate = buildUnlockGate()
+
+        remoteScroll = ScrollView(this).apply { visibility = View.GONE }
+        val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(24))
-            visibility = View.GONE
+            setPadding(dp(4), dp(8), dp(4), dp(16))
         }
 
-        statsText = label("Loading Omarchy telemetry...", "#E4E4E7", 14f)
-        remoteContent.addView(statsText)
-        remoteContent.addView(actionButton("Refresh Laptop Stats") {
-            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+        // Telemetry Card
+        val statsCard = cardContainer()
+        val statsHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        statsHead.addView(accentLabel("Laptop Telemetry", 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        statsHead.addView(compactPillButton("Refresh") {
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
+        statsCard.addView(statsHead)
+        statsSummaryText = primaryLabel("Loading Omarchy telemetry...", 14f, bold = true).apply { setPadding(0, dp(8), 0, dp(2)) }
+        statsDetailText = secondaryLabel("Active Window: —", 12f)
+        statsCard.addView(statsSummaryText)
+        statsCard.addView(statsDetailText)
+        col.addView(statsCard, cardParams())
 
-        remoteContent.addView(label("Volume", "#FFD60A", 13f).apply { setPadding(0, dp(10), 0, 0) })
-        val volBar = SeekBar(this).apply {
+        // Audio & Display Card
+        val audioCard = cardContainer()
+        audioCard.addView(accentLabel("Audio & Brightness", 14f))
+        val volHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        volLabel = primaryLabel("Volume: 50%", 13f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        muteBtn = compactPillButton("Mute") {
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.volume").put("muteToggle", true))
+            statsRefreshHandler.postDelayed({
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+            }, 250)
+        }
+        volHead.addView(volLabel)
+        volHead.addView(muteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
+        audioCard.addView(volHead)
+
+        volBar = SeekBar(this).apply {
             max = 100
             progress = 50
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        LinkService.instance?.sendPrivilegedPacket(
-                            JSONObject().put("type", "system.volume").put("percent", p)
-                        )
+                    if (fromUser && !updatingSliders) {
+                        volLabel.text = "Volume: $p%"
+                        val now = System.currentTimeMillis()
+                        if (now - lastVolSentMs > 70) {
+                            lastVolSentMs = now
+                            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.volume").put("percent", p))
+                        }
                     }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    sb?.let {
+                        LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.volume").put("percent", it.progress))
+                    }
+                }
+            })
+        }
+        audioCard.addView(volBar, fullFieldParams(top = 4))
+
+        brightLabel = primaryLabel("Brightness: 50%", 13f).apply { setPadding(0, dp(10), 0, 0) }
+        audioCard.addView(brightLabel)
+        brightBar = SeekBar(this).apply {
+            max = 100
+            progress = 50
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser && !updatingSliders) {
+                        val clamped = p.coerceAtLeast(5)
+                        brightLabel.text = "Brightness: $clamped%"
+                        val now = System.currentTimeMillis()
+                        if (now - lastBrightSentMs > 70) {
+                            lastBrightSentMs = now
+                            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.brightness").put("percent", clamped))
+                        }
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    sb?.let {
+                        LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.brightness").put("percent", it.progress.coerceAtLeast(5)))
+                    }
+                }
+            })
+        }
+        audioCard.addView(brightBar, fullFieldParams(top = 4))
+        col.addView(audioCard, cardParams())
+
+        // Media Card
+        val mediaCard = cardContainer()
+        mediaCard.addView(accentLabel("Now Playing & Media", 14f))
+        mediaTitleText = primaryLabel("No active media player", 14f, bold = true).apply { setPadding(0, dp(8), 0, dp(2)) }
+        mediaSubText = secondaryLabel("Play music or video on your laptop (MPRIS)", 12f)
+        mediaCard.addView(mediaTitleText)
+        mediaCard.addView(mediaSubText)
+
+        val mediaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        mediaRow.addView(tonalButton("Prev") { sendMedia("previous") }, weightBtnParams(end = 4))
+        mediaRow.addView(tonalButton("-10s") { sendMedia("seek_backward") }, weightBtnParams(start = 4, end = 4))
+        mediaPlayBtn = primaryButton("Play") { sendMedia("play_pause") }
+        mediaRow.addView(mediaPlayBtn, weightBtnParams(start = 4, end = 4))
+        mediaRow.addView(tonalButton("+10s") { sendMedia("seek_forward") }, weightBtnParams(start = 4, end = 4))
+        mediaRow.addView(tonalButton("Next") { sendMedia("next") }, weightBtnParams(start = 4))
+        mediaCard.addView(mediaRow)
+        col.addView(mediaCard, cardParams())
+
+        // Hyprland Workspaces & Windows Card
+        val hyprCard = cardContainer()
+        hyprCard.addView(accentLabel("Hyprland Workspaces & Windows", 14f))
+        val wsScroll = HorizontalScrollView(this).apply { setPadding(0, dp(10), 0, dp(8)) }
+        wsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        wsScroll.addView(wsRow)
+        hyprCard.addView(wsScroll)
+
+        val winActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        winActions.addView(tonalButton("Toggle Fullscreen") {
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.window_action").put("action", "fullscreen"))
+        }, weightBtnParams(end = 6))
+        winActions.addView(dangerButton("Close Active Window") {
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.window_action").put("action", "close"))
+        }, weightBtnParams(start = 6))
+        hyprCard.addView(winActions)
+
+        windowsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        hyprCard.addView(windowsBox)
+        col.addView(hyprCard, cardParams())
+
+        // Quick Toggles & Screenshot Card
+        val quickCard = cardContainer()
+        quickCard.addView(accentLabel("Quick Controls & Screenshot", 14f))
+        val qRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(6))
+        }
+        qRow1.addView(tonalButton("Night Light") { sendQuickToggle("nightlight") }, weightBtnParams(end = 4))
+        qRow1.addView(tonalButton("Stay Awake") { sendQuickToggle("idle") }, weightBtnParams(start = 4, end = 4))
+        qRow1.addView(tonalButton("DND") { sendQuickToggle("dnd") }, weightBtnParams(start = 4))
+        quickCard.addView(qRow1)
+
+        val qRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        qRow2.addView(primaryButton("Grab Screenshot") {
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.screenshot"))
+        }, weightBtnParams(end = 6))
+        qRow2.addView(tonalButton("Lock Laptop") {
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.lock"))
+        }, weightBtnParams(start = 6))
+        quickCard.addView(qRow2)
+
+        screenshotView = ImageView(this).apply {
+            visibility = View.GONE
+            adjustViewBounds = true
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        saveShotBtn = tonalButton("Save Screenshot to Phone Downloads") {
+            val bmp = LinkState.laptopScreenshot.value ?: return@tonalButton
+            val saved = LinkService.instance?.saveBitmapToDownloads(bmp)
+            Toast.makeText(this, if (saved != null) "Saved $saved" else "Failed to save screenshot", Toast.LENGTH_SHORT).show()
+        }.apply { visibility = View.GONE }
+        quickCard.addView(screenshotView)
+        quickCard.addView(saveShotBtn, fullWidthBtnParams(top = 6))
+        col.addView(quickCard, cardParams())
+
+        // Pro MIDI Controller Card (collapsible)
+        val midiCard = cardContainer()
+        val midiHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val midiTitles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        midiTitles.addView(accentLabel("Pro MIDI Controller", 14f))
+        midiStatusText = secondaryLabel("Virtual ALSA MIDI port", 12f)
+        midiTitles.addView(midiStatusText)
+        midiHead.addView(midiTitles)
+        val midiExpandBtn = compactPillButton("Show Pads") {
+            midiExpanded = !midiExpanded
+            midiPanelBody.visibility = if (midiExpanded) View.VISIBLE else View.GONE
+        }
+        midiHead.addView(midiExpandBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
+        midiCard.addView(midiHead)
+
+        midiPanelBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(10), 0, 0)
+        }
+        val chRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        (0..3).forEach { ch ->
+            chRow.addView(compactPillButton("Ch ${ch + 1}") {
+                midiChannel = ch
+                Toast.makeText(this, "MIDI Channel ${ch + 1}", Toast.LENGTH_SHORT).show()
+            }, weightBtnParams(start = if (ch > 0) 4 else 0, end = if (ch < 3) 4 else 0))
+        }
+        midiPanelBody.addView(chRow)
+
+        val padNotes = listOf(
+            "C3" to 48, "D3" to 50, "E3" to 52, "F3" to 53,
+            "G3" to 55, "A3" to 57, "B3" to 59, "C4" to 60
+        )
+        for (rowIdx in 0..1) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, 0)
+            }
+            for (c in 0..3) {
+                val (noteLabel, noteNum) = padNotes[rowIdx * 4 + c]
+                val padBtn = tonalButton(noteLabel) {}
+                padBtn.setOnTouchListener { v, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            v.isPressed = true
+                            sendMidi("note_on", noteNum, 110)
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            v.isPressed = false
+                            sendMidi("note_off", noteNum, 0)
+                        }
+                    }
+                    true
+                }
+                row.addView(padBtn, weightBtnParams(start = if (c > 0) 4 else 0, end = if (c < 3) 4 else 0))
+            }
+            midiPanelBody.addView(row)
+        }
+
+        midiPanelBody.addView(secondaryLabel("CC 1 (Modulation)", 12f).apply { setPadding(0, dp(10), 0, 0) })
+        midiPanelBody.addView(SeekBar(this).apply {
+            max = 127
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) sendMidi("cc", 1, p)
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
-        }
-        remoteContent.addView(volBar)
-        remoteContent.addView(actionButton("Toggle Mute") {
-            LinkService.instance?.sendPrivilegedPacket(
-                JSONObject().put("type", "system.volume").put("muteToggle", true)
-            )
         })
-
-        remoteContent.addView(label("Media", "#FFD60A", 13f).apply { setPadding(0, dp(10), 0, 0) })
-        val mediaRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf("previous" to "Prev", "play_pause" to "Play/Pause", "next" to "Next").forEach { (act, cap) ->
-            mediaRow.addView(actionButton(cap) {
-                LinkService.instance?.sendPrivilegedPacket(
-                    JSONObject().put("type", "system.media").put("action", act)
-                )
-            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
-        }
-        remoteContent.addView(mediaRow)
-
-        remoteContent.addView(label("Hyprland Workspaces", "#FFD60A", 13f).apply { setPadding(0, dp(10), 0, 0) })
-        val wsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (ws in 1..6) {
-            wsRow.addView(actionButton("$ws") {
-                LinkService.instance?.sendPrivilegedPacket(
-                    JSONObject().put("type", "system.workspace").put("id", ws)
-                )
-            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
-        }
-        remoteContent.addView(wsRow)
-
-        remoteContent.addView(primaryButton("Grab Laptop Screenshot") {
-            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.screenshot"))
+        midiPanelBody.addView(secondaryLabel("CC 74 (Filter Cutoff)", 12f).apply { setPadding(0, dp(6), 0, 0) })
+        midiPanelBody.addView(SeekBar(this).apply {
+            max = 127
+            progress = 64
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) sendMidi("cc", 74, p)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
         })
-        screenshotView = ImageView(this).apply {
-            visibility = View.GONE
-            adjustViewBounds = true
-            setPadding(0, dp(8), 0, dp(8))
-        }
-        remoteContent.addView(screenshotView)
+        midiCard.addView(midiPanelBody)
+        col.addView(midiCard, cardParams())
 
-        remoteContent.addView(label("Custom Laptop Commands", "#FFD60A", 13f).apply { setPadding(0, dp(10), 0, 0) })
+        // Custom Commands Card
+        val cmdCard = cardContainer()
+        cmdCard.addView(accentLabel("Custom Laptop Commands", 14f))
         customCmdsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        remoteContent.addView(customCmdsBox)
-
-        remoteContent.addView(actionButton("Lock Laptop Screen") {
-            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.lock"))
-        })
-        remoteContent.addView(actionButton("Lock Remote Session Now") {
+        cmdCard.addView(customCmdsBox)
+        cmdCard.addView(dangerButton("Lock Remote Session Now") {
             LinkService.instance?.lockLaptopControl()
-        })
+        }, fullWidthBtnParams(top = 10))
+        col.addView(cmdCard, cardParams())
 
-        scroll.addView(remoteContent)
-        // Mirror visibility of remoteContent onto scroll wrapper
-        remoteContent.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            scroll.visibility = remoteContent.visibility
-        }
-        lifecycleScope.launch {
-            LinkState.unlocked.collectLatest { ok -> scroll.visibility = if (ok) View.VISIBLE else View.GONE }
-        }
-
-        frame.addView(remoteLockNotice)
-        frame.addView(scroll)
+        remoteScroll.addView(col)
+        frame.addView(gate)
+        frame.addView(remoteScroll)
         return frame
+    }
+
+    private fun renderWorkspacesAndWindows(stats: JSONObject) {
+        wsRow.removeAllViews()
+        val arr = stats.optJSONArray("workspaces")
+        if (arr != null && arr.length() > 0) {
+            for (i in 0 until arr.length()) {
+                val w = arr.optJSONObject(i) ?: continue
+                val id = w.optInt("id")
+                val active = w.optBoolean("active", false)
+                val btn = if (active) primaryButton("$id") { switchWs(id) } else tonalButton("$id") { switchWs(id) }
+                wsRow.addView(btn, LinearLayout.LayoutParams(dp(48), dp(40)).apply { marginEnd = dp(6) })
+            }
+        } else {
+            val activeWs = stats.optInt("workspaceId", 1)
+            for (id in 1..6) {
+                val btn = if (id == activeWs) primaryButton("$id") { switchWs(id) } else tonalButton("$id") { switchWs(id) }
+                wsRow.addView(btn, LinearLayout.LayoutParams(dp(48), dp(40)).apply { marginEnd = dp(6) })
+            }
+        }
+
+        windowsBox.removeAllViews()
+        val wins = stats.optJSONArray("windows") ?: return
+        val maxShow = minOf(wins.length(), 8)
+        for (i in 0 until maxShow) {
+            val winObj = wins.optJSONObject(i) ?: continue
+            val addr = winObj.optString("address")
+            val title = winObj.optString("title")
+            val cls = winObj.optString("appClass")
+            val wsId = winObj.optInt("workspaceId")
+            val b = tonalButton("[WS $wsId] $cls · $title") {
+                LinkService.instance?.sendPrivilegedPacket(
+                    JSONObject().put("type", "system.window_focus").put("address", addr)
+                )
+            }
+            windowsBox.addView(b, fullWidthBtnParams(top = 6))
+        }
+    }
+
+    private fun switchWs(id: Int) {
+        LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.workspace").put("id", id))
+        statsRefreshHandler.postDelayed({
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+        }, 250)
+    }
+
+    private fun sendMedia(action: String) {
+        LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.media").put("action", action))
+    }
+
+    private fun sendQuickToggle(id: String) {
+        LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.quick_toggle").put("id", id))
+        Toast.makeText(this, "Toggled $id", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun sendMidi(kind: String, d1: Int, d2: Int) {
+        LinkService.instance?.sendPrivilegedPacket(
+            JSONObject()
+                .put("type", "midi.event")
+                .put("kind", kind)
+                .put("channel", midiChannel)
+                .put("data1", d1)
+                .put("data2", d2)
+        )
+    }
+
+    private fun buildOmarchyPage(): View {
+        val frame = FrameLayout(this)
+        val gate = buildUnlockGate()
+
+        omarchyScroll = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            visibility = View.GONE
+        }
+
+        val laptopBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        laptopBar.addView(primaryButton("Toggle Menu on Laptop") {
+            LinkService.instance?.sendPrivilegedPacket(
+                JSONObject().put("type", "omarchy.menu_laptop").put("verb", "toggle").put("route", "root")
+            )
+        }, weightBtnParams(end = 6))
+        laptopBar.addView(tonalButton("Close Laptop Menu") {
+            LinkService.instance?.sendPrivilegedPacket(
+                JSONObject().put("type", "omarchy.menu_laptop").put("verb", "close")
+            )
+        }, weightBtnParams(start = 6))
+        omarchyScroll.addView(laptopBar)
+
+        val quickCats = HorizontalScrollView(this).apply { setPadding(0, 0, 0, dp(8)) }
+        val catRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            "Root" to "root",
+            "Appearance" to "appearance",
+            "Themes" to "appearance.theme",
+            "Trigger" to "trigger",
+            "Toggles" to "trigger.toggle",
+            "Capture" to "trigger.capture",
+            "Setup" to "setup",
+            "System" to "system"
+        ).forEach { (label, route) ->
+            catRow.addView(compactPillButton(label) {
+                menuHistory.clear()
+                omarchySearchInput.setText("")
+                loadOmarchyMenu(route)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
+        }
+        quickCats.addView(catRow)
+        omarchyScroll.addView(quickCats)
+
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        omarchySearchInput = editField("Search Omarchy menu & themes...")
+        omarchySearchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                loadOmarchyMenu(LinkState.omarchyMenuParent.value, s?.toString().orEmpty())
+            }
+        })
+        searchRow.addView(omarchySearchInput, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(8) })
+        searchRow.addView(compactPillButton("Back") {
+            val prev = if (menuHistory.isNotEmpty()) menuHistory.removeLast() else "root"
+            loadOmarchyMenu(prev)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)))
+        omarchyScroll.addView(searchRow)
+
+        omarchyBreadcrumb = accentLabel("Omarchy Root Menu", 13f).apply { setPadding(dp(4), 0, dp(4), dp(6)) }
+        omarchyScroll.addView(omarchyBreadcrumb)
+
+        omarchyNoticeText = secondaryLabel("", 12f).apply {
+            visibility = View.GONE
+            setPadding(dp(4), 0, dp(4), dp(6))
+        }
+        omarchyScroll.addView(omarchyNoticeText)
+
+        val listScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        omarchyListBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        listScroll.addView(omarchyListBox)
+        omarchyScroll.addView(listScroll)
+
+        frame.addView(gate)
+        frame.addView(omarchyScroll)
+        return frame
+    }
+
+    private fun loadOmarchyMenu(parent: String, query: String = "") {
+        LinkService.instance?.sendPrivilegedPacket(
+            JSONObject().put("type", "omarchy.menu_list").put("parent", parent).put("query", query)
+        )
+    }
+
+    private fun renderOmarchyMenu(items: List<OmarchyMenuEntry>) {
+        omarchyListBox.removeAllViews()
+        if (items.isEmpty()) {
+            omarchyListBox.addView(secondaryLabel("No Omarchy menu entries here.", 13f).apply {
+                setPadding(dp(8), dp(12), dp(8), dp(12))
+            })
+            return
+        }
+        val p = palette
+        for (entry in items) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = ThemeEngine.cardDrawable(p.surface, p.outline, dp(14).toFloat())
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                setOnClickListener {
+                    if (entry.hasChildren && entry.kind == "menu") {
+                        menuHistory.addLast(LinkState.omarchyMenuParent.value)
+                        loadOmarchyMenu(entry.id)
+                    } else {
+                        LinkService.instance?.sendPrivilegedPacket(
+                            JSONObject().put("type", "omarchy.menu_exec").put("id", entry.id)
+                        )
+                        Toast.makeText(this@MainActivity, "Executed: ${entry.label}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            textCol.addView(TextView(this).apply {
+                text = entry.label
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(p.textPrimary)
+            })
+            if (entry.description.isNotBlank()) {
+                textCol.addView(TextView(this).apply {
+                    text = entry.description
+                    textSize = 12f
+                    setTextColor(p.textSecondary)
+                })
+            }
+            row.addView(textCol)
+            row.addView(TextView(this).apply {
+                text = if (entry.hasChildren && entry.kind == "menu") "›" else "Run"
+                textSize = if (entry.hasChildren && entry.kind == "menu") 20f else 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(p.accent)
+                setPadding(dp(10), 0, 0, 0)
+            })
+            omarchyListBox.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            })
+        }
     }
 
     private fun requestMissingPermissions() {
@@ -780,46 +1811,97 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun glassCard(fillHex: String, strokeHex: String, radiusDp: Int = 20) = GradientDrawable().apply {
-        setColor(Color.parseColor(fillHex))
-        setStroke(dp(1), Color.parseColor(strokeHex))
-        cornerRadius = dp(radiusDp).toFloat()
+    private fun cardContainer() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        themedCards.add(this)
     }
 
-    private fun glassPill(fillHex: String, strokeHex: String) = GradientDrawable().apply {
-        setColor(Color.parseColor(fillHex))
-        setStroke(dp(1), Color.parseColor(strokeHex))
-        cornerRadius = dp(999).toFloat()
-    }
-
-    private fun label(txt: String, colorHex: String = "#F4F4F5", sizeSp: Float = 14f) = TextView(this).apply {
+    private fun primaryLabel(txt: String, sizeSp: Float = 14f, bold: Boolean = false) = TextView(this).apply {
         text = txt
         textSize = sizeSp
-        setTextColor(Color.parseColor(colorHex))
+        if (bold) setTypeface(null, Typeface.BOLD)
+        themedPrimaryTexts.add(this)
+    }
+
+    private fun secondaryLabel(txt: String, sizeSp: Float = 13f) = TextView(this).apply {
+        text = txt
+        textSize = sizeSp
+        themedSecondaryTexts.add(this)
+    }
+
+    private fun accentLabel(txt: String, sizeSp: Float = 14f) = TextView(this).apply {
+        text = txt
+        textSize = sizeSp
+        setTypeface(null, Typeface.BOLD)
+        themedAccentTexts.add(this)
     }
 
     private fun editField(hintText: String) = EditText(this).apply {
         hint = hintText
-        setTextColor(Color.WHITE)
-        setHintTextColor(Color.parseColor("#88A1A1AA"))
-        background = glassCard("#16FFFFFF", "#2CFFFFFF", 16)
-        setPadding(dp(14), dp(12), dp(14), dp(12))
+        textSize = 14f
+        minHeight = dp(46)
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        themedEdits.add(this)
     }
 
-    private fun primaryButton(title: String, onClick: () -> Unit) = MaterialButton(this).apply {
+    private fun baseButton(title: String, minH: Int, onClick: () -> Unit) = MaterialButton(this).apply {
         text = title
+        isAllCaps = false
+        textSize = 13f
+        isSingleLine = true
+        ellipsize = TextUtils.TruncateAt.END
         backgroundTintList = null
-        background = glassPill("#FFD60A", "#88FFFFFF")
-        setTextColor(Color.parseColor("#111111"))
+        insetTop = 0
+        insetBottom = 0
+        minWidth = 0
+        minimumWidth = 0
+        minHeight = dp(minH)
+        minimumHeight = dp(minH)
+        setPadding(dp(14), 0, dp(14), 0)
         setOnClickListener { onClick() }
     }
 
-    private fun actionButton(title: String, onClick: () -> Unit) = MaterialButton(this).apply {
-        text = title
-        backgroundTintList = null
-        background = glassPill("#20FFFFFF", "#33FFFFFF")
-        setTextColor(Color.parseColor("#F4F4F5"))
-        setOnClickListener { onClick() }
+    private fun primaryButton(title: String, onClick: () -> Unit) = baseButton(title, 44, onClick).apply {
+        setTypeface(null, Typeface.BOLD)
+        themedPrimaryButtons.add(this)
+    }
+
+    private fun tonalButton(title: String, onClick: () -> Unit) = baseButton(title, 44, onClick).apply {
+        themedTonalButtons.add(this)
+    }
+
+    private fun dangerButton(title: String, onClick: () -> Unit) = baseButton(title, 44, onClick).apply {
+        setTypeface(null, Typeface.BOLD)
+        themedDangerButtons.add(this)
+    }
+
+    private fun compactPillButton(title: String, onClick: () -> Unit) = baseButton(title, 34, onClick).apply {
+        textSize = 12f
+        setPadding(dp(12), 0, dp(12), 0)
+        themedTonalButtons.add(this)
+    }
+
+    private fun cardParams() = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+    ).apply { bottomMargin = dp(12) }
+
+    private fun fullFieldParams(top: Int = 0) = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+    ).apply { topMargin = dp(top) }
+
+    private fun fullWidthBtnParams(top: Int = 0, bottom: Int = 0) = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, dp(44)
+    ).apply {
+        topMargin = dp(top)
+        bottomMargin = dp(bottom)
+    }
+
+    private fun weightBtnParams(start: Int = 0, end: Int = 0) = LinearLayout.LayoutParams(
+        0, dp(44), 1f
+    ).apply {
+        marginStart = dp(start)
+        marginEnd = dp(end)
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

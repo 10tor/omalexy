@@ -10,6 +10,7 @@ import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import androidx.core.graphics.ColorUtils
 import kotlin.math.abs
 
 class TouchpadView @JvmOverloads constructor(
@@ -20,6 +21,11 @@ class TouchpadView @JvmOverloads constructor(
     var onMove: ((Float, Float) -> Unit)? = null
     var onScroll: ((Float, Float) -> Unit)? = null
     var onClick: ((String) -> Unit)? = null
+    var sensitivity: Float = 1.4f
+
+    private var accentColor: Int = Color.parseColor("#FFD60A")
+    private var surfaceTop: Int = Color.parseColor("#24FFFFFF")
+    private var surfaceBottom: Int = Color.parseColor("#0CFFFFFF")
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -27,13 +33,8 @@ class TouchpadView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeWidth = 2.5f
     }
-    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#48FFFFFF")
-        style = Paint.Style.STROKE
-        strokeWidth = 2f
-    }
     private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#88A1A1AA")
+        color = Color.parseColor("#99A1A1AA")
         textSize = 34f
         textAlign = Paint.Align.CENTER
     }
@@ -48,27 +49,38 @@ class TouchpadView @JvmOverloads constructor(
     private var totalMove = 0f
     private var maxPointers = 0
 
+    fun applyPalette(p: ResolvedPalette) {
+        accentColor = p.accent
+        surfaceTop = p.surfaceHigh
+        surfaceBottom = p.surface
+        borderPaint.color = p.outline
+        hintPaint.color = p.textSecondary
+        if (height > 0) {
+            bgPaint.shader = LinearGradient(0f, 0f, 0f, height.toFloat(), surfaceTop, surfaceBottom, Shader.TileMode.CLAMP)
+        }
+        invalidate()
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         bgPaint.shader = LinearGradient(
             0f, 0f, 0f, h.toFloat(),
-            Color.parseColor("#24FFFFFF"),
-            Color.parseColor("#0CFFFFFF"),
+            surfaceTop,
+            surfaceBottom,
             Shader.TileMode.CLAMP
         )
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val r = 64f
+        val r = 48f
         canvas.drawRoundRect(3f, 3f, width - 3f, height - 3f, r, r, bgPaint)
         canvas.drawRoundRect(3f, 3f, width - 3f, height - 3f, r, r, borderPaint)
-        canvas.drawLine(r, 4f, width - r, 4f, sheenPaint)
 
         if (touching && touchX >= 0f) {
             glowPaint.shader = RadialGradient(
                 touchX, touchY, 150f,
-                Color.parseColor("#44FFD60A"),
+                ColorUtils.setAlphaComponent(accentColor, 85),
                 Color.TRANSPARENT,
                 Shader.TileMode.CLAMP
             )
@@ -106,9 +118,9 @@ class TouchpadView @JvmOverloads constructor(
                 touchY = event.y
                 totalMove += abs(dx) + abs(dy)
                 if (event.pointerCount >= 2) {
-                    onScroll?.invoke(dx * 0.4f, -dy * 0.6f)
+                    onScroll?.invoke(dx * 0.45f, -dy * 0.65f)
                 } else {
-                    onMove?.invoke(dx * 1.4f, dy * 1.4f)
+                    onMove?.invoke(dx * sensitivity, dy * sensitivity)
                 }
                 invalidate()
             }

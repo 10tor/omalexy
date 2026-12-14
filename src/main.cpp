@@ -35,6 +35,22 @@ int main(int argc, char *argv[]) {
     Theme theme;
     Backend backend;
 
+    auto syncTheme = [&]() {
+        const QVariantMap colors = theme.colors();
+        backend.setThemePalette(QVariantMap{
+            {"accent", theme.accent().name()},
+            {"accentForeground", theme.accentForeground().name()},
+            {"background", theme.background().name()},
+            {"foreground", theme.foreground().name()},
+            {"light", theme.light()},
+            {"red", colors.value("red").value<QColor>().name()},
+            {"green", colors.value("green").value<QColor>().name()},
+            {"blue", colors.value("blue").value<QColor>().name()},
+        });
+    };
+    syncTheme();
+    QObject::connect(&theme, &Theme::changed, &backend, syncTheme);
+
     QQmlApplicationEngine engine;
     engine.addImageProvider("qr", backend.createQrProvider());
     engine.addImageProvider("camera", backend.createCameraProvider());

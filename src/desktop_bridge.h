@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QProcess>
 #include <QString>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 #include <functional>
@@ -13,9 +14,13 @@ class DesktopBridge : public QObject {
     Q_PROPERTY(bool adbAvailable READ adbAvailable NOTIFY toolsChanged)
     Q_PROPERTY(bool scrcpyAvailable READ scrcpyAvailable NOTIFY toolsChanged)
     Q_PROPERTY(bool scrcpyRunning READ scrcpyRunning NOTIFY scrcpyRunningChanged)
+    Q_PROPERTY(bool grimAvailable READ grimAvailable NOTIFY toolsChanged)
+    Q_PROPERTY(bool liveScreenStreaming READ liveScreenStreaming NOTIFY liveScreenChanged)
+    Q_PROPERTY(bool omarchyAvailable READ omarchyAvailable NOTIFY toolsChanged)
     Q_PROPERTY(QString adbStatus READ adbStatus NOTIFY adbChanged)
     Q_PROPERTY(QVariantList adbDevices READ adbDevices NOTIFY adbChanged)
     Q_PROPERTY(QVariantList customCommands READ customCommands NOTIFY customCommandsChanged)
+    Q_PROPERTY(QString activeMediaSummary READ activeMediaSummary NOTIFY mediaChanged)
 
 public:
     explicit DesktopBridge(const QString &configDir, QObject *parent = nullptr);
@@ -24,9 +29,13 @@ public:
     bool adbAvailable() const { return !m_adbPath.isEmpty(); }
     bool scrcpyAvailable() const { return !m_scrcpyPath.isEmpty(); }
     bool scrcpyRunning() const { return m_scrcpyProcess != nullptr; }
+    bool grimAvailable() const { return !m_grimPath.isEmpty(); }
+    bool liveScreenStreaming() const { return m_screenTimer.isActive(); }
+    bool omarchyAvailable() const { return !m_omarchyMenuPath.isEmpty(); }
     QString adbStatus() const { return m_adbStatus; }
     QVariantList adbDevices() const { return m_adbDevices; }
     QVariantList customCommands() const { return m_customCommands; }
+    QString activeMediaSummary() const { return m_activeMediaSummary; }
 
     void setClipboardSyncEnabled(bool enabled);
     void setClipboardText(const QString &text);
@@ -38,13 +47,30 @@ public:
 
     // Privileged laptop controls (called only after PAM session validation)
     QVariantMap readSystemStats();
+    QVariantMap readMediaState();
     void setVolume(int percent);
     void toggleMute();
     void setBrightness(int percent);
     void mediaAction(const QString &action);
     void switchWorkspace(int workspaceId);
+    void focusWindow(const QString &address);
+    void windowAction(const QString &action);
+    void quickToggle(const QString &toggleId);
     void lockScreen();
     void captureScreenshot(std::function<void(bool ok, const QByteArray &png, const QString &error)> callback);
+
+    // Live laptop screen stream (Wayland grim)
+    void startLiveScreen(const QString &monitor, double scale, int quality, int fps,
+                         std::function<void(const QByteArray &jpeg, const QString &monitor)> onFrame);
+    void stopLiveScreen();
+    QVariantList listMonitors() const;
+    bool resolveMonitorExtent(const QString &monitor, double normX, double normY,
+                              double *desktopNormX, double *desktopNormY) const;
+
+    // Omarchy Menu integration
+    QVariantList omarchyMenuItems(const QString &parentId, const QString &searchQuery = QString());
+    bool execOmarchyMenuItem(const QString &itemId, QString *labelOut = nullptr, QString *errorOut = nullptr);
+    bool triggerOmarchyMenuOnLaptop(const QString &verb, const QString &route = QStringLiteral("root"));
 
     // Custom commands
     void addCustomCommand(const QString &label, const QString &command);
@@ -67,26 +93,56 @@ signals:
     void toolsChanged();
     void adbChanged();
     void scrcpyRunningChanged();
+    void liveScreenChanged();
     void customCommandsChanged();
+    void mediaChanged();
     void statusMessage(const QString &msg, bool isError);
 
 private slots:
     void onClipboardChanged();
+    void captureNextScreenFrame();
 
 private:
+    struct OmarchyMenuItem {
+        QString id;
+        QString parent;
+        QString kind;
+        QString label;
+        QString description;
+        QString action;
+        QString icon;
+        QString checkedCmd;
+        int order = 0;
+    };
+
     void loadCustomCommands();
     void saveCustomCommands();
     QString findAdbBinary() const;
     QString findScrcpyBinary() const;
+    QString findGrimBinary() const;
+    QString findOmarchyMenuBinary() const;
     void runAdb(const QStringList &args, const QString &successMsg);
+    QList<OmarchyMenuItem> parseOmarchyMenu() const;
+    static QByteArray stripJsoncCommentsAndTrailingCommas(const QByteArray &raw);
 
     QString m_configDir;
     QString m_adbPath;
     QString m_scrcpyPath;
+    QString m_grimPath;
+    QString m_omarchyMenuPath;
     QString m_adbStatus;
     QVariantList m_adbDevices;
     QVariantList m_customCommands;
     QProcess *m_scrcpyProcess = nullptr;
+    QString m_activeMediaSummary;
+
+    QTimer m_screenTimer;
+    bool m_screenCaptureBusy = false;
+    QProcess *m_screenProc = nullptr;
+    QString m_screenMonitor;
+    double m_screenScale = 0.45;
+    int m_screenQuality = 65;
+    std::function<void(const QByteArray &, const QString &)> m_screenFrameCallback;
 
     bool m_clipboardSyncEnabled = true;
     bool m_suppressNextClipboard = false;

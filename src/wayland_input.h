@@ -20,6 +20,7 @@ public:
     bool ensureConnected();
 
     void movePointer(double dx, double dy);
+    void movePointerAbsolute(double normX, double normY, int xExtent = 10000, int yExtent = 10000);
     void clickButton(const QString &buttonName, bool down, bool up);
     void scroll(double dx, double dy);
     void sendText(const QString &text);

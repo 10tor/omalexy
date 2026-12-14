@@ -13,6 +13,7 @@
 #include <QQuickWindow>
 #include <QRegularExpression>
 #include <QSslSocket>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QtEndian>
 #include <QtTest>
@@ -387,6 +388,88 @@ private slots:
         // 7. Locking remote access revokes the session token
         backend.lockRemoteAccess();
         QCOMPARE(backend.activeRemoteSessions(), 0);
+    }
+
+    void httpApkStreamingAndWebCompanion() {
+        QTemporaryDir dir;
+        const QString fakeApk = dir.filePath("Omarlexy.apk");
+        const QByteArray apkData = QByteArray("PK\x03\x04") + QByteArray(128 * 1024, 'A');
+        QVERIFY(write(fakeApk, apkData));
+
+        Backend::Options opts;
+        opts.configDir = dir.filePath("cfg");
+        opts.downloadDir = dir.filePath("dl");
+        opts.apkPath = fakeApk;
+        opts.discoveryPort = 0;
+        opts.tlsPort = 0;
+        opts.httpPort = 0;
+        Backend backend(opts);
+        QVERIFY(backend.apkAvailable());
+
+        auto httpExchange = [&](const QByteArray &req) -> QByteArray {
+            QTcpSocket sock;
+            sock.connectToHost("127.0.0.1", static_cast<quint16>(backend.httpPort()));
+            QElapsedTimer timer;
+            timer.start();
+            while (sock.state() != QAbstractSocket::ConnectedState && timer.elapsed() < 2000)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            if (sock.state() != QAbstractSocket::ConnectedState)
+                return {};
+            sock.write(req);
+            sock.flush();
+            QByteArray resp;
+            while (timer.elapsed() < 4000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                resp.append(sock.readAll());
+                if (sock.state() == QAbstractSocket::UnconnectedState && sock.bytesAvailable() == 0)
+                    break;
+            }
+            resp.append(sock.readAll());
+            return resp;
+        };
+
+        // 1. HEAD /omarlexy.apk returns 200 OK with full Content-Length and no body
+        const QByteArray headResp = httpExchange("HEAD /omarlexy.apk HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        QVERIFY(headResp.startsWith("HTTP/1.1 200 OK"));
+        QVERIFY(headResp.contains("Content-Length: " + QByteArray::number(apkData.size())));
+        QVERIFY(headResp.contains("Accept-Ranges: bytes"));
+
+        // 2. Range GET /omarlexy.apk returns 206 Partial Content with exact slice
+        const QByteArray rangeResp = httpExchange(
+            "GET /omarlexy.apk?v=1 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-9\r\n\r\n");
+        QVERIFY(rangeResp.startsWith("HTTP/1.1 206 Partial Content"));
+        const int sep = rangeResp.indexOf("\r\n\r\n");
+        QVERIFY(sep > 0);
+        QCOMPARE(rangeResp.mid(sep + 4), apkData.left(10));
+
+        // 3. Full GET /omarlexy.apk streams all bytes cleanly
+        const QByteArray fullResp = httpExchange("GET /omarlexy.apk HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const int fullSep = fullResp.indexOf("\r\n\r\n");
+        QVERIFY(fullSep > 0);
+        QCOMPARE(fullResp.mid(fullSep + 4), apkData);
+
+        // 4. Cross-platform Web Companion pair + upload
+        const QByteArray pairBody = QJsonDocument(QJsonObject{
+            {"code", backend.pairingCode()},
+            {"deviceName", "Safari iOS"},
+        }).toJson(QJsonDocument::Compact);
+        const QByteArray pairResp = httpExchange(
+            "POST /api/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+            + QByteArray::number(pairBody.size()) + "\r\n\r\n" + pairBody);
+        const int pSep = pairResp.indexOf("\r\n\r\n");
+        QVERIFY(pSep > 0);
+        const QJsonObject pairJson = QJsonDocument::fromJson(pairResp.mid(pSep + 4)).object();
+        QVERIFY(pairJson.value("ok").toBool());
+        const QString webTok = pairJson.value("token").toString();
+        QVERIFY(!webTok.isEmpty());
+
+        const QByteArray uploadData("hello from cross-platform browser");
+        const QByteArray upResp = httpExchange(
+            "POST /api/upload?name=note.txt HTTP/1.1\r\nHost: localhost\r\nX-Omarlexy-Token: "
+            + webTok.toUtf8() + "\r\nContent-Length: "
+            + QByteArray::number(uploadData.size()) + "\r\n\r\n" + uploadData);
+        QVERIFY(upResp.contains("\"ok\":true"));
+        QVERIFY(QFile::exists(dir.filePath("dl/note.txt")));
     }
 
     void themeFallsBack() {

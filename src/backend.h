@@ -10,6 +10,7 @@
 #include "camera_provider.h"
 #include "desktop_bridge.h"
 #include "filepicker.h"
+#include "midi_bridge.h"
 #include "network_server.h"
 #include "pam_auth.h"
 #include "qr_provider.h"
@@ -53,11 +54,20 @@ class Backend : public QObject {
 
     Q_PROPERTY(bool adbAvailable READ adbAvailable NOTIFY toolsChanged)
     Q_PROPERTY(bool scrcpyAvailable READ scrcpyAvailable NOTIFY toolsChanged)
+    Q_PROPERTY(bool grimAvailable READ grimAvailable NOTIFY toolsChanged)
+    Q_PROPERTY(bool omarchyAvailable READ omarchyAvailable NOTIFY toolsChanged)
     Q_PROPERTY(bool scrcpyRunning READ scrcpyRunning NOTIFY scrcpyRunningChanged)
+    Q_PROPERTY(bool liveScreenStreaming READ liveScreenStreaming NOTIFY liveScreenChanged)
     Q_PROPERTY(QString adbStatus READ adbStatus NOTIFY adbChanged)
     Q_PROPERTY(QVariantList adbDevices READ adbDevices NOTIFY adbChanged)
     Q_PROPERTY(bool phoneCameraStreaming READ phoneCameraStreaming NOTIFY cameraChanged)
     Q_PROPERTY(int cameraFrameCounter READ cameraFrameCounter NOTIFY cameraChanged)
+
+    Q_PROPERTY(bool midiAvailable READ midiAvailable NOTIFY midiChanged)
+    Q_PROPERTY(QString midiPortName READ midiPortName NOTIFY midiChanged)
+    Q_PROPERTY(QString activeMediaSummary READ activeMediaSummary NOTIFY mediaChanged)
+    Q_PROPERTY(bool allowLiveScreen READ allowLiveScreen WRITE setAllowLiveScreen NOTIFY remotePolicyChanged)
+    Q_PROPERTY(bool allowOmarchyMenu READ allowOmarchyMenu WRITE setAllowOmarchyMenu NOTIFY remotePolicyChanged)
 
     Q_PROPERTY(int activeRemoteSessions READ activeRemoteSessions NOTIFY securityChanged)
     Q_PROPERTY(int failedAuthAttempts READ failedAuthAttempts NOTIFY securityChanged)
@@ -89,6 +99,7 @@ public:
     CameraProvider *createCameraProvider();
 
     void setWindow(QWindow *window) { m_window = window; }
+    void setThemePalette(const QVariantMap &palette);
 
     bool phoneConnected() const { return m_server->isPhoneConnected(); }
     QString deviceName() const { return m_server->connectedDeviceName(); }
@@ -125,11 +136,22 @@ public:
 
     bool adbAvailable() const { return m_bridge->adbAvailable(); }
     bool scrcpyAvailable() const { return m_bridge->scrcpyAvailable(); }
+    bool grimAvailable() const { return m_bridge->grimAvailable(); }
+    bool omarchyAvailable() const { return m_bridge->omarchyAvailable(); }
     bool scrcpyRunning() const { return m_bridge->scrcpyRunning(); }
+    bool liveScreenStreaming() const { return m_bridge->liveScreenStreaming(); }
     QString adbStatus() const { return m_bridge->adbStatus(); }
     QVariantList adbDevices() const { return m_bridge->adbDevices(); }
     bool phoneCameraStreaming() const { return m_phoneCameraStreaming; }
     int cameraFrameCounter() const { return m_cameraFrameCounter; }
+
+    bool midiAvailable() const { return m_midi ? m_midi->isAvailable() : false; }
+    QString midiPortName() const { return m_midi ? m_midi->portName() : QString(); }
+    QString activeMediaSummary() const { return m_bridge->activeMediaSummary(); }
+    bool allowLiveScreen() const { return m_server->allowLiveScreen(); }
+    void setAllowLiveScreen(bool allow);
+    bool allowOmarchyMenu() const { return m_server->allowOmarchyMenu(); }
+    void setAllowOmarchyMenu(bool allow);
 
     int activeRemoteSessions() const { return m_pamAuth->activeSessionCount(); }
     int failedAuthAttempts() const { return m_pamAuth->failedAttempts(); }
@@ -154,6 +176,7 @@ public:
     Q_INVOKABLE void sendClipboardNow();
     Q_INVOKABLE void sendTextToPhone(const QString &text);
     Q_INVOKABLE void sendUrlToPhone(const QString &url);
+    Q_INVOKABLE void copyPairingCode();
 
     Q_INVOKABLE void browsePhonePath(const QString &path);
     Q_INVOKABLE void browsePhoneParent();
@@ -173,6 +196,7 @@ public:
     Q_INVOKABLE void startMirror(bool turnScreenOff, bool stayAwake);
     Q_INVOKABLE void startScrcpyCamera(const QString &facing);
     Q_INVOKABLE void stopScrcpy();
+    Q_INVOKABLE void stopLiveScreen();
     Q_INVOKABLE void togglePhoneCameraStream(const QString &facing);
 
     Q_INVOKABLE void lockRemoteAccess();
@@ -193,8 +217,12 @@ signals:
     void callChanged();
     void toolsChanged();
     void scrcpyRunningChanged();
+    void liveScreenChanged();
     void adbChanged();
     void cameraChanged();
+    void midiChanged();
+    void mediaChanged();
+    void remotePolicyChanged();
     void securityChanged();
     void customCommandsChanged();
     void statusChanged();
@@ -215,6 +243,7 @@ private:
     std::unique_ptr<PamAuth> m_pamAuth;
     std::unique_ptr<DesktopBridge> m_bridge;
     std::unique_ptr<WaylandInput> m_input;
+    std::unique_ptr<MidiBridge> m_midi;
     std::unique_ptr<NetworkServer> m_server;
 
     int m_qrVersion = 1;

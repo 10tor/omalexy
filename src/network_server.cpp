@@ -12,6 +12,7 @@
 #include <QSaveFile>
 #include <QSslConfiguration>
 #include <QThread>
+#include <QUrl>
 #include <QUrlQuery>
 #include <QUuid>
 #include <QtEndian>
@@ -21,6 +22,8 @@ namespace {
 
 constexpr quint32 kMaxFrameBytes = 16 * 1024 * 1024;
 constexpr int kChunkSizeBytes = 256 * 1024;
+constexpr qint64 kHttpStreamChunkBytes = 64 * 1024;
+constexpr qint64 kMaxWebUploadBytes = 256LL * 1024 * 1024;
 
 QString sanitizeFileName(const QString &raw) {
     QString name = QFileInfo(raw).fileName();
@@ -56,12 +59,14 @@ NetworkServer::NetworkServer(const Config &config,
                              PamAuth *pamAuth,
                              DesktopBridge *bridge,
                              WaylandInput *input,
+                             MidiBridge *midi,
                              QObject *parent)
     : QObject(parent),
       m_config(config),
       m_pamAuth(pamAuth),
       m_bridge(bridge),
       m_input(input),
+      m_midi(midi),
       m_localIp(detectBestLanIp()),
       m_hostname(QHostInfo::localHostName()),
       m_pairingCode(generatePairingCode()) {
@@ -75,11 +80,12 @@ NetworkServer::NetworkServer(const Config &config,
 
     if (m_pamAuth) {
         connect(m_pamAuth, &PamAuth::sessionsChanged, this, [this]() {
-            // If the laptop user revoked sessions, drop any active PTYs right away.
             for (ClientState *c : std::as_const(m_clients)) {
                 if (!c->authToken.isEmpty() && !m_pamAuth->validateToken(c->authToken)) {
                     c->authToken.clear();
                     cleanupClientPtys(c);
+                    if (m_bridge && m_activeClient == c)
+                        m_bridge->stopLiveScreen();
                     sendJson(c->socket, QJsonObject{{"type", "auth.revoked"}});
                 }
             }
@@ -170,6 +176,8 @@ bool NetworkServer::start(QString *errorOut) {
 }
 
 void NetworkServer::stop() {
+    if (m_bridge)
+        m_bridge->stopLiveScreen();
     m_udpSocket.close();
     m_tlsServer.close();
     m_httpServer.close();
@@ -244,12 +252,38 @@ QString NetworkServer::connectedDeviceIp() const {
         : QString();
 }
 
+void NetworkServer::setThemePalette(const QVariantMap &palette) {
+    m_themePalette = palette;
+    if (m_activeClient && m_activeClient->socket)
+        sendThemePalette(m_activeClient->socket);
+}
+
+void NetworkServer::setAllowLiveScreen(bool allow) {
+    m_allowLiveScreen = allow;
+    if (!allow && m_bridge)
+        m_bridge->stopLiveScreen();
+}
+
+void NetworkServer::setAllowOmarchyMenu(bool allow) {
+    m_allowOmarchyMenu = allow;
+}
+
+void NetworkServer::sendThemePalette(QSslSocket *socket) {
+    if (!socket || m_themePalette.isEmpty())
+        return;
+    QJsonObject obj = QJsonObject::fromVariantMap(m_themePalette);
+    obj.insert("type", "theme.palette");
+    sendJson(socket, obj);
+}
+
 void NetworkServer::regeneratePairingCode() {
     m_pairingCode = generatePairingCode();
     emit pairingChanged();
 }
 
 void NetworkServer::disconnectPhone() {
+    if (m_bridge)
+        m_bridge->stopLiveScreen();
     if (!m_activeClient || !m_activeClient->socket)
         return;
     m_activeClient->socket->disconnectFromHost();
@@ -400,8 +434,11 @@ void NetworkServer::onClientDisconnected(QSslSocket *socket) {
     if (client) {
         cleanupClientPtys(client);
         const bool wasActive = (m_activeClient == client);
-        if (wasActive)
+        if (wasActive) {
             m_activeClient = nullptr;
+            if (m_bridge)
+                m_bridge->stopLiveScreen();
+        }
         const QString name = client->deviceName;
         delete client;
         if (wasActive) {
@@ -442,8 +479,8 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
 
     if (type == QLatin1String("pair.request")) {
         const QString deviceId = obj.value("deviceId").toString();
-        const QString deviceName = obj.value("deviceName").toString("Samsung S25");
-        const QString model = obj.value("model").toString("Samsung S25");
+        const QString deviceName = obj.value("deviceName").toString("Android Device");
+        const QString model = obj.value("model").toString("Android");
         const QString code = obj.value("code").toString();
         const QString token = obj.value("deviceToken").toString();
 
@@ -480,6 +517,7 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
             {"host", m_hostname},
             {"user", m_pamAuth ? m_pamAuth->username() : qEnvironmentVariable("USER")},
         });
+        sendThemePalette(client->socket);
         emit connectionChanged();
         emit activityLogged(tr("Connected to %1 (%2)").arg(deviceName, model), false);
         return;
@@ -511,6 +549,7 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
                         {"authToken", authToken},
                         {"user", m_pamAuth->username()},
                     });
+                    sendThemePalette(c->socket);
                     emit activityLogged(tr("Unlocked remote laptop access for %1").arg(c->deviceName), false);
                 } else {
                     sendJson(c->socket, QJsonObject{
@@ -530,6 +569,8 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
             m_pamAuth->revokeDevice(client->deviceId);
             client->authToken.clear();
         }
+        if (m_bridge)
+            m_bridge->stopLiveScreen();
         cleanupClientPtys(client);
         sendJson(client->socket, QJsonObject{{"type", "auth.revoked"}});
         return;
@@ -557,7 +598,7 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         const QString url = obj.value("url").toString();
         if (m_bridge)
             m_bridge->openSafeUrl(url);
-        emit activityLogged(tr("Opened link from phone: %1").arg(url), false);
+        emit activityLogged(tr("Opened link from device: %1").arg(url), false);
         return;
     }
 
@@ -671,13 +712,15 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         if (t->file)
             t->file->close();
         emit fileTransferProgress(t->fileName, 1.0);
-        emit activityLogged(tr("Saved file from phone: %1").arg(t->targetPath), false);
+        emit activityLogged(tr("Saved file from device: %1").arg(t->targetPath), false);
         delete t;
         return;
     }
 
     // Everything below is privileged laptop control and requires valid PAM session token.
-    if (type.startsWith("pty.") || type.startsWith("input.") || type.startsWith("system.")) {
+    if (type.startsWith("pty.") || type.startsWith("input.") || type.startsWith("system.")
+        || type.startsWith("screen.") || type.startsWith("omarchy.") || type.startsWith("media.")
+        || type.startsWith("midi.")) {
         const QString token = obj.value("authToken").toString(client->authToken);
         if (!m_pamAuth || !m_pamAuth->validateToken(token)) {
             sendJson(client->socket, QJsonObject{
@@ -784,12 +827,142 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         return;
     }
 
+    if (type == QLatin1String("midi.event")) {
+        if (!m_midi || !m_midi->isAvailable())
+            return;
+        const QString kind = obj.value("kind").toString();
+        const int ch = obj.value("channel").toInt(0);
+        const int d1 = obj.value("data1").toInt(60);
+        const int d2 = obj.value("data2").toInt(100);
+        if (kind == QLatin1String("note_on"))
+            m_midi->sendNoteOn(ch, d1, d2);
+        else if (kind == QLatin1String("note_off"))
+            m_midi->sendNoteOff(ch, d1);
+        else if (kind == QLatin1String("cc"))
+            m_midi->sendControlChange(ch, d1, d2);
+        else if (kind == QLatin1String("pc"))
+            m_midi->sendProgramChange(ch, d1);
+        return;
+    }
+
     if (!m_bridge)
         return;
+
+    if (type == QLatin1String("screen.stream")) {
+        const bool active = obj.value("active").toBool();
+        if (!active) {
+            m_bridge->stopLiveScreen();
+            sendJson(client->socket, QJsonObject{{"type", "screen.status"}, {"active", false}});
+            return;
+        }
+        if (!m_allowLiveScreen) {
+            sendJson(client->socket, QJsonObject{
+                {"type", "screen.status"},
+                {"active", false},
+                {"error", "Live screen streaming is disabled in Omarlexy desktop settings"},
+            });
+            return;
+        }
+        const QString monitor = obj.value("monitor").toString();
+        const double scale = obj.value("scale").toDouble(0.45);
+        const int quality = obj.value("quality").toInt(62);
+        const int fps = obj.value("fps").toInt(8);
+        QPointer<QSslSocket> sockGuard(client->socket);
+        m_bridge->startLiveScreen(monitor, scale, quality, fps,
+            [this, sockGuard](const QByteArray &jpeg, const QString &mon) {
+                if (!sockGuard)
+                    return;
+                sendJson(sockGuard.data(), QJsonObject{
+                    {"type", "screen.frame"},
+                    {"monitor", mon},
+                    {"jpegBase64", QString::fromLatin1(jpeg.toBase64())},
+                });
+            });
+        sendJson(client->socket, QJsonObject{{"type", "screen.status"}, {"active", true}});
+        emit activityLogged(tr("Started live laptop screen stream to %1").arg(client->deviceName), false);
+        return;
+    }
+
+    if (type == QLatin1String("screen.tap") && m_input) {
+        double dx = 0.5;
+        double dy = 0.5;
+        m_bridge->resolveMonitorExtent(obj.value("monitor").toString(),
+                                       obj.value("normX").toDouble(0.5),
+                                       obj.value("normY").toDouble(0.5),
+                                       &dx, &dy);
+        m_input->movePointerAbsolute(dx, dy);
+        if (!obj.value("moveOnly").toBool(false)) {
+            const QString btn = obj.value("button").toString("left");
+            m_input->clickButton(btn, true, true);
+            if (obj.value("doubleTap").toBool(false))
+                m_input->clickButton(btn, true, true);
+        }
+        return;
+    }
+
+    if (type == QLatin1String("omarchy.menu_list")) {
+        if (!m_allowOmarchyMenu) {
+            sendJson(client->socket, QJsonObject{
+                {"type", "omarchy.menu_resp"},
+                {"ok", false},
+                {"error", "Omarchy Menu access is disabled on laptop"},
+            });
+            return;
+        }
+        const QString parentId = obj.value("parent").toString(QStringLiteral("root"));
+        const QString query = obj.value("query").toString();
+        const QVariantList items = m_bridge->omarchyMenuItems(parentId, query);
+        QJsonArray arr;
+        for (const QVariant &v : items)
+            arr.append(QJsonObject::fromVariantMap(v.toMap()));
+        sendJson(client->socket, QJsonObject{
+            {"type", "omarchy.menu_resp"},
+            {"ok", true},
+            {"parent", parentId},
+            {"query", query},
+            {"items", arr},
+        });
+        return;
+    }
+
+    if (type == QLatin1String("omarchy.menu_exec")) {
+        if (!m_allowOmarchyMenu) {
+            sendJson(client->socket, QJsonObject{
+                {"type", "omarchy.menu_exec_resp"},
+                {"ok", false},
+                {"error", "Omarchy Menu access is disabled on laptop"},
+            });
+            return;
+        }
+        QString label;
+        QString err;
+        const bool ok = m_bridge->execOmarchyMenuItem(obj.value("id").toString(), &label, &err);
+        sendJson(client->socket, QJsonObject{
+            {"type", "omarchy.menu_exec_resp"},
+            {"ok", ok},
+            {"label", label},
+            {"error", err},
+        });
+        return;
+    }
+
+    if (type == QLatin1String("omarchy.menu_laptop")) {
+        if (!m_allowOmarchyMenu)
+            return;
+        m_bridge->triggerOmarchyMenuOnLaptop(
+            obj.value("verb").toString(QStringLiteral("toggle")),
+            obj.value("route").toString(QStringLiteral("root")));
+        return;
+    }
 
     if (type == QLatin1String("system.stats_req")) {
         QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
         resp.insert("type", "system.stats");
+        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
+        sendJson(client->socket, resp);
+    } else if (type == QLatin1String("media.state_req")) {
+        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readMediaState());
+        resp.insert("type", "media.state");
         sendJson(client->socket, resp);
     } else if (type == QLatin1String("system.volume")) {
         if (obj.value("muteToggle").toBool())
@@ -800,8 +973,17 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         m_bridge->setBrightness(obj.value("percent").toInt(50));
     } else if (type == QLatin1String("system.media")) {
         m_bridge->mediaAction(obj.value("action").toString());
+        QJsonObject st = QJsonObject::fromVariantMap(m_bridge->readMediaState());
+        st.insert("type", "media.state");
+        sendJson(client->socket, st);
     } else if (type == QLatin1String("system.workspace")) {
         m_bridge->switchWorkspace(obj.value("id").toInt(1));
+    } else if (type == QLatin1String("system.window_focus")) {
+        m_bridge->focusWindow(obj.value("address").toString());
+    } else if (type == QLatin1String("system.window_action")) {
+        m_bridge->windowAction(obj.value("action").toString());
+    } else if (type == QLatin1String("system.quick_toggle")) {
+        m_bridge->quickToggle(obj.value("id").toString());
     } else if (type == QLatin1String("system.lock")) {
         m_bridge->lockScreen();
     } else if (type == QLatin1String("system.screenshot")) {
@@ -851,7 +1033,7 @@ void NetworkServer::uploadFileToPhone(const QString &localPath, const QString &r
 
 void NetworkServer::sendFileAsync(const QString &localPath, const QString &remoteDir) {
     if (!m_activeClient || !m_activeClient->socket) {
-        emit activityLogged(tr("Connect your Samsung S25 before sending files"), true);
+        emit activityLogged(tr("Connect a device before sending files"), true);
         return;
     }
     const QFileInfo fi(localPath);
@@ -903,7 +1085,7 @@ void NetworkServer::sendFileAsync(const QString &localPath, const QString &remot
             if (guard && sockGuard) {
                 guard->sendJson(sockGuard.data(), QJsonObject{{"type", "file.complete"}, {"id", id}});
                 emit guard->fileTransferProgress(name, 1.0);
-                emit guard->activityLogged(tr("Sent file to phone: %1").arg(name), false);
+                emit guard->activityLogged(tr("Sent file to device: %1").arg(name), false);
             }
             delete locker;
         }, Qt::QueuedConnection);
@@ -944,69 +1126,466 @@ void NetworkServer::togglePhoneCameraStream(bool start, const QString &facing) {
     sendJsonToActive(QJsonObject{{"type", "camera.stream"}, {"active", start}, {"facing", facing}});
 }
 
+bool NetworkServer::isWebTokenValid(const QString &token) const {
+    return !token.isEmpty() && m_webTokens.contains(token);
+}
+
+void NetworkServer::writeHttpResponse(QTcpSocket *sock, const QByteArray &status,
+                                      const QByteArray &contentType, const QByteArray &body,
+                                      const QByteArray &extraHeaders) {
+    if (!sock || sock->state() != QAbstractSocket::ConnectedState)
+        return;
+    QByteArray hdr = "HTTP/1.1 " + status + "\r\n"
+        + "Content-Type: " + contentType + "\r\n"
+        + "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+        + "Access-Control-Allow-Origin: *\r\n"
+        + "Connection: close\r\n"
+        + extraHeaders
+        + "\r\n";
+    sock->write(hdr);
+    if (!body.isEmpty())
+        sock->write(body);
+    sock->disconnectFromHost();
+}
+
+void NetworkServer::streamApkResponse(QTcpSocket *sock, bool headOnly, const QString &rangeHeader) {
+    auto file = std::make_shared<QFile>(m_config.apkPath);
+    if (!file->open(QIODevice::ReadOnly)) {
+        writeHttpResponse(sock, "404 Not Found", "text/plain; charset=utf-8",
+                          "Omarlexy.apk has not been built yet.");
+        return;
+    }
+
+    const qint64 totalSize = file->size();
+    qint64 start = 0;
+    qint64 end = totalSize - 1;
+    bool partial = false;
+
+    if (rangeHeader.startsWith("bytes=", Qt::CaseInsensitive)) {
+        const QString spec = rangeHeader.mid(6).trimmed();
+        const int dash = spec.indexOf('-');
+        if (dash >= 0) {
+            const QString sStr = spec.left(dash).trimmed();
+            const QString eStr = spec.mid(dash + 1).trimmed();
+            bool okS = false;
+            bool okE = false;
+            if (!sStr.isEmpty()) {
+                const qint64 parsedS = sStr.toLongLong(&okS);
+                if (okS && parsedS >= 0 && parsedS < totalSize) {
+                    start = parsedS;
+                    partial = true;
+                }
+            }
+            if (!eStr.isEmpty()) {
+                const qint64 parsedE = eStr.toLongLong(&okE);
+                if (okE && parsedE >= start && parsedE < totalSize) {
+                    end = parsedE;
+                    partial = true;
+                }
+            }
+        }
+    }
+
+    const qint64 length = (end >= start && totalSize > 0) ? (end - start + 1) : 0;
+    QByteArray hdr;
+    hdr += partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n";
+    hdr += "Content-Type: application/vnd.android.package-archive\r\n";
+    hdr += "Accept-Ranges: bytes\r\n";
+    hdr += "Content-Disposition: attachment; filename=\"Omarlexy.apk\"\r\n";
+    hdr += "Content-Length: " + QByteArray::number(length) + "\r\n";
+    if (partial) {
+        hdr += "Content-Range: bytes " + QByteArray::number(start) + "-"
+            + QByteArray::number(end) + "/" + QByteArray::number(totalSize) + "\r\n";
+    }
+    hdr += "Connection: close\r\n\r\n";
+
+    sock->write(hdr);
+    if (headOnly || length == 0) {
+        sock->disconnectFromHost();
+        return;
+    }
+
+    file->seek(start);
+    auto remaining = std::make_shared<qint64>(length);
+    auto locker = std::make_shared<QEventLoopLocker>();
+
+    auto sendChunk = [sock, file, remaining, locker]() {
+        if (!sock || sock->state() != QAbstractSocket::ConnectedState)
+            return;
+        while (*remaining > 0 && sock->bytesToWrite() < kHttpStreamChunkBytes * 4) {
+            const qint64 toRead = qMin(kHttpStreamChunkBytes, *remaining);
+            const QByteArray chunk = file->read(toRead);
+            if (chunk.isEmpty()) {
+                *remaining = 0;
+                break;
+            }
+            *remaining -= chunk.size();
+            sock->write(chunk);
+        }
+        if (*remaining <= 0 && sock->bytesToWrite() == 0)
+            sock->disconnectFromHost();
+    };
+
+    connect(sock, &QIODevice::bytesWritten, this, [sendChunk](qint64) { sendChunk(); });
+    sendChunk();
+}
+
 void NetworkServer::onHttpConnection() {
     while (m_httpServer.hasPendingConnections()) {
         QTcpSocket *sock = m_httpServer.nextPendingConnection();
-        connect(sock, &QTcpSocket::readyRead, this, [this, sock]() {
-            const QByteArray req = sock->readAll();
-            const QString firstLine = QString::fromLatin1(req.split('\n').value(0)).trimmed();
-            const QString path = firstLine.split(' ').value(1);
+        auto *state = new HttpRequestState();
+        state->socket = sock;
 
-            auto writeResponse = [sock](const QByteArray &status, const QByteArray &contentType,
-                                        const QByteArray &body, const QByteArray &extraHeaders = {}) {
-                QByteArray hdr = "HTTP/1.1 " + status + "\r\n"
-                    + "Content-Type: " + contentType + "\r\n"
-                    + "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
-                    + "Connection: close\r\n"
-                    + extraHeaders
-                    + "\r\n";
-                sock->write(hdr);
-                sock->write(body);
-                sock->disconnectFromHost();
-            };
-
-            if (path == QLatin1String("/omarlexy.apk")) {
-                QFile apk(m_config.apkPath);
-                if (apk.open(QIODevice::ReadOnly)) {
-                    const QByteArray data = apk.readAll();
-                    writeResponse("200 OK", "application/vnd.android.package-archive", data,
-                                  "Content-Disposition: attachment; filename=\"Omarlexy.apk\"\r\n");
-                } else {
-                    writeResponse("404 Not Found", "text/plain; charset=utf-8",
-                                  "Omarlexy.apk has not been built yet.");
-                }
-            } else if (path == QLatin1String("/api/info")) {
-                const QJsonObject info{
-                    {"name", "Omarlexy"},
-                    {"host", m_hostname},
-                    {"ip", m_localIp},
-                    {"tlsPort", static_cast<int>(tlsPort())},
-                    {"pairingCode", m_pairingCode},
-                    {"fingerprint", m_tlsCert.fingerprintSha256()},
-                    {"apkAvailable", apkExists()},
-                };
-                writeResponse("200 OK", "application/json", QJsonDocument(info).toJson());
-            } else {
-                const QString apkBtn = apkExists()
-                    ? QStringLiteral("<a class='btn' href='/omarlexy.apk'>Download Omarlexy.apk</a>")
-                    : QStringLiteral("<p class='muted'>APK not built yet on laptop.</p>");
-                const QByteArray html = QStringLiteral(
-                    "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                    "<title>Omarlexy</title><style>"
-                    "body{font-family:system-ui,sans-serif;background:#111;color:#f5f5f5;padding:24px;max-width:480px;margin:auto}"
-                    ".card{background:#1d1d1f;padding:20px;border-radius:14px;border:1px solid #333}"
-                    ".btn{display:inline-block;background:#ffd60a;color:#000;font-weight:700;padding:12px 18px;border-radius:10px;text-decoration:none;margin-top:12px}"
-                    "code{background:#2a2a2e;padding:3px 7px;border-radius:6px}.muted{color:#999}"
-                    "</style></head><body><div class='card'><h2>Omarlexy · %1</h2>"
-                    "<p>Host IP: <code>%2:%3</code></p>"
-                    "<p>Pairing Code: <code>%4</code></p>"
-                    "%5</div></body></html>")
-                    .arg(m_hostname.toHtmlEscaped(), m_localIp, QString::number(tlsPort()),
-                         m_pairingCode, apkBtn)
-                    .toUtf8();
-                writeResponse("200 OK", "text/html; charset=utf-8", html);
-            }
+        connect(sock, &QTcpSocket::readyRead, this, [this, state]() {
+            processHttpSocketData(state);
         });
-        connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        connect(sock, &QTcpSocket::disconnected, this, [state, sock]() {
+            if (state->uploadFile) {
+                state->uploadFile->remove();
+                state->uploadFile.reset();
+            }
+            delete state;
+            sock->deleteLater();
+        });
     }
+}
+
+void NetworkServer::processHttpSocketData(HttpRequestState *state) {
+    if (!state || !state->socket || state->handled)
+        return;
+
+    state->buffer.append(state->socket->readAll());
+
+    if (!state->headersParsed) {
+        const int headerEnd = state->buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0) {
+            if (state->buffer.size() > 32768)
+                state->socket->disconnectFromHost();
+            return;
+        }
+
+        const QByteArray headerBlock = state->buffer.left(headerEnd);
+        state->buffer.remove(0, headerEnd + 4);
+        state->headersParsed = true;
+
+        const QList<QByteArray> lines = headerBlock.split('\n');
+        const QList<QByteArray> reqParts = lines.value(0).trimmed().split(' ');
+        state->method = QString::fromLatin1(reqParts.value(0)).toUpper();
+        state->rawTarget = QString::fromLatin1(reqParts.value(1));
+
+        for (int i = 1; i < lines.size(); ++i) {
+            const QByteArray line = lines[i].trimmed();
+            const int colon = line.indexOf(':');
+            if (colon > 0) {
+                const QString k = QString::fromLatin1(line.left(colon)).trimmed().toLower();
+                const QString v = QString::fromLatin1(line.mid(colon + 1)).trimmed();
+                state->headers.insert(k, v);
+            }
+        }
+        state->contentLength = state->headers.value("content-length").toLongLong();
+
+        const QUrl parsedUrl(state->rawTarget);
+        if (state->method == QLatin1String("POST") && parsedUrl.path() == QLatin1String("/api/upload")) {
+            const QString token = state->headers.value("x-omarlexy-token");
+            if (!isWebTokenValid(token)) {
+                state->handled = true;
+                writeHttpResponse(state->socket, "401 Unauthorized", "application/json",
+                                  "{\"ok\":false,\"error\":\"Pairing required\"}");
+                return;
+            }
+            if (state->contentLength < 0 || state->contentLength > kMaxWebUploadBytes) {
+                state->handled = true;
+                writeHttpResponse(state->socket, "413 Payload Too Large", "application/json",
+                                  "{\"ok\":false,\"error\":\"File too large\"}");
+                return;
+            }
+            const QUrlQuery q(parsedUrl);
+            const QString rawName = q.queryItemValue("name", QUrl::FullyDecoded);
+            state->uploadFileName = sanitizeFileName(rawName.isEmpty() ? QStringLiteral("web-upload.bin") : rawName);
+            state->uploadTargetPath = uniqueTargetPath(m_config.downloadDir, state->uploadFileName);
+            state->uploadFile = std::make_unique<QFile>(state->uploadTargetPath);
+            if (!state->uploadFile->open(QIODevice::WriteOnly)) {
+                state->handled = true;
+                writeHttpResponse(state->socket, "500 Internal Server Error", "application/json",
+                                  "{\"ok\":false,\"error\":\"Cannot open destination file\"}");
+                return;
+            }
+            state->handlingUpload = true;
+        }
+    }
+
+    if (state->handlingUpload) {
+        if (!state->buffer.isEmpty()) {
+            const qint64 remaining = state->contentLength - state->uploadWritten;
+            const qint64 toWrite = qMin<qint64>(state->buffer.size(), remaining);
+            if (toWrite > 0) {
+                state->uploadFile->write(state->buffer.constData(), toWrite);
+                state->uploadWritten += toWrite;
+            }
+            state->buffer.clear();
+        }
+        if (state->uploadWritten >= state->contentLength) {
+            state->uploadFile->close();
+            state->uploadFile.reset();
+            state->handled = true;
+            emit activityLogged(tr("Saved file from Web Companion: %1").arg(state->uploadTargetPath), false);
+            const QByteArray resp = QJsonDocument(QJsonObject{
+                {"ok", true},
+                {"savedAs", QFileInfo(state->uploadTargetPath).fileName()},
+            }).toJson(QJsonDocument::Compact);
+            writeHttpResponse(state->socket, "200 OK", "application/json", resp);
+        }
+        return;
+    }
+
+    if (state->buffer.size() < state->contentLength)
+        return;
+
+    state->handled = true;
+    const QByteArray body = state->contentLength > 0 ? state->buffer.left(state->contentLength) : QByteArray();
+    dispatchHttpRequest(state, body);
+}
+
+void NetworkServer::dispatchHttpRequest(HttpRequestState *state, const QByteArray &body) {
+    QTcpSocket *sock = state->socket;
+    const QUrl parsedUrl(state->rawTarget);
+    const QString path = parsedUrl.path();
+    const QString method = state->method;
+
+    if (method == QLatin1String("OPTIONS")) {
+        writeHttpResponse(sock, "204 No Content", "text/plain", {},
+                          "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n"
+                          "Access-Control-Allow-Headers: Content-Type, X-Omarlexy-Token\r\n");
+        return;
+    }
+
+    if (path == QLatin1String("/omarlexy.apk")) {
+        streamApkResponse(sock, method == QLatin1String("HEAD"), state->headers.value("range"));
+        return;
+    }
+
+    if (path == QLatin1String("/api/info")) {
+        const QJsonObject info{
+            {"name", "Omarlexy"},
+            {"host", m_hostname},
+            {"ip", m_localIp},
+            {"tlsPort", static_cast<int>(tlsPort())},
+            {"httpPort", static_cast<int>(httpPort())},
+            {"fingerprint", m_tlsCert.fingerprintSha256()},
+            {"apkAvailable", apkExists()},
+            {"deviceConnected", isPhoneConnected()},
+            {"deviceName", connectedDeviceName()},
+        };
+        writeHttpResponse(sock, "200 OK", "application/json", QJsonDocument(info).toJson(QJsonDocument::Compact));
+        return;
+    }
+
+    if (method == QLatin1String("POST") && path == QLatin1String("/api/pair")) {
+        const QJsonObject req = QJsonDocument::fromJson(body).object();
+        const QString code = req.value("code").toString().trimmed();
+        const QString devName = req.value("deviceName").toString(QStringLiteral("Web Companion"));
+        if (code.isEmpty() || code != m_pairingCode) {
+            writeHttpResponse(sock, "403 Forbidden", "application/json",
+                              "{\"ok\":false,\"error\":\"Invalid pairing code\"}");
+            return;
+        }
+        const QString tok = generateDeviceToken();
+        m_webTokens.insert(tok);
+        regeneratePairingCode();
+        emit activityLogged(tr("Paired Web Companion (%1)").arg(devName), false);
+        const QJsonObject resp{
+            {"ok", true},
+            {"token", tok},
+            {"host", m_hostname},
+        };
+        writeHttpResponse(sock, "200 OK", "application/json", QJsonDocument(resp).toJson(QJsonDocument::Compact));
+        return;
+    }
+
+    const QString webTok = state->headers.value("x-omarlexy-token");
+    if (path.startsWith("/api/")) {
+        if (!isWebTokenValid(webTok)) {
+            writeHttpResponse(sock, "401 Unauthorized", "application/json",
+                              "{\"ok\":false,\"error\":\"Pairing required\"}");
+            return;
+        }
+        if (path == QLatin1String("/api/state")) {
+            QJsonObject st{
+                {"ok", true},
+                {"host", m_hostname},
+                {"clipboard", m_bridge ? m_bridge->clipboardText() : QString()},
+                {"media", m_bridge ? QJsonObject::fromVariantMap(m_bridge->readMediaState()) : QJsonObject()},
+                {"deviceConnected", isPhoneConnected()},
+                {"deviceName", connectedDeviceName()},
+            };
+            writeHttpResponse(sock, "200 OK", "application/json", QJsonDocument(st).toJson(QJsonDocument::Compact));
+            return;
+        }
+        if (method == QLatin1String("POST") && path == QLatin1String("/api/clipboard")) {
+            const QJsonObject req = QJsonDocument::fromJson(body).object();
+            const QString text = req.value("text").toString();
+            if (m_bridge)
+                m_bridge->setClipboardText(text);
+            emit phoneClipboardReceived(text);
+            writeHttpResponse(sock, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+        if (method == QLatin1String("POST") && path == QLatin1String("/api/url")) {
+            const QJsonObject req = QJsonDocument::fromJson(body).object();
+            const QString url = req.value("url").toString();
+            if (m_bridge)
+                m_bridge->openSafeUrl(url);
+            emit activityLogged(tr("Opened link from Web Companion: %1").arg(url), false);
+            writeHttpResponse(sock, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+        if (method == QLatin1String("POST") && path == QLatin1String("/api/ring")) {
+            if (m_bridge)
+                m_bridge->ringLaptop();
+            emit activityLogged(tr("Find My Laptop pinged from Web Companion"), false);
+            writeHttpResponse(sock, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+        if (method == QLatin1String("POST") && path == QLatin1String("/api/media")) {
+            const QJsonObject req = QJsonDocument::fromJson(body).object();
+            if (m_bridge)
+                m_bridge->mediaAction(req.value("action").toString());
+            writeHttpResponse(sock, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+        writeHttpResponse(sock, "404 Not Found", "application/json", "{\"ok\":false,\"error\":\"Not found\"}");
+        return;
+    }
+
+    const QString apkBtn = apkExists()
+        ? QStringLiteral("<a class='btn primary' href='/omarlexy.apk' download='Omarlexy.apk'>Download Android APK</a>")
+        : QStringLiteral("<p class='muted'>Android APK is not built yet on laptop.</p>");
+
+    const QByteArray html = QStringLiteral(R"HTML(<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Omarlexy · %1</title>
+<style>
+:root{--bg:#0d0e14;--card:#171923;--line:#2b2f42;--fg:#f4f4f6;--muted:#a1a7b8;--acc:#ffd60a;--accfg:#111}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);line-height:1.45}
+.wrap{max-width:520px;margin:0 auto;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px}
+h1{margin:0 0 6px;font-size:22px}h2{margin:0 0 10px;font-size:16px}
+.muted{color:var(--muted);font-size:13px;margin:0 0 10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.btn{display:inline-flex;align-items:center;justify-content:center;padding:11px 16px;border-radius:999px;border:1px solid var(--line);background:#232738;color:var(--fg);font-weight:600;font-size:14px;text-decoration:none;cursor:pointer}
+.btn.primary{background:var(--acc);color:var(--accfg);border-color:transparent}
+input,textarea{width:100%;padding:11px 13px;border-radius:12px;border:1px solid var(--line);background:#10121a;color:var(--fg);font:inherit;margin-bottom:10px}
+code{background:#10121a;padding:2px 6px;border-radius:6px;font-size:12px}
+.hide{display:none}
+.pill{display:inline-block;padding:4px 10px;border-radius:999px;background:#232738;font-size:12px;color:var(--muted)}
+</style></head>
+<body><div class="wrap">
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <h1>Omarlexy · %1</h1>
+      <span class="pill">%2:%3</span>
+    </div>
+    <p class="muted">Cross-platform bridge for Android, iOS, macOS, Windows &amp; Linux.</p>
+    <div class="row">%4</div>
+  </div>
+
+  <div class="card" id="pairCard">
+    <h2>Web Companion (iPhone / Desktop / Any Browser)</h2>
+    <p class="muted">Enter the 6-digit code shown on the Omarlexy laptop window to share files, clipboard, links, and media controls.</p>
+    <input id="codeIn" inputmode="numeric" maxlength="6" placeholder="6-digit pairing code">
+    <button class="btn primary" onclick="pair()">Connect Web Companion</button>
+    <p class="muted" id="pairMsg" style="margin-top:8px"></p>
+  </div>
+
+  <div class="card hide" id="toolsCard">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <h2 style="margin:0">Connected to %1</h2>
+      <button class="btn" onclick="refreshState()">Refresh</button>
+    </div>
+    <textarea id="clipBox" rows="3" placeholder="Shared clipboard text..."></textarea>
+    <div class="row" style="margin-bottom:12px">
+      <button class="btn primary" onclick="pushClip()">Push Clipboard</button>
+      <button class="btn" onclick="openUrl()">Open as URL</button>
+      <button class="btn" onclick="ring()">Ring Laptop</button>
+    </div>
+    <h2>Send Files to Laptop</h2>
+    <input type="file" id="filePick" multiple>
+    <button class="btn primary" onclick="uploadFiles()">Upload to Downloads/Omarlexy</button>
+    <p class="muted" id="uploadMsg" style="margin-top:8px"></p>
+    <h2>Media Quick Controls</h2>
+    <div class="row">
+      <button class="btn" onclick="media('previous')">Prev</button>
+      <button class="btn primary" onclick="media('play_pause')">Play / Pause</button>
+      <button class="btn" onclick="media('next')">Next</button>
+    </div>
+    <p class="muted" id="mediaInfo" style="margin-top:8px"></p>
+  </div>
+</div>
+<script>
+let token = localStorage.getItem('omarlexy_web_token') || '';
+async function api(p, opts={}) {
+  opts.headers = Object.assign({'X-Omarlexy-Token': token}, opts.headers||{});
+  const r = await fetch(p, opts);
+  return {ok: r.ok, status: r.status, data: await r.json().catch(()=>({}))};
+}
+function showTools(yes){
+  document.getElementById('pairCard').classList.toggle('hide', yes);
+  document.getElementById('toolsCard').classList.toggle('hide', !yes);
+}
+async function pair(){
+  const code = document.getElementById('codeIn').value.trim();
+  const r = await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({code, deviceName: navigator.platform || 'Web Browser'})});
+  const d = await r.json().catch(()=>({}));
+  if(r.ok && d.ok){
+    token = d.token; localStorage.setItem('omarlexy_web_token', token);
+    showTools(true); refreshState();
+  } else {
+    document.getElementById('pairMsg').textContent = d.error || 'Pairing failed';
+  }
+}
+async function refreshState(){
+  if(!token) return;
+  const r = await api('/api/state');
+  if(!r.ok){ localStorage.removeItem('omarlexy_web_token'); token=''; showTools(false); return; }
+  showTools(true);
+  if(r.data.clipboard) document.getElementById('clipBox').value = r.data.clipboard;
+  const m = r.data.media || {};
+  document.getElementById('mediaInfo').textContent = m.title ? (m.title + (m.artist ? ' — ' + m.artist : '')) : 'No active player';
+}
+async function pushClip(){
+  await api('/api/clipboard',{method:'POST',headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({text: document.getElementById('clipBox').value})});
+}
+async function openUrl(){
+  await api('/api/url',{method:'POST',headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({url: document.getElementById('clipBox').value.trim()})});
+}
+async function ring(){ await api('/api/ring',{method:'POST'}); }
+async function media(action){
+  await api('/api/media',{method:'POST',headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({action})});
+  setTimeout(refreshState, 300);
+}
+async function uploadFiles(){
+  const files = document.getElementById('filePick').files;
+  const msg = document.getElementById('uploadMsg');
+  for(const f of files){
+    msg.textContent = 'Uploading ' + f.name + '...';
+    const r = await fetch('/api/upload?name=' + encodeURIComponent(f.name), {
+      method:'POST', headers:{'X-Omarlexy-Token': token}, body: f
+    });
+    const d = await r.json().catch(()=>({}));
+    msg.textContent = d.ok ? ('Saved ' + d.savedAs) : (d.error || 'Upload failed');
+  }
+}
+if(token) refreshState();
+</script></body></html>)HTML")
+        .arg(m_hostname.toHtmlEscaped(), m_localIp, QString::number(tlsPort()), apkBtn)
+        .toUtf8();
+
+    writeHttpResponse(sock, "200 OK", "text/html; charset=utf-8", html);
 }

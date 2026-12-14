@@ -156,6 +156,19 @@ void WaylandInput::movePointer(double dx, double dy) {
     wl_display_flush(m_display);
 }
 
+void WaylandInput::movePointerAbsolute(double normX, double normY, int xExtent, int yExtent) {
+    if (!ensureConnected())
+        return;
+    const uint32_t extX = static_cast<uint32_t>(qMax(1, xExtent));
+    const uint32_t extY = static_cast<uint32_t>(qMax(1, yExtent));
+    const uint32_t px = static_cast<uint32_t>(qBound(0.0, normX, 1.0) * extX);
+    const uint32_t py = static_cast<uint32_t>(qBound(0.0, normY, 1.0) * extY);
+    wl_proxy_marshal_flags(m_pointer, 1, nullptr, wl_proxy_get_version(m_pointer), 0,
+                           timestampMs(), px, py, extX, extY);
+    wl_proxy_marshal_flags(m_pointer, 4, nullptr, wl_proxy_get_version(m_pointer), 0);
+    wl_display_flush(m_display);
+}
+
 void WaylandInput::clickButton(const QString &buttonName, bool down, bool up) {
     if (!ensureConnected())
         return;

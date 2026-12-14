@@ -14,6 +14,7 @@ find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED wayland-client)
 pkg_check_modules(QRENCODE REQUIRED libqrencode)
+pkg_check_modules(ALSA QUIET alsa)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -24,6 +25,11 @@ target_include_directories(omarlexy_core PUBLIC src ${WAYLAND_CLIENT_INCLUDE_DIR
 target_link_libraries(omarlexy_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus
   OpenSSL::SSL OpenSSL::Crypto pam util ${WAYLAND_CLIENT_LIBRARIES} ${QRENCODE_LIBRARIES})
+if(ALSA_FOUND)
+  target_compile_definitions(omarlexy_core PUBLIC OMARLEXY_HAS_ALSA)
+  target_include_directories(omarlexy_core PUBLIC ${ALSA_INCLUDE_DIRS})
+  target_link_libraries(omarlexy_core PUBLIC ${ALSA_LIBRARIES})
+endif()
 target_compile_options(omarlexy_core PUBLIC -Wall -Wextra)
 
 add_executable(omarlexy src/main.cpp src/resources.qrc)
@@ -43,3 +49,7 @@ install(TARGETS omarlexy RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/omarlexy.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/omarlexy.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/omarlexy)
+install(FILES android/app/build/outputs/apk/debug/app-debug.apk
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/omarlexy
+        RENAME Omarlexy.apk
+        OPTIONAL)

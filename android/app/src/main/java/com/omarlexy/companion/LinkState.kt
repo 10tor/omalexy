@@ -19,6 +19,15 @@ data class RemoteCommand(
     val command: String,
 )
 
+data class OmarchyMenuEntry(
+    val id: String,
+    val parent: String,
+    val kind: String,
+    val hasChildren: Boolean,
+    val label: String,
+    val description: String,
+)
+
 object LinkState {
     val connected = MutableStateFlow(false)
     val pairedHostName = MutableStateFlow("")
@@ -28,6 +37,7 @@ object LinkState {
     val discoveredHosts = MutableStateFlow<List<DiscoveredHost>>(emptyList())
 
     val unlocked = MutableStateFlow(false)
+    val authPending = MutableStateFlow(false)
     val authToken = MutableStateFlow("")
     val authError = MutableStateFlow("")
     val unlockedUser = MutableStateFlow("")
@@ -35,9 +45,21 @@ object LinkState {
     val terminalText = MutableStateFlow("")
     val ptyOpen = MutableStateFlow(false)
 
+    val laptopTheme = MutableStateFlow<JSONObject?>(null)
     val laptopStats = MutableStateFlow<JSONObject?>(null)
+    val mediaState = MutableStateFlow<JSONObject?>(null)
+    val midiAvailable = MutableStateFlow(false)
     val laptopScreenshot = MutableStateFlow<Bitmap?>(null)
     val customCommands = MutableStateFlow<List<RemoteCommand>>(emptyList())
+
+    val liveScreenActive = MutableStateFlow(false)
+    val liveScreenBitmap = MutableStateFlow<Bitmap?>(null)
+    val liveScreenError = MutableStateFlow("")
+
+    val omarchyMenuItems = MutableStateFlow<List<OmarchyMenuEntry>>(emptyList())
+    val omarchyMenuParent = MutableStateFlow("root")
+    val omarchyMenuNotice = MutableStateFlow("")
+    val omarchyMenuError = MutableStateFlow("")
 
     val ringingAlarm = MutableStateFlow(false)
 
@@ -45,7 +67,6 @@ object LinkState {
 
     @Synchronized
     fun appendTerminal(chunk: String) {
-        // Strip common ANSI CSI/OSC sequences so interactive shells stay legible in TextView.
         val cleaned = chunk
             .replace(Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]"), "")
             .replace(Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)"), "")

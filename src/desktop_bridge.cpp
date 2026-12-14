@@ -5,16 +5,20 @@
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
+#include <QDBusReply>
+#include <QDBusVariant>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QStandardPaths>
 #include <QUrl>
 #include <QUuid>
@@ -59,12 +63,90 @@ QByteArray makeChimeWav() {
     return wav;
 }
 
+QVariantMap queryMprisPlayer(QDBusConnection &bus, const QString &svc) {
+    QVariantMap out;
+    out.insert("service", svc);
+
+    QDBusMessage propsMsg = QDBusMessage::createMethodCall(
+        svc, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "GetAll");
+    propsMsg << QStringLiteral("org.mpris.MediaPlayer2.Player");
+    QDBusMessage reply = bus.call(propsMsg, QDBus::Block, 250);
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
+        return out;
+
+    const QVariantMap props = qdbus_cast<QVariantMap>(reply.arguments().constFirst());
+    const QString status = props.value("PlaybackStatus").toString();
+    const QVariantMap meta = qdbus_cast<QVariantMap>(props.value("Metadata"));
+    const QString title = meta.value("xesam:title").toString();
+    QString artist = meta.value("xesam:artist").toStringList().join(", ");
+    if (artist.isEmpty())
+        artist = meta.value("xesam:artist").toString();
+
+    // Friendly player identity
+    QString player = svc.mid(QStringLiteral("org.mpris.MediaPlayer2.").size()).section('.', 0, 0);
+    QDBusMessage rootMsg = QDBusMessage::createMethodCall(
+        svc, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get");
+    rootMsg << QStringLiteral("org.mpris.MediaPlayer2") << QStringLiteral("Identity");
+    QDBusMessage rootReply = bus.call(rootMsg, QDBus::Block, 150);
+    if (rootReply.type() == QDBusMessage::ReplyMessage && !rootReply.arguments().isEmpty()) {
+        const QString id = rootReply.arguments().constFirst().value<QDBusVariant>().variant().toString();
+        if (!id.isEmpty())
+            player = id;
+    }
+
+    out.insert("player", player);
+    out.insert("status", status);
+    out.insert("title", title);
+    out.insert("artist", artist);
+    out.insert("album", meta.value("xesam:album").toString());
+    out.insert("canNext", props.value("CanGoNext", true).toBool());
+    out.insert("canPrev", props.value("CanGoPrevious", true).toBool());
+    out.insert("canSeek", props.value("CanSeek", false).toBool());
+    out.insert("valid", !status.isEmpty());
+    return out;
+}
+
+QString pickPrimaryMprisService(QDBusConnection &bus, QVariantMap *bestStateOut = nullptr) {
+    if (!bus.isConnected() || !bus.interface())
+        return QString();
+    const QStringList services = bus.interface()->registeredServiceNames().value();
+    QString bestSvc;
+    QVariantMap bestState;
+    int bestScore = -1;
+
+    for (const QString &svc : services) {
+        if (!svc.startsWith("org.mpris.MediaPlayer2."))
+            continue;
+        const QVariantMap st = queryMprisPlayer(bus, svc);
+        if (!st.value("valid").toBool())
+            continue;
+        int score = 0;
+        const QString status = st.value("status").toString();
+        if (status == QLatin1String("Playing"))
+            score += 100;
+        else if (status == QLatin1String("Paused"))
+            score += 50;
+        if (!st.value("title").toString().isEmpty())
+            score += 10;
+        if (score > bestScore) {
+            bestScore = score;
+            bestSvc = svc;
+            bestState = st;
+        }
+    }
+    if (bestStateOut)
+        *bestStateOut = bestState;
+    return bestSvc;
+}
+
 } // namespace
 
 DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
     : QObject(parent), m_configDir(configDir) {
     refreshTools();
     loadCustomCommands();
+
+    connect(&m_screenTimer, &QTimer::timeout, this, &DesktopBridge::captureNextScreenFrame);
 
     if (QClipboard *cb = QGuiApplication::clipboard()) {
         m_lastClipboardText = cb->text();
@@ -73,6 +155,7 @@ DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
 }
 
 DesktopBridge::~DesktopBridge() {
+    stopLiveScreen();
     stopScrcpy();
 }
 
@@ -89,12 +172,30 @@ QString DesktopBridge::findScrcpyBinary() const {
     return QStandardPaths::findExecutable("scrcpy");
 }
 
+QString DesktopBridge::findGrimBinary() const {
+    return QStandardPaths::findExecutable("grim");
+}
+
+QString DesktopBridge::findOmarchyMenuBinary() const {
+    if (const QString inPath = QStandardPaths::findExecutable("omarchy-menu"); !inPath.isEmpty())
+        return inPath;
+    const QString shareBin = QStringLiteral("/usr/share/omarchy/bin/omarchy-menu");
+    if (QFileInfo::exists(shareBin) && QFileInfo(shareBin).isExecutable())
+        return shareBin;
+    return QString();
+}
+
 void DesktopBridge::refreshTools() {
     const QString nextAdb = findAdbBinary();
     const QString nextScrcpy = findScrcpyBinary();
-    if (nextAdb != m_adbPath || nextScrcpy != m_scrcpyPath) {
+    const QString nextGrim = findGrimBinary();
+    const QString nextMenu = findOmarchyMenuBinary();
+    if (nextAdb != m_adbPath || nextScrcpy != m_scrcpyPath
+        || nextGrim != m_grimPath || nextMenu != m_omarchyMenuPath) {
         m_adbPath = nextAdb;
         m_scrcpyPath = nextScrcpy;
+        m_grimPath = nextGrim;
+        m_omarchyMenuPath = nextMenu;
         emit toolsChanged();
     }
     if (m_adbPath.isEmpty())
@@ -150,7 +251,7 @@ void DesktopBridge::showDesktopNotification(const QString &appName, const QStrin
 void DesktopBridge::ringLaptop() {
     showDesktopNotification(QStringLiteral("Find My Laptop"),
                             tr("Find My Laptop"),
-                            tr("Your Samsung S25 pinged this laptop."));
+                            tr("Your paired device pinged this laptop."));
 
     const QString player = !QStandardPaths::findExecutable("pw-play").isEmpty()
         ? QStandardPaths::findExecutable("pw-play")
@@ -180,6 +281,29 @@ void DesktopBridge::openSafeUrl(const QString &url) {
         return;
     }
     QDesktopServices::openUrl(parsed);
+}
+
+QVariantMap DesktopBridge::readMediaState() {
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    QVariantMap state;
+    pickPrimaryMprisService(bus, &state);
+    const QString title = state.value("title").toString();
+    const QString artist = state.value("artist").toString();
+    const QString player = state.value("player").toString();
+    const QString status = state.value("status").toString();
+    QString summary;
+    if (!title.isEmpty()) {
+        summary = artist.isEmpty() ? title : QStringLiteral("%1 — %2").arg(title, artist);
+        if (!player.isEmpty())
+            summary += QStringLiteral(" (%1 · %2)").arg(player, status);
+    } else if (!player.isEmpty()) {
+        summary = QStringLiteral("%1 (%2)").arg(player, status);
+    }
+    if (summary != m_activeMediaSummary) {
+        m_activeMediaSummary = summary;
+        emit mediaChanged();
+    }
+    return state;
 }
 
 QVariantMap DesktopBridge::readSystemStats() {
@@ -252,17 +376,109 @@ QVariantMap DesktopBridge::readSystemStats() {
         }
     }
 
-    // Active Hyprland window & workspace.
-    if (const QString hyprctl = QStandardPaths::findExecutable("hyprctl"); !hyprctl.isEmpty()) {
+    // Brightness via brightnessctl -m.
+    if (const QString bctl = QStandardPaths::findExecutable("brightnessctl"); !bctl.isEmpty()) {
         QProcess p;
-        p.start(hyprctl, {"activewindow", "-j"});
-        if (p.waitForFinished(400)) {
-            const QJsonObject obj = QJsonDocument::fromJson(p.readAllStandardOutput()).object();
-            stats.insert("activeWindow", obj.value("title").toString());
-            stats.insert("activeClass", obj.value("class").toString());
-            stats.insert("workspaceId", obj.value("workspace").toObject().value("id").toInt());
+        p.start(bctl, {"-m"});
+        if (p.waitForFinished(300)) {
+            const QString out = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+            const QStringList cols = out.split(',');
+            if (cols.size() >= 4) {
+                QString pctStr = cols[3];
+                pctStr.remove('%');
+                bool ok = false;
+                const int pct = pctStr.toInt(&ok);
+                if (ok)
+                    stats.insert("brightnessPercent", pct);
+            }
         }
     }
+
+    // Active Hyprland window, workspaces, open windows, and monitors.
+    if (const QString hyprctl = QStandardPaths::findExecutable("hyprctl"); !hyprctl.isEmpty()) {
+        int activeWs = 1;
+        {
+            QProcess p;
+            p.start(hyprctl, {"activewindow", "-j"});
+            if (p.waitForFinished(300)) {
+                const QJsonObject obj = QJsonDocument::fromJson(p.readAllStandardOutput()).object();
+                stats.insert("activeWindow", obj.value("title").toString());
+                stats.insert("activeClass", obj.value("class").toString());
+                activeWs = obj.value("workspace").toObject().value("id").toInt(1);
+                stats.insert("workspaceId", activeWs);
+            }
+        }
+        {
+            QProcess p;
+            p.start(hyprctl, {"activeworkspace", "-j"});
+            if (p.waitForFinished(250)) {
+                const QJsonObject obj = QJsonDocument::fromJson(p.readAllStandardOutput()).object();
+                if (obj.contains("id")) {
+                    activeWs = obj.value("id").toInt(activeWs);
+                    stats.insert("workspaceId", activeWs);
+                }
+            }
+        }
+        {
+            QProcess p;
+            p.start(hyprctl, {"workspaces", "-j"});
+            if (p.waitForFinished(300)) {
+                const QJsonArray arr = QJsonDocument::fromJson(p.readAllStandardOutput()).array();
+                QVariantList wsList;
+                for (const QJsonValue &v : arr) {
+                    const QJsonObject o = v.toObject();
+                    const int id = o.value("id").toInt();
+                    if (id <= 0)
+                        continue;
+                    wsList.append(QVariantMap{
+                        {"id", id},
+                        {"name", o.value("name").toString()},
+                        {"windows", o.value("windows").toInt()},
+                        {"active", id == activeWs},
+                    });
+                }
+                std::sort(wsList.begin(), wsList.end(), [](const QVariant &a, const QVariant &b) {
+                    return a.toMap().value("id").toInt() < b.toMap().value("id").toInt();
+                });
+                stats.insert("workspaces", wsList);
+            }
+        }
+        {
+            QProcess p;
+            p.start(hyprctl, {"clients", "-j"});
+            if (p.waitForFinished(300)) {
+                const QJsonArray arr = QJsonDocument::fromJson(p.readAllStandardOutput()).array();
+                QVariantList winList;
+                for (const QJsonValue &v : arr) {
+                    const QJsonObject o = v.toObject();
+                    const QString addr = o.value("address").toString();
+                    const QString title = o.value("title").toString();
+                    if (addr.isEmpty() || title.isEmpty())
+                        continue;
+                    winList.append(QVariantMap{
+                        {"address", addr},
+                        {"title", title},
+                        {"appClass", o.value("class").toString()},
+                        {"workspaceId", o.value("workspace").toObject().value("id").toInt()},
+                    });
+                    if (winList.size() >= 25)
+                        break;
+                }
+                stats.insert("windows", winList);
+            }
+        }
+        stats.insert("monitors", listMonitors());
+    }
+
+    // Active MPRIS media state.
+    stats.insert("media", readMediaState());
+
+    // Omarchy state indicators.
+    const QString stayAwakeFlag = QDir::homePath() + "/.local/state/omarchy/indicators/stay-awake";
+    stats.insert("stayAwake", QFileInfo::exists(stayAwakeFlag));
+    stats.insert("liveScreenStreaming", liveScreenStreaming());
+    stats.insert("omarchyAvailable", omarchyAvailable());
+    stats.insert("grimAvailable", grimAvailable());
 
     return stats;
 }
@@ -291,37 +507,114 @@ void DesktopBridge::setBrightness(int percent) {
 }
 
 void DesktopBridge::mediaAction(const QString &action) {
-    QString method;
-    if (action == QLatin1String("play_pause"))
-        method = QStringLiteral("PlayPause");
-    else if (action == QLatin1String("next"))
-        method = QStringLiteral("Next");
-    else if (action == QLatin1String("previous"))
-        method = QStringLiteral("Previous");
-    else if (action == QLatin1String("stop"))
-        method = QStringLiteral("Stop");
-    else
-        return;
-
     QDBusConnection bus = QDBusConnection::sessionBus();
-    const QStringList services = bus.interface()->registeredServiceNames().value();
-    for (const QString &svc : services) {
-        if (svc.startsWith("org.mpris.MediaPlayer2.")) {
+    const QString svc = pickPrimaryMprisService(bus);
+
+    if (!svc.isEmpty()) {
+        if (action == QLatin1String("seek_forward") || action == QLatin1String("seek_backward")) {
+            const qint64 offsetUs = (action == QLatin1String("seek_forward")) ? 10000000LL : -10000000LL;
+            QDBusMessage msg = QDBusMessage::createMethodCall(
+                svc, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Seek");
+            msg << offsetUs;
+            bus.asyncCall(msg);
+            readMediaState();
+            return;
+        }
+
+        QString method;
+        if (action == QLatin1String("play_pause"))
+            method = QStringLiteral("PlayPause");
+        else if (action == QLatin1String("play"))
+            method = QStringLiteral("Play");
+        else if (action == QLatin1String("pause"))
+            method = QStringLiteral("Pause");
+        else if (action == QLatin1String("next"))
+            method = QStringLiteral("Next");
+        else if (action == QLatin1String("previous"))
+            method = QStringLiteral("Previous");
+        else if (action == QLatin1String("stop"))
+            method = QStringLiteral("Stop");
+
+        if (!method.isEmpty()) {
             QDBusMessage msg = QDBusMessage::createMethodCall(
                 svc, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", method);
-            bus.asyncCall(msg);
+            bus.call(msg, QDBus::Block, 250);
+            readMediaState();
+            return;
         }
+    }
+
+    // Fallback to playerctl if installed.
+    if (const QString pctl = QStandardPaths::findExecutable("playerctl"); !pctl.isEmpty()) {
+        if (action == QLatin1String("play_pause"))
+            QProcess::startDetached(pctl, {"play-pause"});
+        else if (action == QLatin1String("next"))
+            QProcess::startDetached(pctl, {"next"});
+        else if (action == QLatin1String("previous"))
+            QProcess::startDetached(pctl, {"previous"});
+        else if (action == QLatin1String("stop"))
+            QProcess::startDetached(pctl, {"stop"});
+        else if (action == QLatin1String("seek_forward"))
+            QProcess::startDetached(pctl, {"position", "10+"});
+        else if (action == QLatin1String("seek_backward"))
+            QProcess::startDetached(pctl, {"position", "10-"});
     }
 }
 
 void DesktopBridge::switchWorkspace(int workspaceId) {
     const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
-    if (hyprctl.isEmpty() || workspaceId < 1 || workspaceId > 20)
+    if (hyprctl.isEmpty() || workspaceId < 1 || workspaceId > 99)
         return;
     QProcess::startDetached(hyprctl, {"dispatch", "workspace", QString::number(workspaceId)});
 }
 
+void DesktopBridge::focusWindow(const QString &address) {
+    const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
+    if (hyprctl.isEmpty() || address.trimmed().isEmpty())
+        return;
+    QProcess::startDetached(hyprctl, {"dispatch", "focuswindow", QStringLiteral("address:%1").arg(address.trimmed())});
+}
+
+void DesktopBridge::windowAction(const QString &action) {
+    const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
+    if (hyprctl.isEmpty())
+        return;
+    if (action == QLatin1String("fullscreen"))
+        QProcess::startDetached(hyprctl, {"dispatch", "fullscreen", "0"});
+    else if (action == QLatin1String("float"))
+        QProcess::startDetached(hyprctl, {"dispatch", "togglefloating"});
+    else if (action == QLatin1String("close"))
+        QProcess::startDetached(hyprctl, {"dispatch", "killactive"});
+}
+
+void DesktopBridge::quickToggle(const QString &toggleId) {
+    if (toggleId == QLatin1String("nightlight")) {
+        const QString bin = QStandardPaths::findExecutable("omarchy-toggle-nightlight");
+        if (!bin.isEmpty())
+            QProcess::startDetached(bin, {});
+    } else if (toggleId == QLatin1String("idle")) {
+        const QString bin = QStandardPaths::findExecutable("omarchy-toggle-idle");
+        if (!bin.isEmpty())
+            QProcess::startDetached(bin, {});
+    } else if (toggleId == QLatin1String("dnd")) {
+        const QString bin = QStandardPaths::findExecutable("omarchy-toggle-notification-silencing");
+        if (!bin.isEmpty())
+            QProcess::startDetached(bin, {});
+    } else if (toggleId == QLatin1String("lock")) {
+        lockScreen();
+    } else if (toggleId == QLatin1String("suspend")) {
+        const QString bin = QStandardPaths::findExecutable("systemctl");
+        if (!bin.isEmpty())
+            QProcess::startDetached(bin, {"suspend"});
+    }
+}
+
 void DesktopBridge::lockScreen() {
+    const QString omarchyLock = QStandardPaths::findExecutable("omarchy-system-lock");
+    if (!omarchyLock.isEmpty()) {
+        QProcess::startDetached(omarchyLock, {});
+        return;
+    }
     const QString hyprlock = QStandardPaths::findExecutable("hyprlock");
     if (!hyprlock.isEmpty()) {
         QProcess::startDetached(hyprlock, {});
@@ -333,8 +626,8 @@ void DesktopBridge::lockScreen() {
 }
 
 void DesktopBridge::captureScreenshot(std::function<void(bool, const QByteArray &, const QString &)> callback) {
-    const QString grim = QStandardPaths::findExecutable("grim");
-    if (grim.isEmpty()) {
+    refreshTools();
+    if (m_grimPath.isEmpty()) {
         callback(false, QByteArray(), QStringLiteral("grim is not installed"));
         return;
     }
@@ -349,7 +642,398 @@ void DesktopBridge::captureScreenshot(std::function<void(bool, const QByteArray 
                 else
                     callback(false, QByteArray(), err.isEmpty() ? QStringLiteral("Screenshot failed") : err);
             });
-    proc->start(grim, {"-t", "png", "-"});
+    proc->start(m_grimPath, {"-t", "png", "-"});
+}
+
+QVariantList DesktopBridge::listMonitors() const {
+    QVariantList out;
+    const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
+    if (hyprctl.isEmpty())
+        return out;
+    QProcess p;
+    p.start(hyprctl, {"monitors", "-j"});
+    if (!p.waitForFinished(300))
+        return out;
+    const QJsonArray arr = QJsonDocument::fromJson(p.readAllStandardOutput()).array();
+    for (const QJsonValue &v : arr) {
+        const QJsonObject o = v.toObject();
+        out.append(QVariantMap{
+            {"name", o.value("name").toString()},
+            {"width", o.value("width").toInt()},
+            {"height", o.value("height").toInt()},
+            {"x", o.value("x").toInt()},
+            {"y", o.value("y").toInt()},
+            {"scale", o.value("scale").toDouble(1.0)},
+            {"focused", o.value("focused").toBool()},
+        });
+    }
+    return out;
+}
+
+bool DesktopBridge::resolveMonitorExtent(const QString &monitor, double normX, double normY,
+                                         double *desktopNormX, double *desktopNormY) const {
+    const QVariantList mons = listMonitors();
+    if (mons.isEmpty()) {
+        *desktopNormX = qBound(0.0, normX, 1.0);
+        *desktopNormY = qBound(0.0, normY, 1.0);
+        return true;
+    }
+
+    int minX = 0;
+    int minY = 0;
+    int maxX = 0;
+    int maxY = 0;
+    bool boundsInit = false;
+    QVariantMap chosen;
+
+    for (const QVariant &v : mons) {
+        const QVariantMap m = v.toMap();
+        const int mx = m.value("x").toInt();
+        const int my = m.value("y").toInt();
+        const double sc = qMax(0.25, m.value("scale", 1.0).toDouble());
+        const int mw = qRound(m.value("width").toInt() / sc);
+        const int mh = qRound(m.value("height").toInt() / sc);
+
+        if (!boundsInit) {
+            minX = mx;
+            minY = my;
+            maxX = mx + mw;
+            maxY = my + mh;
+            boundsInit = true;
+        } else {
+            minX = qMin(minX, mx);
+            minY = qMin(minY, my);
+            maxX = qMax(maxX, mx + mw);
+            maxY = qMax(maxY, my + mh);
+        }
+
+        if (!monitor.isEmpty() && m.value("name").toString() == monitor)
+            chosen = m;
+        else if (monitor.isEmpty() && m.value("focused").toBool())
+            chosen = m;
+    }
+
+    const int totalW = qMax(1, maxX - minX);
+    const int totalH = qMax(1, maxY - minY);
+
+    if (!monitor.isEmpty() && !chosen.isEmpty()) {
+        const int mx = chosen.value("x").toInt();
+        const int my = chosen.value("y").toInt();
+        const double sc = qMax(0.25, chosen.value("scale", 1.0).toDouble());
+        const int mw = qRound(chosen.value("width").toInt() / sc);
+        const int mh = qRound(chosen.value("height").toInt() / sc);
+        const double px = mx + qBound(0.0, normX, 1.0) * mw;
+        const double py = my + qBound(0.0, normY, 1.0) * mh;
+        *desktopNormX = (px - minX) / totalW;
+        *desktopNormY = (py - minY) / totalH;
+    } else {
+        *desktopNormX = qBound(0.0, normX, 1.0);
+        *desktopNormY = qBound(0.0, normY, 1.0);
+    }
+    return true;
+}
+
+void DesktopBridge::startLiveScreen(const QString &monitor, double scale, int quality, int fps,
+                                    std::function<void(const QByteArray &, const QString &)> onFrame) {
+    refreshTools();
+    if (m_grimPath.isEmpty()) {
+        emit statusMessage(tr("grim is not installed for live screen streaming"), true);
+        return;
+    }
+    stopLiveScreen();
+
+    m_screenMonitor = monitor.trimmed();
+    m_screenScale = qBound(0.2, scale, 1.0);
+    m_screenQuality = qBound(25, quality, 90);
+    m_screenFrameCallback = std::move(onFrame);
+
+    const int clampedFps = qBound(2, fps, 18);
+    m_screenTimer.setInterval(1000 / clampedFps);
+    m_screenTimer.start();
+    emit liveScreenChanged();
+    captureNextScreenFrame();
+}
+
+void DesktopBridge::stopLiveScreen() {
+    const bool wasActive = m_screenTimer.isActive();
+    m_screenTimer.stop();
+    if (m_screenProc) {
+        m_screenProc->disconnect(this);
+        m_screenProc->kill();
+        m_screenProc->deleteLater();
+        m_screenProc = nullptr;
+    }
+    m_screenCaptureBusy = false;
+    m_screenFrameCallback = nullptr;
+    if (wasActive)
+        emit liveScreenChanged();
+}
+
+void DesktopBridge::captureNextScreenFrame() {
+    if (m_screenCaptureBusy || m_grimPath.isEmpty() || !m_screenFrameCallback)
+        return;
+
+    m_screenCaptureBusy = true;
+    QStringList args;
+    if (!m_screenMonitor.isEmpty())
+        args << "-o" << m_screenMonitor;
+    args << "-s" << QString::number(m_screenScale, 'f', 2)
+         << "-t" << "jpeg"
+         << "-q" << QString::number(m_screenQuality)
+         << "-";
+
+    auto *proc = new QProcess(this);
+    m_screenProc = proc;
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc](int code, QProcess::ExitStatus status) {
+                const QByteArray jpeg = proc->readAllStandardOutput();
+                if (m_screenProc == proc)
+                    m_screenProc = nullptr;
+                proc->deleteLater();
+                m_screenCaptureBusy = false;
+
+                if (status == QProcess::NormalExit && code == 0 && !jpeg.isEmpty() && m_screenFrameCallback)
+                    m_screenFrameCallback(jpeg, m_screenMonitor);
+            });
+    proc->start(m_grimPath, args);
+}
+
+QByteArray DesktopBridge::stripJsoncCommentsAndTrailingCommas(const QByteArray &raw) {
+    QByteArray noComments;
+    noComments.reserve(raw.size());
+    bool inString = false;
+    bool escaped = false;
+
+    for (int i = 0; i < raw.size(); ++i) {
+        const char ch = raw[i];
+        if (inString) {
+            noComments.append(ch);
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            inString = true;
+            noComments.append(ch);
+            continue;
+        }
+        if (ch == '/' && i + 1 < raw.size() && raw[i + 1] == '/') {
+            while (i < raw.size() && raw[i] != '\n')
+                ++i;
+            if (i < raw.size())
+                noComments.append('\n');
+            continue;
+        }
+        noComments.append(ch);
+    }
+
+    QByteArray out;
+    out.reserve(noComments.size());
+    inString = false;
+    escaped = false;
+    for (int i = 0; i < noComments.size(); ++i) {
+        const char ch = noComments[i];
+        if (inString) {
+            out.append(ch);
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            inString = true;
+            out.append(ch);
+            continue;
+        }
+        if (ch == ',') {
+            int j = i + 1;
+            while (j < noComments.size() && (noComments[j] == ' ' || noComments[j] == '\t'
+                                             || noComments[j] == '\r' || noComments[j] == '\n')) {
+                ++j;
+            }
+            if (j < noComments.size() && (noComments[j] == '}' || noComments[j] == ']'))
+                continue;
+        }
+        out.append(ch);
+    }
+    return out;
+}
+
+QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
+    QList<OmarchyMenuItem> items;
+    QHash<QString, int> indexById;
+
+    const QStringList paths = {
+        QStringLiteral("/usr/share/omarchy/default/omarchy/omarchy-menu.jsonc"),
+        QDir::homePath() + QStringLiteral("/.config/omarchy/extensions/omarchy-menu.jsonc"),
+    };
+
+    for (const QString &path : paths) {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly))
+            continue;
+        const QByteArray clean = stripJsoncCommentsAndTrailingCommas(f.readAll());
+        const QJsonDocument doc = QJsonDocument::fromJson(clean);
+        if (!doc.isObject())
+            continue;
+        QJsonObject rootObj = doc.object();
+        if (rootObj.value("items").isObject())
+            rootObj = rootObj.value("items").toObject();
+
+        for (auto it = rootObj.begin(); it != rootObj.end(); ++it) {
+            if (!it.value().isObject())
+                continue;
+            const QString id = it.key();
+            const QJsonObject obj = it.value().toObject();
+            OmarchyMenuItem entry;
+            entry.id = id;
+            if (obj.contains("parent")) {
+                entry.parent = obj.value("parent").toString();
+            } else if (id.contains('.')) {
+                entry.parent = id.left(id.lastIndexOf('.'));
+            } else {
+                entry.parent = QStringLiteral("root");
+            }
+            entry.label = obj.value("label").toString(id);
+            entry.description = obj.value("description").toString();
+            entry.action = obj.value("action").toString();
+            entry.icon = obj.value("icon").toString();
+            entry.checkedCmd = obj.value("checked").toString();
+            entry.kind = !entry.action.isEmpty() ? QStringLiteral("action") : QStringLiteral("menu");
+
+            if (indexById.contains(id)) {
+                entry.order = items[indexById.value(id)].order;
+                items[indexById.value(id)] = entry;
+            } else {
+                entry.order = static_cast<int>(items.size());
+                indexById.insert(id, items.size());
+                items.append(entry);
+            }
+        }
+    }
+
+    // Dynamically populate installed Omarchy themes under appearance.theme.
+    if (const QString themeListBin = QStandardPaths::findExecutable("omarchy-theme-list"); !themeListBin.isEmpty()) {
+        QProcess curProc;
+        curProc.start(QStandardPaths::findExecutable("omarchy-theme-current"), {});
+        QString currentTheme;
+        if (curProc.waitForFinished(250))
+            currentTheme = QString::fromUtf8(curProc.readAllStandardOutput()).trimmed();
+
+        QProcess listProc;
+        listProc.start(themeListBin, {});
+        if (listProc.waitForFinished(350)) {
+            const QStringList themes = QString::fromUtf8(listProc.readAllStandardOutput())
+                .split('\n', Qt::SkipEmptyParts);
+            for (const QString &t : themes) {
+                const QString name = t.trimmed();
+                if (name.isEmpty())
+                    continue;
+                QString slug = name.toLower();
+                slug.replace(' ', '-');
+                OmarchyMenuItem themeItem;
+                themeItem.id = QStringLiteral("appearance.theme.%1").arg(slug);
+                themeItem.parent = QStringLiteral("appearance.theme");
+                themeItem.kind = QStringLiteral("action");
+                themeItem.label = (name == currentTheme) ? QStringLiteral("%1 (Active)").arg(name) : name;
+                themeItem.description = QStringLiteral("Switch Omarchy desktop & phone theme");
+                QString escaped = name;
+                escaped.replace('\'', "'\\''");
+                themeItem.action = QStringLiteral("omarchy-theme-set '%1'").arg(escaped);
+                themeItem.order = static_cast<int>(items.size());
+                items.append(themeItem);
+            }
+        }
+    }
+
+    return items;
+}
+
+QVariantList DesktopBridge::omarchyMenuItems(const QString &parentId, const QString &searchQuery) {
+    const QList<OmarchyMenuItem> all = parseOmarchyMenu();
+    QSet<QString> hasChildrenSet;
+    for (const OmarchyMenuItem &it : all) {
+        if (!it.parent.isEmpty())
+            hasChildrenSet.insert(it.parent);
+    }
+
+    const QString query = searchQuery.trimmed().toLower();
+    const QString targetParent = parentId.isEmpty() ? QStringLiteral("root") : parentId;
+
+    QVariantList result;
+    for (const OmarchyMenuItem &it : all) {
+        const bool isSubmenu = hasChildrenSet.contains(it.id) || it.kind == QLatin1String("menu");
+        if (!query.isEmpty()) {
+            const bool matches = it.label.toLower().contains(query)
+                || it.description.toLower().contains(query)
+                || it.id.toLower().contains(query);
+            if (!matches)
+                continue;
+        } else if (it.parent != targetParent) {
+            continue;
+        }
+        // Skip empty submenus that rely on shell-only providers we don't list statically.
+        if (it.action.isEmpty() && !hasChildrenSet.contains(it.id))
+            continue;
+
+        result.append(QVariantMap{
+            {"id", it.id},
+            {"parent", it.parent},
+            {"kind", isSubmenu && it.action.isEmpty() ? QStringLiteral("menu") : it.kind},
+            {"hasChildren", hasChildrenSet.contains(it.id)},
+            {"label", it.label},
+            {"description", it.description},
+        });
+    }
+    return result;
+}
+
+bool DesktopBridge::execOmarchyMenuItem(const QString &itemId, QString *labelOut, QString *errorOut) {
+    const QList<OmarchyMenuItem> all = parseOmarchyMenu();
+    for (const OmarchyMenuItem &it : all) {
+        if (it.id == itemId) {
+            if (it.action.isEmpty()) {
+                if (errorOut)
+                    *errorOut = QStringLiteral("Menu item has no action");
+                return false;
+            }
+            if (!QProcess::startDetached("/bin/sh", {"-c", it.action})) {
+                if (errorOut)
+                    *errorOut = QStringLiteral("Failed to execute Omarchy action");
+                return false;
+            }
+            if (labelOut)
+                *labelOut = it.label;
+            emit statusMessage(tr("Omarchy Menu: %1").arg(it.label), false);
+            return true;
+        }
+    }
+    if (errorOut)
+        *errorOut = QStringLiteral("Unknown Omarchy menu item");
+    return false;
+}
+
+bool DesktopBridge::triggerOmarchyMenuOnLaptop(const QString &verb, const QString &route) {
+    refreshTools();
+    if (m_omarchyMenuPath.isEmpty())
+        return false;
+    const QString cleanVerb = (verb == QLatin1String("summon") || verb == QLatin1String("close"))
+        ? verb
+        : QStringLiteral("toggle");
+    const QString cleanRoute = route.trimmed().isEmpty() ? QStringLiteral("root") : route.trimmed();
+    QStringList args{cleanVerb};
+    if (cleanVerb != QLatin1String("close"))
+        args << cleanRoute;
+    return QProcess::startDetached(m_omarchyMenuPath, args);
 }
 
 void DesktopBridge::loadCustomCommands() {
@@ -511,7 +1195,7 @@ void DesktopBridge::installApkViaAdb(const QString &apkPath) {
         emit statusMessage(tr("APK not built yet: %1").arg(apkPath), true);
         return;
     }
-    runAdb({"install", "-r", apkPath}, tr("Installed Omarlexy on Samsung S25 via ADB"));
+    runAdb({"install", "-r", apkPath}, tr("Installed Omarlexy on connected Android device via ADB"));
 }
 
 void DesktopBridge::launchScrcpyScreen(bool turnScreenOff, bool stayAwake) {
@@ -521,18 +1205,16 @@ void DesktopBridge::launchScrcpyScreen(bool turnScreenOff, bool stayAwake) {
         return;
     }
     stopScrcpy();
-    QStringList args = {"--window-title", "Omarlexy · Samsung S25"};
+    QStringList args = {"--window-title", "Omarlexy · Phone Screen"};
     if (turnScreenOff)
         args << "--turn-screen-off";
     if (stayAwake)
         args << "--stay-awake";
+    m_scrcpyProcess = new QProcess(this);
     if (!m_adbPath.isEmpty()) {
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert("ADB", m_adbPath);
-        m_scrcpyProcess = new QProcess(this);
         m_scrcpyProcess->setProcessEnvironment(env);
-    } else {
-        m_scrcpyProcess = new QProcess(this);
     }
     connect(m_scrcpyProcess, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this, [this](int code, QProcess::ExitStatus) {
@@ -557,7 +1239,7 @@ void DesktopBridge::launchScrcpyCamera(const QString &facing) {
     QStringList args = {
         "--video-source=camera",
         QStringLiteral("--camera-facing=%1").arg(facing == QLatin1String("front") ? "front" : "back"),
-        "--window-title", "Omarlexy · S25 Camera"
+        "--window-title", "Omarlexy · Phone Camera"
     };
     m_scrcpyProcess = new QProcess(this);
     if (!m_adbPath.isEmpty()) {

@@ -23,6 +23,7 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
+        android:name=".OmarlexyApp"
         android:allowBackup="false"
         android:icon="@drawable/ic_omarlexy"
         android:label="@string/app_name"

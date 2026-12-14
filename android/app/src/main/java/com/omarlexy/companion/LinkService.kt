@@ -15,6 +15,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
@@ -36,17 +37,18 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.URL
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -76,8 +78,12 @@ class LinkService : Service() {
     }
 
     private val txExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
     private var socket: SSLSocket? = null
+    @Volatile
     private var outStream: DataOutputStream? = null
+    @Volatile
+    private var explicitConnectIssued = false
 
     private var clipboardManager: ClipboardManager? = null
     private var lastClipText = ""
@@ -158,13 +164,18 @@ class LinkService : Service() {
             this, callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED
         )
 
-        autoReconnectIfPaired()
+        Handler(mainLooper).postDelayed({
+            if (!explicitConnectIssued && !LinkState.connected.value) {
+                autoReconnectIfPaired()
+            }
+        }, 250)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCOVER -> discoverOnLan()
             ACTION_CONNECT -> {
+                explicitConnectIssued = true
                 val ip = intent.getStringExtra(EXTRA_IP).orEmpty()
                 val port = intent.getIntExtra(EXTRA_PORT, 45921)
                 val code = intent.getStringExtra(EXTRA_CODE).orEmpty()
@@ -232,6 +243,36 @@ class LinkService : Service() {
             prefs.edit().putString("device_id", id).apply()
         }
         return id
+    }
+
+    private fun friendlyDeviceName(): String {
+        val sysName = try {
+            Settings.Global.getString(contentResolver, "device_name")
+        } catch (_: Exception) {
+            null
+        }
+        return sysName?.takeIf { it.isNotBlank() } ?: (Build.MODEL ?: "Android Device")
+    }
+
+    fun fetchHttpInfo(urlString: String, onResult: (JSONObject?) -> Unit) {
+        Thread {
+            var res: JSONObject? = null
+            try {
+                val u = URL(urlString)
+                val infoUrl = URL(u.protocol, u.host, if (u.port > 0) u.port else 45922, "/api/info")
+                val conn = (infoUrl.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 3000
+                    readTimeout = 3000
+                }
+                if (conn.responseCode == 200) {
+                    val txt = conn.inputStream.bufferedReader().readText()
+                    res = JSONObject(txt)
+                }
+                conn.disconnect()
+            } catch (_: Exception) {
+            }
+            Handler(mainLooper).post { onResult(res) }
+        }.start()
     }
 
     fun discoverOnLan() {
@@ -332,9 +373,11 @@ class LinkService : Service() {
         expectedFingerprint: String = "",
         existingToken: String = ""
     ) {
+        explicitConnectIssued = true
         disconnect()
         LinkState.statusText.value = "Connecting to $ip:$port..."
         Thread {
+            var mySock: SSLSocket? = null
             try {
                 val trustMgr = object : X509TrustManager {
                     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
@@ -357,13 +400,14 @@ class LinkService : Service() {
                 sock.connect(InetSocketAddress(ip, port), 5000)
                 sock.startHandshake()
 
+                mySock = sock
                 socket = sock
                 outStream = DataOutputStream(sock.outputStream)
 
                 val req = JSONObject()
                     .put("type", "pair.request")
                     .put("deviceId", deviceId())
-                    .put("deviceName", Build.MODEL ?: "Samsung S25")
+                    .put("deviceName", friendlyDeviceName())
                     .put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
                 if (code.isNotEmpty()) req.put("code", code)
                 if (existingToken.isNotEmpty()) req.put("deviceToken", existingToken)
@@ -380,33 +424,42 @@ class LinkService : Service() {
                     handlePacket(ip, port, expectedFingerprint, obj)
                 }
             } catch (e: Exception) {
-                val msg = e.message ?: "error"
-                LinkState.statusText.value = if (msg.contains("timed out", true) || msg.contains("refused", true)) {
-                    "Cannot reach $ip:$port — check Omarlexy is open & laptop UFW ports 45920-45922 are allowed"
-                } else {
-                    "Disconnected: $msg"
+                if (socket === mySock || socket == null) {
+                    val msg = e.message ?: "error"
+                    LinkState.statusText.value = if (msg.contains("timed out", true) || msg.contains("refused", true)) {
+                        "Cannot reach $ip:$port — check Omarlexy is open & ports 45920-45922 are allowed"
+                    } else {
+                        "Disconnected: $msg"
+                    }
                 }
             } finally {
-                LinkState.connected.value = false
-                LinkState.unlocked.value = false
-                LinkState.authToken.value = ""
-                LinkState.ptyOpen.value = false
-                updateNotification("Disconnected")
+                if (socket === mySock || socket == null) {
+                    LinkState.connected.value = false
+                    LinkState.unlocked.value = false
+                    LinkState.authPending.value = false
+                    LinkState.authToken.value = ""
+                    LinkState.ptyOpen.value = false
+                    LinkState.liveScreenActive.value = false
+                    updateNotification("Disconnected")
+                }
             }
         }.start()
     }
 
     fun disconnect() {
-        try {
-            socket?.close()
-        } catch (_: Exception) {
-        }
+        val old = socket
         socket = null
         outStream = null
+        try {
+            old?.close()
+        } catch (_: Exception) {
+        }
         LinkState.connected.value = false
         LinkState.unlocked.value = false
+        LinkState.authPending.value = false
         LinkState.authToken.value = ""
         LinkState.ptyOpen.value = false
+        LinkState.liveScreenActive.value = false
     }
 
     @Synchronized
@@ -436,14 +489,31 @@ class LinkService : Service() {
 
     fun authenticateLaptop(password: String) {
         LinkState.authError.value = ""
+        LinkState.authPending.value = true
         sendPacket(JSONObject().put("type", "auth.login").put("password", password))
     }
 
     fun lockLaptopControl() {
         sendPacket(JSONObject().put("type", "auth.logout"))
         LinkState.unlocked.value = false
+        LinkState.authPending.value = false
         LinkState.authToken.value = ""
         LinkState.ptyOpen.value = false
+        LinkState.liveScreenActive.value = false
+    }
+
+    fun saveBitmapToDownloads(bmp: Bitmap, prefix: String = "OmarchyScreen"): String? {
+        return try {
+            val name = "${prefix}_${System.currentTimeMillis()}.png"
+            val (stream, desc) = PhoneHelpers.createDownloadOutputStream(this, name)
+            stream?.use { os ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, os)
+                os.flush()
+            }
+            desc
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun sendUriFiles(uris: List<Uri>) {
@@ -506,7 +576,11 @@ class LinkService : Service() {
                     disconnect()
                 }
             }
+            "theme.palette" -> {
+                LinkState.laptopTheme.value = obj
+            }
             "auth.result" -> {
+                LinkState.authPending.value = false
                 if (obj.optBoolean("ok")) {
                     LinkState.authToken.value = obj.optString("authToken")
                     LinkState.unlockedUser.value = obj.optString("user")
@@ -514,16 +588,19 @@ class LinkService : Service() {
                     LinkState.authError.value = ""
                     sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
                     sendPrivilegedPacket(JSONObject().put("type", "system.commands_req"))
+                    sendPrivilegedPacket(JSONObject().put("type", "omarchy.menu_list").put("parent", "root"))
                 } else {
                     LinkState.unlocked.value = false
                     LinkState.authToken.value = ""
-                    LinkState.authError.value = obj.optString("error", "Incorrect password")
+                    LinkState.authError.value = obj.optString("error", "Incorrect laptop password")
                 }
             }
             "auth.required", "auth.revoked" -> {
                 LinkState.unlocked.value = false
+                LinkState.authPending.value = false
                 LinkState.authToken.value = ""
                 LinkState.ptyOpen.value = false
+                LinkState.liveScreenActive.value = false
                 LinkState.authError.value = obj.optString("reason", "Locked")
             }
             "pty.opened" -> LinkState.ptyOpen.value = true
@@ -535,7 +612,62 @@ class LinkService : Service() {
                 val raw = Base64.decode(obj.optString("dataBase64"), Base64.DEFAULT)
                 LinkState.appendTerminal(String(raw, Charsets.UTF_8))
             }
-            "system.stats" -> LinkState.laptopStats.value = obj
+            "system.stats" -> {
+                LinkState.laptopStats.value = obj
+                obj.optJSONObject("media")?.let { LinkState.mediaState.value = it }
+                if (obj.has("midiAvailable")) {
+                    LinkState.midiAvailable.value = obj.optBoolean("midiAvailable", false)
+                }
+            }
+            "media.state" -> {
+                LinkState.mediaState.value = obj
+            }
+            "screen.status" -> {
+                LinkState.liveScreenActive.value = obj.optBoolean("active", false)
+                LinkState.liveScreenError.value = obj.optString("error", "")
+            }
+            "screen.frame" -> {
+                val b64 = obj.optString("jpegBase64")
+                if (b64.isNotEmpty()) {
+                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bmp != null) {
+                        LinkState.liveScreenBitmap.value = bmp
+                        LinkState.liveScreenActive.value = true
+                    }
+                }
+            }
+            "omarchy.menu_resp" -> {
+                if (obj.optBoolean("ok")) {
+                    LinkState.omarchyMenuError.value = ""
+                    LinkState.omarchyMenuParent.value = obj.optString("parent", "root")
+                    val arr = obj.optJSONArray("items") ?: JSONArray()
+                    val list = ArrayList<OmarchyMenuEntry>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val it = arr.getJSONObject(i)
+                        list.add(
+                            OmarchyMenuEntry(
+                                id = it.optString("id"),
+                                parent = it.optString("parent"),
+                                kind = it.optString("kind"),
+                                hasChildren = it.optBoolean("hasChildren", false),
+                                label = it.optString("label"),
+                                description = it.optString("description"),
+                            )
+                        )
+                    }
+                    LinkState.omarchyMenuItems.value = list
+                } else {
+                    LinkState.omarchyMenuError.value = obj.optString("error", "Menu unavailable")
+                }
+            }
+            "omarchy.menu_exec_resp" -> {
+                if (obj.optBoolean("ok")) {
+                    LinkState.omarchyMenuNotice.value = "Ran: ${obj.optString("label")}"
+                } else {
+                    LinkState.omarchyMenuNotice.value = obj.optString("error", "Failed")
+                }
+            }
             "system.commands" -> {
                 val arr = obj.optJSONArray("commands") ?: JSONArray()
                 val list = ArrayList<RemoteCommand>(arr.length())

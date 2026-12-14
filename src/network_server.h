@@ -7,6 +7,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QSslServer>
 #include <QSslSocket>
 #include <QString>
@@ -14,9 +15,11 @@
 #include <QTcpSocket>
 #include <QUdpSocket>
 #include <QVariantList>
+#include <QVariantMap>
 #include <memory>
 
 #include "desktop_bridge.h"
+#include "midi_bridge.h"
 #include "pam_auth.h"
 #include "pty_session.h"
 #include "tls_cert.h"
@@ -39,6 +42,7 @@ public:
                   PamAuth *pamAuth,
                   DesktopBridge *bridge,
                   WaylandInput *input,
+                  MidiBridge *midi = nullptr,
                   QObject *parent = nullptr);
     ~NetworkServer() override;
 
@@ -63,6 +67,12 @@ public:
     QString connectedDeviceModel() const;
     QString connectedDeviceIp() const;
     QVariantList pairedDevices() const { return m_pairedDevices; }
+
+    void setThemePalette(const QVariantMap &palette);
+    void setAllowLiveScreen(bool allow);
+    bool allowLiveScreen() const { return m_allowLiveScreen; }
+    void setAllowOmarchyMenu(bool allow);
+    bool allowOmarchyMenu() const { return m_allowOmarchyMenu; }
 
     void regeneratePairingCode();
     void disconnectPhone();
@@ -130,6 +140,22 @@ private:
         std::unique_ptr<QEventLoopLocker> locker;
     };
 
+    struct HttpRequestState {
+        QTcpSocket *socket = nullptr;
+        QByteArray buffer;
+        bool headersParsed = false;
+        QString method;
+        QString rawTarget;
+        QHash<QString, QString> headers;
+        qint64 contentLength = 0;
+        bool handlingUpload = false;
+        QString uploadFileName;
+        QString uploadTargetPath;
+        std::unique_ptr<QFile> uploadFile;
+        qint64 uploadWritten = 0;
+        bool handled = false;
+    };
+
     void loadPairedDevices();
     void savePairedDevices();
     bool isDeviceTokenValid(const QString &deviceId, const QString &token) const;
@@ -137,10 +163,19 @@ private:
                                  const QString &model, const QString &token);
 
     void sendJson(QSslSocket *socket, const QJsonObject &obj);
+    void sendThemePalette(QSslSocket *socket);
     void handlePacket(ClientState *client, const QJsonObject &obj);
     void handlePrivilegedPacket(ClientState *client, const QString &type, const QJsonObject &obj);
     void cleanupClientPtys(ClientState *client);
     void sendFileAsync(const QString &localPath, const QString &remoteDir);
+
+    void processHttpSocketData(HttpRequestState *state);
+    void dispatchHttpRequest(HttpRequestState *state, const QByteArray &body);
+    void streamApkResponse(QTcpSocket *sock, bool headOnly, const QString &rangeHeader);
+    void writeHttpResponse(QTcpSocket *sock, const QByteArray &status,
+                           const QByteArray &contentType, const QByteArray &body,
+                           const QByteArray &extraHeaders = {});
+    bool isWebTokenValid(const QString &token) const;
 
     static QString detectBestLanIp();
     static QString generatePairingCode();
@@ -150,6 +185,7 @@ private:
     PamAuth *m_pamAuth = nullptr;
     DesktopBridge *m_bridge = nullptr;
     WaylandInput *m_input = nullptr;
+    MidiBridge *m_midi = nullptr;
 
     TlsCert m_tlsCert;
     QUdpSocket m_udpSocket;
@@ -160,8 +196,12 @@ private:
     QString m_hostname;
     QString m_pairingCode;
     QVariantList m_pairedDevices;
+    QVariantMap m_themePalette;
+    bool m_allowLiveScreen = true;
+    bool m_allowOmarchyMenu = true;
 
     QHash<QSslSocket *, ClientState *> m_clients;
     ClientState *m_activeClient = nullptr;
     QHash<QString, IncomingTransfer *> m_incomingTransfers;
+    QSet<QString> m_webTokens;
 };
