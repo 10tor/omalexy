@@ -451,6 +451,11 @@ void NetworkServer::onClientDisconnected(QSslSocket *socket) {
         const bool wasActive = (m_activeClient == client);
         if (wasActive) {
             m_activeClient = nullptr;
+            m_phoneBattery = -1;
+            m_phoneCharging = false;
+            m_phoneWifi.clear();
+            m_callState.clear();
+            m_callCaller.clear();
             if (m_bridge) {
                 m_bridge->stopLiveScreen();
                 m_bridge->stopCallRing();
@@ -609,8 +614,11 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
     if (type == QLatin1String("telemetry")) {
         if (obj.contains("biometricEnrolled")) {
             client->biometricReady = obj.value("biometricEnrolled").toBool(false);
-            writePhoneUnlockStateFile();
         }
+        m_phoneBattery = obj.value("battery").toInt(-1);
+        m_phoneCharging = obj.value("charging").toBool(false);
+        m_phoneWifi = obj.value("wifi").toString();
+        writePhoneUnlockStateFile();
         emit phoneTelemetryUpdated(obj.toVariantMap());
         return;
     }
@@ -658,9 +666,15 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
     if (type == QLatin1String("call.event")) {
         const QVariantMap map = obj.toVariantMap();
         emit phoneCallEventReceived(map);
+        const QString state = obj.value("state").toString();
+        const QString caller = obj.value("displayName").toString(obj.value("number").toString());
+        m_callState = (state == QLatin1String("idle")) ? QString() : state;
+        if (state == QLatin1String("idle"))
+            m_callCaller.clear();
+        else if (!caller.isEmpty())
+            m_callCaller = caller;
+        writePhoneUnlockStateFile();
         if (m_bridge) {
-            const QString state = obj.value("state").toString();
-            const QString caller = obj.value("displayName").toString(obj.value("number").toString());
             if (state == QLatin1String("ringing")) {
                 m_bridge->startCallRing();
                 m_bridge->showIncomingCallNotification(caller, [this](const QString &action) {
@@ -679,6 +693,15 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         const QString msg = obj.value("message").toString();
         if (m_bridge && (action == QLatin1String("answer") || action == QLatin1String("decline") || action == QLatin1String("end")))
             m_bridge->stopCallRing();
+        if (ok) {
+            if (action == QLatin1String("answer"))
+                m_callState = QStringLiteral("offhook");
+            else if (action == QLatin1String("decline") || action == QLatin1String("end")) {
+                m_callState.clear();
+                m_callCaller.clear();
+            }
+            writePhoneUnlockStateFile();
+        }
         emit activityLogged(ok ? (msg.isEmpty() ? tr("Sent call action: %1").arg(action) : msg)
                                : (msg.isEmpty() ? tr("Call action failed: %1").arg(action) : msg),
                             !ok);
@@ -1139,6 +1162,19 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         resp.insert("type", "system.stats");
         resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
         sendJson(client->socket, resp);
+    } else if (type == QLatin1String("system.power")) {
+        m_bridge->powerAction(obj.value("action").toString());
+    } else if (type == QLatin1String("system.launch_app")) {
+        m_bridge->launchDesktopApp(obj.value("id").toString());
+    } else if (type == QLatin1String("clipboard.history_req")) {
+        const QStringList items = m_bridge->readClipboardHistory(12);
+        QJsonArray arr;
+        for (const QString &it : items)
+            arr.append(it);
+        sendJson(client->socket, QJsonObject{
+            {"type", "clipboard.history_resp"},
+            {"items", arr},
+        });
     } else if (type == QLatin1String("system.lock")) {
         m_bridge->lockScreen();
     } else if (type == QLatin1String("system.unlock_screen")) {
@@ -1338,6 +1374,11 @@ void NetworkServer::writePhoneUnlockStateFile() {
         {"biometricReady", ready},
         {"deviceName", devName},
         {"host", m_hostname},
+        {"phoneBattery", connected ? m_phoneBattery : -1},
+        {"phoneCharging", connected ? m_phoneCharging : false},
+        {"phoneWifi", connected ? m_phoneWifi : QString()},
+        {"callState", connected ? m_callState : QString()},
+        {"callCaller", connected ? m_callCaller : QString()},
     };
     QSaveFile f(dirPath + QStringLiteral("/phone-unlock.json"));
     if (f.open(QIODevice::WriteOnly)) {

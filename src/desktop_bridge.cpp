@@ -1250,6 +1250,65 @@ void DesktopBridge::quickToggle(const QString &toggleId) {
     }
 }
 
+void DesktopBridge::powerAction(const QString &action) {
+    if (action == QLatin1String("lock")) {
+        lockScreen();
+    } else if (action == QLatin1String("suspend")) {
+        if (const QString bin = cachedExecutable("systemctl"); !bin.isEmpty())
+            QProcess::startDetached(bin, {"suspend"});
+    } else if (action == QLatin1String("reboot")) {
+        if (const QString bin = cachedExecutable("systemctl"); !bin.isEmpty())
+            QProcess::startDetached(bin, {"reboot"});
+    } else if (action == QLatin1String("logout")) {
+        runHyprDispatch(QString(), {"exit"});
+    }
+}
+
+void DesktopBridge::launchDesktopApp(const QString &appId) {
+    const QString id = appId.trimmed().toLower();
+    const QString uwsm = cachedExecutable("uwsm-app");
+    const QString term = cachedExecutable("xdg-terminal-exec");
+    const QString xdgOpen = cachedExecutable("xdg-open");
+    auto spawn = [&](const QString &cmd, const QStringList &args) {
+        if (!uwsm.isEmpty())
+            QProcess::startDetached(uwsm, QStringList{"--", cmd} + args);
+        else
+            QProcess::startDetached(cmd, args);
+    };
+    if (id == QLatin1String("terminal") && !term.isEmpty()) {
+        spawn(term, {});
+    } else if (id == QLatin1String("browser") && !xdgOpen.isEmpty()) {
+        spawn(xdgOpen, {"https://"});
+    } else if (id == QLatin1String("files") && !xdgOpen.isEmpty()) {
+        spawn(xdgOpen, {QDir::homePath()});
+    } else if (id == QLatin1String("editor") && !term.isEmpty()) {
+        spawn(term, {"-e", "nvim"});
+    }
+}
+
+QStringList DesktopBridge::readClipboardHistory(int maxItems) const {
+    QStringList out;
+    QFile f(QDir::homePath() + QStringLiteral("/.local/state/omarchy/clipboard-history.json"));
+    if (!f.open(QIODevice::ReadOnly))
+        return out;
+    const QJsonArray arr = QJsonDocument::fromJson(f.readAll()).array();
+    QSet<QString> seen;
+    for (const QJsonValue &v : arr) {
+        const QJsonObject o = v.toObject();
+        if (o.value("type").toString() != QLatin1String("text"))
+            continue;
+        const QString text = o.value("text").toString();
+        const QString trimmed = text.trimmed();
+        if (trimmed.isEmpty() || seen.contains(trimmed))
+            continue;
+        seen.insert(trimmed);
+        out.append(text.left(512));
+        if (out.size() >= maxItems)
+            break;
+    }
+    return out;
+}
+
 void DesktopBridge::lockScreen() {
     const QString omarchyLock = QStandardPaths::findExecutable("omarchy-system-lock");
     if (!omarchyLock.isEmpty()) {

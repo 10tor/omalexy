@@ -79,11 +79,13 @@ class LinkService : Service() {
 
         const val ACTION_CONNECT = "com.omarlexy.companion.CONNECT"
         const val ACTION_DISCOVER = "com.omarlexy.companion.DISCOVER"
+        const val ACTION_WIDGET_CMD = "com.omarlexy.companion.WIDGET_CMD"
         const val EXTRA_IP = "ip"
         const val EXTRA_PORT = "port"
         const val EXTRA_CODE = "code"
         const val EXTRA_FP = "fp"
         const val EXTRA_TRIGGER_BIO = "trigger_bio_unlock"
+        const val EXTRA_WIDGET_CMD = "widget_cmd"
     }
 
     private val txExecutor = Executors.newSingleThreadExecutor()
@@ -195,6 +197,7 @@ class LinkService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCOVER -> discoverOnLan()
+            ACTION_WIDGET_CMD -> handleWidgetCommand(intent.getStringExtra(EXTRA_WIDGET_CMD).orEmpty())
             ACTION_CONNECT -> {
                 explicitConnectIssued = true
                 val ip = intent.getStringExtra(EXTRA_IP).orEmpty()
@@ -737,6 +740,34 @@ class LinkService : Service() {
         LinkState.authToken.value = ""
         LinkState.ptyOpen.value = false
         LinkState.liveScreenActive.value = false
+        OmarlexyWidgetUpdater.refreshAll(this)
+    }
+
+    private fun handleWidgetCommand(cmd: String) {
+        if (!LinkState.connected.value) {
+            triggerReconnectNow()
+            return
+        }
+        if (LinkState.authToken.value.isEmpty()) {
+            startActivity(
+                Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                }
+            )
+            return
+        }
+        when (cmd) {
+            "media_prev" -> sendPrivilegedPacket(JSONObject().put("type", "system.media").put("action", "previous"))
+            "media_play" -> sendPrivilegedPacket(JSONObject().put("type", "system.media").put("action", "play_pause"))
+            "media_next" -> sendPrivilegedPacket(JSONObject().put("type", "system.media").put("action", "next"))
+            "mute" -> sendPrivilegedPacket(JSONObject().put("type", "system.volume").put("muteToggle", true))
+            "lock" -> {
+                sendPrivilegedPacket(JSONObject().put("type", "system.lock"))
+                mainHandler.postDelayed({
+                    sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
+                }, 450)
+            }
+        }
     }
 
     @Synchronized
@@ -790,6 +821,7 @@ class LinkService : Service() {
         LinkState.authToken.value = ""
         LinkState.ptyOpen.value = false
         LinkState.liveScreenActive.value = false
+        OmarlexyWidgetUpdater.refreshAll(this)
     }
 
     fun saveBitmapToDownloads(bmp: Bitmap, prefix: String = "OmarchyScreen"): String? {
@@ -862,6 +894,7 @@ class LinkService : Service() {
                         PhoneHelpers.readTelemetry(this)
                             .put("biometricEnrolled", isBiometricEnrolledForHost(host, fingerprint))
                     )
+                    OmarlexyWidgetUpdater.refreshAll(this)
                 } else {
                     clearSavedTokenFor(ip, fingerprint)
                     LinkState.statusText.value = obj.optString("error", "Pairing failed — scan Pair QR once")
@@ -882,6 +915,7 @@ class LinkService : Service() {
                     sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
                     sendPrivilegedPacket(JSONObject().put("type", "system.commands_req"))
                     sendPrivilegedPacket(JSONObject().put("type", "omarchy.menu_list").put("parent", "root"))
+                    OmarlexyWidgetUpdater.refreshAll(this)
                 } else {
                     LinkState.unlocked.value = false
                     LinkState.authToken.value = ""
@@ -931,9 +965,20 @@ class LinkService : Service() {
                 if (obj.has("midiAvailable")) {
                     LinkState.midiAvailable.value = obj.optBoolean("midiAvailable", false)
                 }
+                OmarlexyWidgetUpdater.refreshAll(this)
             }
             "media.state" -> {
                 LinkState.mediaState.value = obj
+                OmarlexyWidgetUpdater.refreshAll(this)
+            }
+            "clipboard.history_resp" -> {
+                val arr = obj.optJSONArray("items") ?: JSONArray()
+                val out = ArrayList<String>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i)
+                    if (s.isNotBlank()) out.add(s)
+                }
+                LinkState.clipboardHistory.value = out
             }
             "screen.status" -> {
                 LinkState.liveScreenActive.value = obj.optBoolean("active", false)

@@ -1,4 +1,6 @@
 <resources>
     <string name="app_name">Omarlexy</string>
     <string name="notif_listener_name">Omarlexy Notification Bridge</string>
+    <string name="widget_unlock_desc">1-tap Fingerprint Unlock for your Omarchy laptop</string>
+    <string name="widget_media_desc">Laptop Now Playing controls, Mute, and Quick Lock</string>
 </resources>

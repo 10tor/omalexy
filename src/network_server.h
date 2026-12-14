@@ -208,4 +208,10 @@ private:
     ClientState *m_activeClient = nullptr;
     QHash<QString, IncomingTransfer *> m_incomingTransfers;
     QSet<QString> m_webTokens;
+
+    int m_phoneBattery = -1;
+    bool m_phoneCharging = false;
+    QString m_phoneWifi;
+    QString m_callState;
+    QString m_callCaller;
 };

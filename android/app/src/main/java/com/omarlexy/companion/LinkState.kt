@@ -71,6 +71,7 @@ object LinkState {
 
     val ringingAlarm = MutableStateFlow(false)
     val biometricUnlockPromptSeq = MutableStateFlow(0L)
+    val clipboardHistory = MutableStateFlow<List<String>>(emptyList())
 
     private val terminalBuilder = StringBuilder()
     private val omarchyTermBuilder = StringBuilder()

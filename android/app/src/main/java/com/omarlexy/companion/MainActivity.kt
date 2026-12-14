@@ -176,6 +176,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var screenshotView: ImageView
     private lateinit var saveShotBtn: MaterialButton
     private lateinit var customCmdsBox: LinearLayout
+    private lateinit var clipboardHistoryBox: LinearLayout
+    private lateinit var focusTimerText: TextView
+    private lateinit var focusStatusText: TextView
+    private lateinit var focusAutoDndCheck: CheckBox
+    private var focusRemainingSec = 25 * 60
+    private var focusRunning = false
+    private var focusModeLabel = "Focus"
     private lateinit var midiStatusText: TextView
     private lateinit var midiPanelBody: LinearLayout
     private var midiChannel = 0
@@ -214,6 +221,23 @@ class MainActivity : AppCompatActivity() {
             if (currentTab == 3 && LinkState.unlocked.value && LinkState.connected.value && mediaPlaying && !draggingMediaSeek) {
                 LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "media.state_req"))
                 statsRefreshHandler.postDelayed(this, 1000)
+            }
+        }
+    }
+    private val focusTickRunnable = object : Runnable {
+        override fun run() {
+            if (!focusRunning) return
+            if (focusRemainingSec > 0) {
+                focusRemainingSec--
+                updateFocusUi()
+                statsRefreshHandler.postDelayed(this, 1000)
+            } else {
+                focusRunning = false
+                updateFocusUi()
+                Toast.makeText(this@MainActivity, "$focusModeLabel complete!", Toast.LENGTH_LONG).show()
+                if (focusAutoDndCheck.isChecked && LinkState.laptopStats.value?.optBoolean("dnd", false) == true) {
+                    sendQuickToggle("dnd")
+                }
             }
         }
     }
@@ -390,6 +414,7 @@ class MainActivity : AppCompatActivity() {
         if (idx == 3 && LinkState.unlocked.value) {
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.stats_req"))
             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.commands_req"))
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "clipboard.history_req"))
             startStatsPolling()
         }
         if (idx == 4 && LinkState.unlocked.value && LinkState.omarchyMenuItems.value.isEmpty()) {
@@ -1135,6 +1160,11 @@ class MainActivity : AppCompatActivity() {
                         showPasswordPrompt(defaultUnlockScreen = true)
                     }
                 }
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.clipboardHistory.collectLatest { items ->
+                renderClipboardHistory(items)
             }
         }
     }
@@ -2568,6 +2598,80 @@ class MainActivity : AppCompatActivity() {
         midiCard.addView(midiPanelBody)
         col.addView(midiCard, cardParams())
 
+        // Focus / Pomodoro Timer Card
+        val focusCard = cardContainer()
+        focusCard.addView(accentLabel("Focus & Pomodoro Timer", 14f))
+        focusTimerText = primaryLabel("25:00", 26f, bold = true).apply { setPadding(0, dp(6), 0, dp(2)) }
+        focusStatusText = secondaryLabel("Ready · Optional auto-DND on laptop", 12f)
+        focusAutoDndCheck = CheckBox(this).apply {
+            text = "Sync laptop Do Not Disturb while focusing"
+            isChecked = true
+            textSize = 12f
+        }
+        focusCard.addView(focusTimerText)
+        focusCard.addView(focusStatusText)
+        focusCard.addView(focusAutoDndCheck)
+        val focusBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        focusBtnRow.addView(primaryButton("25m Focus") { startFocusTimer(25 * 60, "Focus") }, weightBtnParams(end = 4))
+        focusBtnRow.addView(tonalButton("5m Break") { startFocusTimer(5 * 60, "Break") }, weightBtnParams(start = 4, end = 4))
+        focusBtnRow.addView(tonalButton("Stop") { stopFocusTimer() }, weightBtnParams(start = 4))
+        focusCard.addView(focusBtnRow)
+        col.addView(focusCard, cardParams())
+
+        // Clipboard History Card
+        val clipHistCard = cardContainer()
+        val chHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        chHead.addView(accentLabel("Laptop Clipboard History", 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        chHead.addView(compactPillButton("Refresh") {
+            LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "clipboard.history_req"))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
+        clipHistCard.addView(chHead)
+        clipboardHistoryBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        clipHistCard.addView(clipboardHistoryBox)
+        col.addView(clipHistCard, cardParams())
+
+        // Quick App Launcher & Power Menu Card
+        val powerCard = cardContainer()
+        powerCard.addView(accentLabel("Quick Apps & Power Menu", 14f))
+        val appRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        listOf("terminal" to "Terminal", "browser" to "Browser", "files" to "Files", "editor" to "Editor")
+            .forEachIndexed { idx, (id, label) ->
+                appRow.addView(tonalButton(label) {
+                    LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.launch_app").put("id", id))
+                    Toast.makeText(this, "Launching $label...", Toast.LENGTH_SHORT).show()
+                }, weightBtnParams(start = if (idx > 0) 3 else 0, end = if (idx < 3) 3 else 0))
+            }
+        powerCard.addView(appRow)
+
+        val pwrRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        pwrRow.addView(tonalButton("Suspend") {
+            confirmPowerAction("suspend", "Suspend Laptop", "Put your laptop to sleep?")
+        }, weightBtnParams(end = 4))
+        pwrRow.addView(dangerButton("Reboot") {
+            confirmPowerAction("reboot", "Reboot Laptop", "Restart your laptop right now?")
+        }, weightBtnParams(start = 4, end = 4))
+        pwrRow.addView(dangerButton("Logout") {
+            confirmPowerAction("logout", "Log Out Hyprland", "Exit the active desktop session?")
+        }, weightBtnParams(start = 4))
+        powerCard.addView(pwrRow)
+        col.addView(powerCard, cardParams())
+
         // Custom Commands Card
         val cmdCard = cardContainer()
         cmdCard.addView(accentLabel("Custom Laptop Commands", 14f))
@@ -2582,6 +2686,105 @@ class MainActivity : AppCompatActivity() {
         frame.addView(gate)
         frame.addView(remoteScroll)
         return frame
+    }
+
+    private fun startFocusTimer(seconds: Int, label: String) {
+        statsRefreshHandler.removeCallbacks(focusTickRunnable)
+        focusRemainingSec = seconds
+        focusModeLabel = label
+        focusRunning = true
+        updateFocusUi()
+        if (label == "Focus" && focusAutoDndCheck.isChecked && LinkState.laptopStats.value?.optBoolean("dnd", false) != true) {
+            sendQuickToggle("dnd")
+        }
+        statsRefreshHandler.postDelayed(focusTickRunnable, 1000)
+    }
+
+    private fun stopFocusTimer() {
+        statsRefreshHandler.removeCallbacks(focusTickRunnable)
+        focusRunning = false
+        focusRemainingSec = 25 * 60
+        focusModeLabel = "Focus"
+        updateFocusUi()
+    }
+
+    private fun updateFocusUi() {
+        if (!::focusTimerText.isInitialized) return
+        val m = focusRemainingSec / 60
+        val s = focusRemainingSec % 60
+        focusTimerText.text = String.format("%02d:%02d", m, s)
+        focusStatusText.text = if (focusRunning) "$focusModeLabel running..." else "Ready · Optional auto-DND on laptop"
+    }
+
+    private fun renderClipboardHistory(items: List<String>) {
+        if (!::clipboardHistoryBox.isInitialized) return
+        clipboardHistoryBox.removeAllViews()
+        if (items.isEmpty()) {
+            clipboardHistoryBox.addView(secondaryLabel("Tap Refresh to load recent laptop clipboard items.", 12f))
+            return
+        }
+        val p = palette
+        for (entry in items.take(8)) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = ThemeEngine.cardDrawable(p.surfaceHigh, p.outline, dp(10).toFloat())
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+            }
+            val tv = TextView(this).apply {
+                text = entry.replace("\n", " ").trim()
+                textSize = 12f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(p.textPrimary)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val copyBtn = TextView(this).apply {
+                text = "Copy"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(p.accent)
+                background = ThemeEngine.pillDrawable(p.accentSoft, Color.TRANSPARENT, 0)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Omarlexy", entry))
+                    Toast.makeText(this@MainActivity, "Copied to phone clipboard", Toast.LENGTH_SHORT).show()
+                }
+            }
+            val pasteBtn = TextView(this).apply {
+                text = "Type"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(p.onAccent)
+                background = ThemeEngine.pillDrawable(p.accent, Color.TRANSPARENT, 0)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener {
+                    LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "input.text").put("text", entry))
+                    Toast.makeText(this@MainActivity, "Typed onto laptop", Toast.LENGTH_SHORT).show()
+                }
+            }
+            row.addView(tv)
+            row.addView(copyBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(6)
+                marginEnd = dp(6)
+            })
+            row.addView(pasteBtn)
+            clipboardHistoryBox.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            })
+        }
+    }
+
+    private fun confirmPowerAction(action: String, title: String, msg: String) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setMessage(msg)
+            .setPositiveButton(title) { _, _ ->
+                LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.power").put("action", action))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun renderWorkspacesAndWindows(stats: JSONObject) {

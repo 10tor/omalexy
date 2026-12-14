@@ -29,12 +29,22 @@ QString instanceServerName() {
 
 int main(int argc, char *argv[]) {
     bool daemonMode = false;
-    bool requestPhoneUnlock = false;
+    QString ipcAction;
     for (int i = 1; i < argc; ++i) {
         if (qstrcmp(argv[i], "--daemon") == 0)
             daemonMode = true;
         else if (qstrcmp(argv[i], "--request-phone-unlock") == 0)
-            requestPhoneUnlock = true;
+            ipcAction = QStringLiteral("request_phone_unlock");
+        else if (qstrcmp(argv[i], "--ring-phone") == 0)
+            ipcAction = QStringLiteral("ring_phone");
+        else if (qstrcmp(argv[i], "--send-clipboard") == 0)
+            ipcAction = QStringLiteral("send_clipboard");
+        else if (qstrcmp(argv[i], "--answer-call") == 0)
+            ipcAction = QStringLiteral("answer_call");
+        else if (qstrcmp(argv[i], "--decline-call") == 0)
+            ipcAction = QStringLiteral("decline_call");
+        else if (qstrcmp(argv[i], "--open-gui") == 0)
+            ipcAction = QStringLiteral("yield_or_raise");
     }
 
     QGuiApplication app(argc, argv);
@@ -43,11 +53,11 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName("omarlexy");
     app.setWindowIcon(QIcon::fromTheme("omarlexy", QIcon(":/omarlexy.svg")));
 
-    if (requestPhoneUnlock) {
+    if (!ipcAction.isEmpty() && ipcAction != QLatin1String("yield_or_raise")) {
         QLocalSocket reqSock;
         reqSock.connectToServer(instanceServerName());
         if (reqSock.waitForConnected(400)) {
-            reqSock.write("request_phone_unlock\n");
+            reqSock.write(ipcAction.toUtf8() + '\n');
             reqSock.flush();
             reqSock.waitForReadyRead(600);
             reqSock.disconnectFromServer();
@@ -131,6 +141,26 @@ int main(int argc, char *argv[]) {
                         if (cmd == "request_phone_unlock") {
                             const bool ok = backend.server()->requestPhoneBiometricUnlock();
                             conn->write(ok ? "sent\n" : "none\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd == "ring_phone") {
+                            backend.ringPhone(true);
+                            conn->write("ok\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd == "send_clipboard") {
+                            backend.sendClipboardNow();
+                            conn->write("ok\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd == "answer_call") {
+                            backend.respondToCall(QStringLiteral("answer"));
+                            conn->write("ok\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd == "decline_call") {
+                            backend.respondToCall(QStringLiteral("decline"));
+                            conn->write("ok\n");
                             conn->flush();
                             conn->disconnectFromServer();
                         } else if (cmd == "yield_or_raise") {

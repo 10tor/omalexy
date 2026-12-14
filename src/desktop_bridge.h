@@ -64,6 +64,9 @@ public:
     QString windowBusyReason(const QString &address) const;
     void windowAction(const QString &action);
     void quickToggle(const QString &toggleId);
+    void powerAction(const QString &action);
+    void launchDesktopApp(const QString &appId);
+    QStringList readClipboardHistory(int maxItems = 12) const;
     void lockScreen();
     bool isScreenLocked() const;
     void unlockScreenWithPassword(const QString &password);
