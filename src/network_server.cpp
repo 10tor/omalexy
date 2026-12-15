@@ -60,6 +60,7 @@ NetworkServer::NetworkServer(const Config &config,
                              DesktopBridge *bridge,
                              WaylandInput *input,
                              MidiBridge *midi,
+                             CallBridge *callBridge,
                              QObject *parent)
     : QObject(parent),
       m_config(config),
@@ -67,6 +68,7 @@ NetworkServer::NetworkServer(const Config &config,
       m_bridge(bridge),
       m_input(input),
       m_midi(midi),
+      m_callBridge(callBridge),
       m_localIp(detectBestLanIp()),
       m_hostname(QHostInfo::localHostName()),
       m_pairingCode(generatePairingCode()) {
@@ -99,6 +101,56 @@ NetworkServer::NetworkServer(const Config &config,
             QJsonObject pkt = QJsonObject::fromVariantMap(notif);
             pkt.insert("type", "laptop.notification");
             sendJson(m_activeClient->socket, pkt);
+        });
+    }
+    if (m_callBridge) {
+        connect(m_callBridge, &CallBridge::stateChanged, this, [this]() {
+            writePhoneUnlockStateFile();
+        });
+        connect(m_callBridge, &CallBridge::hfpCallUpdated, this, [this](const QString &state, const QString &caller) {
+            if (state == QLatin1String("incoming") || state == QLatin1String("waiting")) {
+                const bool wasRinging = (m_callState == QLatin1String("ringing"));
+                m_callState = QStringLiteral("ringing");
+                if (!caller.isEmpty() && (m_callCaller.isEmpty() || m_callCaller == tr("Unknown caller")))
+                    m_callCaller = caller;
+                writePhoneUnlockStateFile();
+                QVariantMap ev{{"state", QStringLiteral("ringing")}};
+                if (!m_callCaller.isEmpty())
+                    ev.insert(QStringLiteral("displayName"), m_callCaller);
+                emit phoneCallEventReceived(ev);
+                if (!wasRinging && m_bridge) {
+                    m_bridge->startCallRing();
+                    m_bridge->showIncomingCallNotification(m_callCaller, [this](const QString &action) {
+                        sendCallAction(action);
+                    });
+                }
+            } else if (state == QLatin1String("active") || state == QLatin1String("dialing") || state == QLatin1String("alerting")) {
+                m_callState = QStringLiteral("offhook");
+                if (m_callStartedAtMs == 0)
+                    m_callStartedAtMs = QDateTime::currentMSecsSinceEpoch();
+                if (!caller.isEmpty() && m_callCaller.isEmpty())
+                    m_callCaller = caller;
+                if (m_bridge) {
+                    m_bridge->stopCallRing();
+                    m_bridge->pauseMediaForCall();
+                }
+                writePhoneUnlockStateFile();
+                QVariantMap ev{{"state", QStringLiteral("offhook")}, {"callStartedAt", m_callStartedAtMs}};
+                if (!m_callCaller.isEmpty())
+                    ev.insert(QStringLiteral("displayName"), m_callCaller);
+                emit phoneCallEventReceived(ev);
+            } else if (state.isEmpty() && !m_callState.isEmpty() && !isPhoneConnected()) {
+                m_callState.clear();
+                m_callCaller.clear();
+                m_callMuted = false;
+                m_callStartedAtMs = 0;
+                if (m_bridge) {
+                    m_bridge->stopCallRing();
+                    m_bridge->resumeMediaAfterCall();
+                }
+                writePhoneUnlockStateFile();
+                emit phoneCallEventReceived(QVariantMap{{"state", QStringLiteral("idle")}});
+            }
         });
     }
     writePhoneUnlockStateFile();
@@ -456,10 +508,15 @@ void NetworkServer::onClientDisconnected(QSslSocket *socket) {
             m_phoneWifi.clear();
             m_callState.clear();
             m_callCaller.clear();
+            m_callMuted = false;
+            m_callStartedAtMs = 0;
             if (m_bridge) {
                 m_bridge->stopLiveScreen();
                 m_bridge->stopCallRing();
+                m_bridge->resumeMediaAfterCall();
             }
+            if (m_callBridge)
+                m_callBridge->stopCallAudioBridge();
             writePhoneUnlockStateFile();
         }
         const QString name = client->deviceName;
@@ -541,6 +598,7 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
             {"host", m_hostname},
             {"user", m_pamAuth ? m_pamAuth->username() : qEnvironmentVariable("USER")},
             {"laptopLocked", m_bridge ? m_bridge->isScreenLocked() : false},
+            {"btAddress", m_callBridge ? m_callBridge->bluetoothAdapterAddress() : QString()},
         });
         sendThemePalette(client->socket);
         writePhoneUnlockStateFile();
@@ -664,25 +722,51 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
     }
 
     if (type == QLatin1String("call.event")) {
-        const QVariantMap map = obj.toVariantMap();
-        emit phoneCallEventReceived(map);
         const QString state = obj.value("state").toString();
-        const QString caller = obj.value("displayName").toString(obj.value("number").toString());
-        m_callState = (state == QLatin1String("idle")) ? QString() : state;
-        if (state == QLatin1String("idle"))
+        QString caller = obj.value("displayName").toString(obj.value("number").toString()).trimmed();
+        if (caller.isEmpty() && m_callBridge && !m_callBridge->hfpCaller().isEmpty())
+            caller = m_callBridge->hfpCaller();
+        if (state == QLatin1String("idle")) {
+            m_callState.clear();
             m_callCaller.clear();
-        else if (!caller.isEmpty())
-            m_callCaller = caller;
+            m_callMuted = false;
+            m_callStartedAtMs = 0;
+        } else {
+            m_callState = state;
+            if (state == QLatin1String("offhook") && m_callStartedAtMs == 0)
+                m_callStartedAtMs = QDateTime::currentMSecsSinceEpoch();
+            if (!caller.isEmpty())
+                m_callCaller = caller;
+        }
+        if (obj.contains("muted"))
+            m_callMuted = obj.value("muted").toBool();
+        QVariantMap map = obj.toVariantMap();
+        if (m_callStartedAtMs > 0)
+            map.insert("callStartedAt", m_callStartedAtMs);
+        if (!m_callCaller.isEmpty() && map.value("displayName").toString().isEmpty())
+            map.insert("displayName", m_callCaller);
+        emit phoneCallEventReceived(map);
         writePhoneUnlockStateFile();
         if (m_bridge) {
             if (state == QLatin1String("ringing")) {
+                m_bridge->pauseMediaForCall();
                 m_bridge->startCallRing();
-                m_bridge->showIncomingCallNotification(caller, [this](const QString &action) {
+                m_bridge->showIncomingCallNotification(m_callCaller, [this](const QString &action) {
                     sendCallAction(action);
                 });
+            } else if (state == QLatin1String("offhook")) {
+                m_bridge->pauseMediaForCall();
+                m_bridge->stopCallRing();
             } else {
                 m_bridge->stopCallRing();
+                m_bridge->resumeMediaAfterCall();
             }
+        }
+        if (m_callBridge) {
+            if (state == QLatin1String("offhook"))
+                m_callBridge->ensureAudioBridgeForActiveCall();
+            else if (state == QLatin1String("idle"))
+                m_callBridge->stopCallAudioBridge();
         }
         return;
     }
@@ -694,20 +778,38 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         if (m_bridge && (action == QLatin1String("answer") || action == QLatin1String("decline") || action == QLatin1String("end")))
             m_bridge->stopCallRing();
         if (ok) {
-            if (action == QLatin1String("answer"))
+            if (action == QLatin1String("answer") || action == QLatin1String("dial")) {
                 m_callState = QStringLiteral("offhook");
-            else if (action == QLatin1String("decline") || action == QLatin1String("end")) {
+                if (m_callStartedAtMs == 0)
+                    m_callStartedAtMs = QDateTime::currentMSecsSinceEpoch();
+                if (m_bridge)
+                    m_bridge->pauseMediaForCall();
+                if (m_callBridge)
+                    m_callBridge->ensureAudioBridgeForActiveCall();
+            } else if (action == QLatin1String("decline") || action == QLatin1String("end")) {
                 m_callState.clear();
                 m_callCaller.clear();
+                m_callMuted = false;
+                m_callStartedAtMs = 0;
+                if (m_bridge)
+                    m_bridge->resumeMediaAfterCall();
+                if (m_callBridge)
+                    m_callBridge->stopCallAudioBridge();
             }
+            if (obj.contains("muted"))
+                m_callMuted = obj.value("muted").toBool();
             writePhoneUnlockStateFile();
+        } else if (m_bridge && !msg.isEmpty()) {
+            m_bridge->showDesktopNotification(QStringLiteral("Phone Call"), tr("Unable to %1 call").arg(action), msg);
         }
         emit activityLogged(ok ? (msg.isEmpty() ? tr("Sent call action: %1").arg(action) : msg)
                                : (msg.isEmpty() ? tr("Call action failed: %1").arg(action) : msg),
                             !ok);
         QVariantMap map = obj.toVariantMap();
+        if (m_callStartedAtMs > 0)
+            map.insert("callStartedAt", m_callStartedAtMs);
         if (ok && !map.contains("state")) {
-            if (action == QLatin1String("answer"))
+            if (action == QLatin1String("answer") || action == QLatin1String("dial"))
                 map.insert("state", QStringLiteral("offhook"));
             else if (action == QLatin1String("decline") || action == QLatin1String("end"))
                 map.insert("state", QStringLiteral("idle"));
@@ -732,6 +834,13 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
     if (type == QLatin1String("sms.messages_resp")) {
         emit phoneSmsMessagesReceived(obj.value("threadId").toString(),
                                       obj.value("messages").toArray().toVariantList());
+        return;
+    }
+
+    if (type == QLatin1String("contacts.list_resp")) {
+        m_cachedContacts = obj.value("contacts").toArray().toVariantList();
+        writePhoneUnlockStateFile();
+        emit phoneContactsReceived(m_cachedContacts);
         return;
     }
 
@@ -1344,7 +1453,134 @@ void NetworkServer::sendCallAction(const QString &action) {
         return;
     if (m_bridge && (act == QLatin1String("answer") || act == QLatin1String("decline") || act == QLatin1String("end")))
         m_bridge->stopCallRing();
+
+    if (act == QLatin1String("answer")) {
+        if (m_callBridge && m_callBridge->answerHfpCall()) {
+            m_callState = QStringLiteral("offhook");
+            if (m_callStartedAtMs == 0)
+                m_callStartedAtMs = QDateTime::currentMSecsSinceEpoch();
+            if (m_bridge)
+                m_bridge->pauseMediaForCall();
+            writePhoneUnlockStateFile();
+            emit phoneCallEventReceived(QVariantMap{{"state", QStringLiteral("offhook")}, {"callStartedAt", m_callStartedAtMs}});
+            emit activityLogged(tr("Answered call on laptop (Bluetooth HFP)"), false);
+            if (isPhoneConnected())
+                sendJsonToActive(QJsonObject{{"type", "call.action"}, {"action", act}});
+            return;
+        }
+    } else if (act == QLatin1String("decline") || act == QLatin1String("end")) {
+        bool endedViaHfp = false;
+        if (m_callBridge) {
+            m_callBridge->stopCallAudioBridge();
+            endedViaHfp = m_callBridge->hangupHfpCall();
+        }
+        if (endedViaHfp && !isPhoneConnected()) {
+            m_callState.clear();
+            m_callCaller.clear();
+            m_callMuted = false;
+            m_callStartedAtMs = 0;
+            if (m_bridge)
+                m_bridge->resumeMediaAfterCall();
+            writePhoneUnlockStateFile();
+            emit phoneCallEventReceived(QVariantMap{{"state", QStringLiteral("idle")}});
+            emit activityLogged(tr("Ended call on laptop"), false);
+            return;
+        }
+    } else if (act == QLatin1String("mute")) {
+        if (m_callBridge && m_callBridge->callAudioActive()) {
+            const bool muted = m_callBridge->toggleLaptopMicMute();
+            m_callMuted = muted;
+            writePhoneUnlockStateFile();
+            emit phoneCallEventReceived(QVariantMap{{"muted", muted}});
+            emit activityLogged(muted ? tr("Laptop call mic muted") : tr("Laptop call mic unmuted"), false);
+            return;
+        }
+    } else if (act == QLatin1String("to_phone") || act == QLatin1String("transfer_phone")) {
+        if (m_callBridge)
+            m_callBridge->transferCallToPhone();
+        writePhoneUnlockStateFile();
+        emit activityLogged(tr("Forwarded call audio to phone"), false);
+        sendJsonToActive(QJsonObject{{"type", "call.action"}, {"action", "to_phone"}});
+        return;
+    } else if (act == QLatin1String("to_laptop") || act == QLatin1String("transfer_laptop")) {
+        if (m_callBridge)
+            m_callBridge->transferCallToLaptop();
+        writePhoneUnlockStateFile();
+        emit activityLogged(tr("Forwarded call audio to laptop"), false);
+        sendJsonToActive(QJsonObject{{"type", "call.action"}, {"action", "to_laptop"}});
+        return;
+    }
+
     sendJsonToActive(QJsonObject{{"type", "call.action"}, {"action", act}});
+}
+
+void NetworkServer::dialNumber(const QString &number) {
+    QString clean;
+    for (const QChar c : number.trimmed()) {
+        if (c.isDigit() || c == QLatin1Char('+') || c == QLatin1Char('*') || c == QLatin1Char('#'))
+            clean.append(c);
+    }
+    if (clean.isEmpty()) {
+        emit activityLogged(tr("Enter a phone number to call"), true);
+        return;
+    }
+
+    QString display = clean;
+    for (const QVariant &v : std::as_const(m_cachedContacts)) {
+        const QVariantMap m = v.toMap();
+        if (m.value("number").toString() == number.trimmed() || m.value("number").toString() == clean) {
+            const QString n = m.value("name").toString();
+            if (!n.isEmpty()) {
+                display = n;
+                break;
+            }
+        }
+    }
+
+    for (int i = 0; i < m_recentCallers.size(); ++i) {
+        if (m_recentCallers[i].toMap().value("number").toString() == clean) {
+            m_recentCallers.removeAt(i);
+            break;
+        }
+    }
+    m_recentCallers.prepend(QVariantMap{{"name", display}, {"number", clean}});
+    while (m_recentCallers.size() > 5)
+        m_recentCallers.removeLast();
+
+    m_callCaller = display;
+    if (m_callBridge && m_callBridge->hfpConnected() && m_callBridge->dialHfpCall(clean)) {
+        m_callState = QStringLiteral("offhook");
+        m_callMuted = false;
+        m_callStartedAtMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_bridge)
+            m_bridge->pauseMediaForCall();
+        writePhoneUnlockStateFile();
+        emit phoneCallEventReceived(QVariantMap{
+            {"state", QStringLiteral("offhook")},
+            {"displayName", display},
+            {"callStartedAt", m_callStartedAtMs},
+        });
+        emit activityLogged(tr("Calling %1 on laptop (Bluetooth HFP)").arg(display), false);
+        return;
+    }
+    if (isPhoneConnected()) {
+        sendJsonToActive(QJsonObject{{"type", "call.dial"}, {"number", clean}});
+        emit activityLogged(tr("Calling %1...").arg(display), false);
+        return;
+    }
+    emit activityLogged(tr("Connect a device before making calls"), true);
+}
+
+void NetworkServer::requestContacts() {
+    sendJsonToActive(QJsonObject{{"type", "contacts.list"}});
+}
+
+void NetworkServer::sendBluetoothPairHint(const QString &adapterAddress, const QString &adapterName) {
+    sendJsonToActive(QJsonObject{
+        {"type", "bt.pair_hint"},
+        {"address", adapterAddress},
+        {"name", adapterName},
+    });
 }
 
 bool NetworkServer::requestPhoneBiometricUnlock() {
@@ -1365,9 +1601,31 @@ void NetworkServer::writePhoneUnlockStateFile() {
     QDir().mkpath(dirPath);
     const bool connected = m_activeClient != nullptr && m_activeClient->paired;
     const bool ready = connected && m_activeClient->biometricReady;
+    const bool hfpReady = m_callBridge && m_callBridge->hfpConnected();
+    const bool callAudio = m_callBridge && m_callBridge->callAudioActive();
     QString devName = connected ? m_activeClient->deviceName : QString();
     if (devName.isEmpty() && !m_pairedDevices.isEmpty())
         devName = m_pairedDevices.first().toMap().value("deviceName").toString();
+    if (devName.isEmpty() && m_callBridge)
+        devName = m_callBridge->hfpDeviceName();
+    QJsonArray quickContacts;
+    for (const QVariant &v : std::as_const(m_recentCallers))
+        quickContacts.append(QJsonObject::fromVariantMap(v.toMap()));
+    for (int i = 0; i < m_cachedContacts.size() && quickContacts.size() < 6; ++i) {
+        const QVariantMap cm = m_cachedContacts[i].toMap();
+        const QString num = cm.value("number").toString();
+        bool dup = false;
+        for (const QVariant &rv : std::as_const(m_recentCallers)) {
+            if (rv.toMap().value("number").toString() == num) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+            quickContacts.append(QJsonObject::fromVariantMap(cm));
+    }
+
+    const bool hasCall = (connected || hfpReady) && !m_callState.isEmpty();
     const QJsonObject obj{
         {"connected", connected},
         {"hasPairedPhone", !m_pairedDevices.isEmpty()},
@@ -1377,8 +1635,13 @@ void NetworkServer::writePhoneUnlockStateFile() {
         {"phoneBattery", connected ? m_phoneBattery : -1},
         {"phoneCharging", connected ? m_phoneCharging : false},
         {"phoneWifi", connected ? m_phoneWifi : QString()},
-        {"callState", connected ? m_callState : QString()},
-        {"callCaller", connected ? m_callCaller : QString()},
+        {"callState", hasCall ? m_callState : QString()},
+        {"callCaller", hasCall ? m_callCaller : QString()},
+        {"callMuted", hasCall ? m_callMuted : false},
+        {"callStartedAt", (hasCall && m_callState == QLatin1String("offhook") && m_callStartedAtMs > 0) ? m_callStartedAtMs : 0},
+        {"hfpConnected", hfpReady},
+        {"callAudioActive", callAudio},
+        {"quickContacts", quickContacts},
     };
     QSaveFile f(dirPath + QStringLiteral("/phone-unlock.json"));
     if (f.open(QIODevice::WriteOnly)) {

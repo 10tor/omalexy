@@ -1,6 +1,7 @@
 package com.omarlexy.companion
 
 import android.Manifest
+import android.animation.LayoutTransition
 import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.ClipboardManager
@@ -21,6 +22,8 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -95,6 +98,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var urlShareInput: EditText
     private lateinit var discoveredBox: LinearLayout
     private lateinit var stopAlarmBtn: MaterialButton
+    private lateinit var permCard: LinearLayout
+    private lateinit var callPermissionsStatusText: TextView
+    private lateinit var permNotifBtn: MaterialButton
+    private var permCallBtn: MaterialButton? = null
+    private lateinit var permBtBtn: MaterialButton
+    private var permStorageBtn: MaterialButton? = null
     private var forceShowPairing = false
 
     // Unlock gates
@@ -260,6 +269,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        updateCallPermissionsStatus()
         Toast.makeText(this, "Permissions updated", Toast.LENGTH_SHORT).show()
     }
 
@@ -360,6 +370,7 @@ class MainActivity : AppCompatActivity() {
         LinkService.instance?.triggerReconnectNow()
         updatePairingCardsVisibility()
         updateBioButtonsVisibility()
+        updateCallPermissionsStatus()
         if (currentTab == 3 && LinkState.unlocked.value) {
             startStatsPolling()
         }
@@ -400,7 +411,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun selectTab(idx: Int) {
         currentTab = idx
-        pages.forEachIndexed { i, v -> v.visibility = if (i == idx) View.VISIBLE else View.GONE }
+        pages.forEachIndexed { i, v ->
+            if (i == idx) {
+                v.visibility = View.VISIBLE
+                v.alpha = 0f
+                v.translationY = dp(8).toFloat()
+                v.animate().alpha(1f).translationY(0f).setDuration(170)
+                    .setInterpolator(DecelerateInterpolator()).start()
+            } else {
+                v.visibility = View.GONE
+            }
+        }
         updateNavHighlight()
 
         if (idx != 3) {
@@ -813,6 +834,11 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             LinkState.laptopLocked.collectLatest {
                 updateBioButtonsVisibility()
+            }
+        }
+        lifecycleScope.launch {
+            LinkState.laptopBtAddress.collectLatest {
+                updateCallPermissionsStatus()
             }
         }
         lifecycleScope.launch {
@@ -1269,6 +1295,10 @@ class MainActivity : AppCompatActivity() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(4), dp(8), dp(4), dp(16))
+            layoutTransition = LayoutTransition().apply {
+                enableTransitionType(LayoutTransition.CHANGING)
+                setDuration(180)
+            }
         }
 
         stopAlarmBtn = dangerButton("STOP FIND-MY-DEVICE ALARM") {
@@ -1407,18 +1437,46 @@ class MainActivity : AppCompatActivity() {
         shareCard.addView(urlRow)
         col.addView(shareCard, cardParams())
 
-        val permCard = cardContainer()
-        permCard.addView(accentLabel("Android Permissions", 14f))
-        permCard.addView(tonalButton("Enable Notification Sync") {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-        }, fullWidthBtnParams(top = 10))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            permCard.addView(tonalButton("Allow Call Answer & Control") {
-                permLauncher.launch(arrayOf(Manifest.permission.ANSWER_PHONE_CALLS, Manifest.permission.READ_PHONE_STATE))
-            }, fullWidthBtnParams(top = 8))
+        permCard = cardContainer()
+        permCard.addView(accentLabel("Permissions Needed", 14f))
+        callPermissionsStatusText = secondaryLabel("", 12f).apply {
+            setPadding(0, dp(4), 0, 0)
         }
+        permCard.addView(callPermissionsStatusText)
+        permNotifBtn = tonalButton("Enable Notification Sync (Messenger & App Calls)") {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+        permCard.addView(permNotifBtn, fullWidthBtnParams(top = 10))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            permCallBtn = tonalButton("Allow Call Answer & Caller ID") {
+                permLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ANSWER_PHONE_CALLS,
+                        Manifest.permission.CALL_PHONE,
+                        Manifest.permission.READ_PHONE_STATE,
+                        Manifest.permission.READ_CALL_LOG,
+                        Manifest.permission.READ_CONTACTS
+                    )
+                )
+            }
+            permCard.addView(permCallBtn, fullWidthBtnParams(top = 8))
+        }
+        permBtBtn = tonalButton("Pair Laptop Bluetooth Call Audio") {
+            if (!PhoneHelpers.hasBluetoothConnectPermission(this) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                permLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+            } else {
+                val addr = LinkState.laptopBtAddress.value
+                val (ok, msg) = if (addr.isNotBlank()) PhoneHelpers.startBluetoothBond(this, addr)
+                else Pair(false, "Open Bluetooth settings and pair with your laptop")
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                if (!ok) {
+                    startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                }
+            }
+        }
+        permCard.addView(permBtBtn, fullWidthBtnParams(top = 8))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            permCard.addView(tonalButton("Allow Full Phone Storage Browsing") {
+            permStorageBtn = tonalButton("Allow Full Phone Storage Browsing") {
                 if (!Environment.isExternalStorageManager()) {
                     startActivity(
                         Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
@@ -1426,9 +1484,11 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     Toast.makeText(this, "Storage permission already granted", Toast.LENGTH_SHORT).show()
                 }
-            }, fullWidthBtnParams(top = 8))
+            }
+            permCard.addView(permStorageBtn, fullWidthBtnParams(top = 8))
         }
         col.addView(permCard, cardParams())
+        updateCallPermissionsStatus()
 
         scroll.addView(col)
         return scroll
@@ -1443,6 +1503,10 @@ class MainActivity : AppCompatActivity() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(4), dp(8), dp(4), dp(16))
+            layoutTransition = LayoutTransition().apply {
+                enableTransitionType(LayoutTransition.CHANGING)
+                setDuration(180)
+            }
         }
 
         // Live Laptop Screen Card
@@ -2238,6 +2302,10 @@ class MainActivity : AppCompatActivity() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(4), dp(8), dp(4), dp(16))
+            layoutTransition = LayoutTransition().apply {
+                enableTransitionType(LayoutTransition.CHANGING)
+                setDuration(180)
+            }
         }
 
         // Telemetry Card
@@ -3372,15 +3440,57 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateCallPermissionsStatus() {
+        if (!::callPermissionsStatusText.isInitialized) return
+        val canAnswer = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+        val canCall = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        val hasPhoneState = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+        val hasCallLog = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
+        val hasContacts = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+        val phoneOk = canAnswer && canCall && hasPhoneState && hasCallLog && hasContacts
+
+        val notifOk = OmarlexyNotificationListener.isListenerConnected ||
+            Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+                ?.contains(packageName) == true
+
+        val btPermOk = PhoneHelpers.hasBluetoothConnectPermission(this)
+        val btAddr = LinkState.laptopBtAddress.value
+        val btReady = btPermOk && (btAddr.isBlank() || PhoneHelpers.isBluetoothBonded(this, btAddr))
+
+        val storageOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+
+        permNotifBtn.visibility = if (notifOk) View.GONE else View.VISIBLE
+        permCallBtn?.visibility = if (phoneOk) View.GONE else View.VISIBLE
+        permBtBtn.visibility = if (btReady) View.GONE else View.VISIBLE
+        permStorageBtn?.visibility = if (storageOk) View.GONE else View.VISIBLE
+
+        val allReady = notifOk && phoneOk && btReady && storageOk
+        permCard.visibility = if (allReady) View.GONE else View.VISIBLE
+
+        val missing = mutableListOf<String>()
+        if (!phoneOk) missing.add("Phone/Calls")
+        if (!notifOk) missing.add("Notification Sync")
+        if (!btReady) missing.add("Bluetooth Audio")
+        if (!storageOk) missing.add("Storage")
+        callPermissionsStatusText.text = if (missing.isEmpty()) "" else "Remaining: ${missing.joinToString(" · ")}"
+    }
+
     private fun requestMissingPermissions() {
         val needed = mutableListOf(
             Manifest.permission.CAMERA,
             Manifest.permission.READ_SMS,
             Manifest.permission.SEND_SMS,
-            Manifest.permission.READ_PHONE_STATE
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.CALL_PHONE
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             needed.add(Manifest.permission.ANSWER_PHONE_CALLS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -3428,6 +3538,7 @@ class MainActivity : AppCompatActivity() {
         themedEdits.add(this)
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun baseButton(title: String, minH: Int, role: BtnRole, onClick: () -> Unit) = MaterialButton(this).apply {
         text = title
         isAllCaps = false
@@ -3442,6 +3553,16 @@ class MainActivity : AppCompatActivity() {
         minHeight = dp(minH)
         minimumHeight = dp(minH)
         setPadding(dp(12), 0, dp(12), 0)
+        setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN ->
+                    v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(85).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(170)
+                        .setInterpolator(OvershootInterpolator(1.6f)).start()
+            }
+            false
+        }
         setOnClickListener { onClick() }
         themedButtons[this] = role
         if (::palette.isInitialized) styleButton(this, role)

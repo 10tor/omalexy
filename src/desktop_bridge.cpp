@@ -6,6 +6,7 @@
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
+#include <QDBusPendingCall>
 #include <QDBusReply>
 #include <QDBusVariant>
 #include <QDateTime>
@@ -148,6 +149,30 @@ QString pickPrimaryMprisService(QDBusConnection &bus, QVariantMap *bestStateOut 
     return bestSvc;
 }
 
+// Detach the finished slot and clear the member before waitForFinished(),
+// since waitForFinished() emits finished() synchronously on the same thread.
+void stopOwnedProcess(QProcess *&slot, QObject *receiver, bool gracefulTerminate, int waitMs) {
+    QProcess *proc = slot;
+    if (!proc)
+        return;
+    slot = nullptr;
+    proc->disconnect(receiver);
+    if (proc->state() != QProcess::NotRunning) {
+        if (gracefulTerminate) {
+            proc->terminate();
+            if (!proc->waitForFinished(waitMs)) {
+                proc->kill();
+                proc->waitForFinished(100);
+            }
+        } else {
+            proc->kill();
+            if (waitMs > 0)
+                proc->waitForFinished(waitMs);
+        }
+    }
+    proc->deleteLater();
+}
+
 } // namespace
 
 DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
@@ -183,6 +208,7 @@ DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
 }
 
 DesktopBridge::~DesktopBridge() {
+    closeIncomingCallNotification();
     stopCallRing();
     stopLiveScreen();
     stopScrcpy();
@@ -333,13 +359,59 @@ void DesktopBridge::showIncomingCallNotification(const QString &caller,
                                                  std::function<void(const QString &action)> onAction) {
     if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
         return;
+    const QString who = caller.trimmed().isEmpty() ? tr("Unknown caller") : caller.trimmed();
+
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (bus.isConnected()) {
+        if (!m_callNotifSignalsConnected) {
+            bus.connect(QStringLiteral("org.freedesktop.Notifications"),
+                        QStringLiteral("/org/freedesktop/Notifications"),
+                        QStringLiteral("org.freedesktop.Notifications"),
+                        QStringLiteral("ActionInvoked"),
+                        this, SLOT(onNotificationActionInvoked(quint32,QString)));
+            bus.connect(QStringLiteral("org.freedesktop.Notifications"),
+                        QStringLiteral("/org/freedesktop/Notifications"),
+                        QStringLiteral("org.freedesktop.Notifications"),
+                        QStringLiteral("NotificationClosed"),
+                        this, SLOT(onNotificationClosed(quint32,quint32)));
+            m_callNotifSignalsConnected = true;
+        }
+
+        m_callNotifCallback = std::move(onAction);
+
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.Notifications"),
+            QStringLiteral("/org/freedesktop/Notifications"),
+            QStringLiteral("org.freedesktop.Notifications"),
+            QStringLiteral("Notify"));
+        const QStringList actions = {
+            QStringLiteral("answer"), tr("Answer Call"),
+            QStringLiteral("decline"), tr("Decline"),
+        };
+        QVariantMap hints;
+        hints.insert(QStringLiteral("urgency"), QVariant::fromValue(static_cast<uchar>(2)));
+        hints.insert(QStringLiteral("category"), QStringLiteral("call.incoming"));
+        msg << QStringLiteral("Omarlexy · Phone Call")
+            << m_callNotifId
+            << QStringLiteral("phone-call")
+            << tr("Incoming Call")
+            << who
+            << actions
+            << hints
+            << 0;
+        const QDBusMessage reply = bus.call(msg, QDBus::Block, 300);
+        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+            m_callNotifId = reply.arguments().constFirst().toUInt();
+            return;
+        }
+    }
+
     const QString bin = QStandardPaths::findExecutable("notify-send");
     if (bin.isEmpty())
         return;
-    const QString who = caller.trimmed().isEmpty() ? tr("Unknown caller") : caller.trimmed();
     auto *proc = new QProcess(this);
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [proc, cb = std::move(onAction)](int, QProcess::ExitStatus) {
+            this, [proc, cb = m_callNotifCallback](int, QProcess::ExitStatus) {
                 const QString chosen = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
                 proc->deleteLater();
                 if ((chosen == QLatin1String("answer") || chosen == QLatin1String("decline")) && cb)
@@ -357,6 +429,36 @@ void DesktopBridge::showIncomingCallNotification(const QString &caller,
         proc->deleteLater();
 }
 
+void DesktopBridge::closeIncomingCallNotification() {
+    if (m_callNotifId == 0)
+        return;
+    const quint32 id = m_callNotifId;
+    m_callNotifId = 0;
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (bus.isConnected()) {
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.Notifications"),
+            QStringLiteral("/org/freedesktop/Notifications"),
+            QStringLiteral("org.freedesktop.Notifications"),
+            QStringLiteral("CloseNotification"));
+        msg << id;
+        bus.asyncCall(msg);
+    }
+}
+
+void DesktopBridge::onNotificationActionInvoked(quint32 id, const QString &actionKey) {
+    if (id != m_callNotifId || id == 0)
+        return;
+    m_callNotifId = 0;
+    if ((actionKey == QLatin1String("answer") || actionKey == QLatin1String("decline")) && m_callNotifCallback)
+        m_callNotifCallback(actionKey);
+}
+
+void DesktopBridge::onNotificationClosed(quint32 id, quint32) {
+    if (id == m_callNotifId)
+        m_callNotifId = 0;
+}
+
 QString DesktopBridge::ensureChimeWavPath() const {
     QDir dir(m_configDir);
     dir.mkpath(".");
@@ -372,11 +474,15 @@ QString DesktopBridge::ensureChimeWavPath() const {
 }
 
 void DesktopBridge::playRingChimeOnce() {
-    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+    const QString overridePlayer = qEnvironmentVariable("OMARLEXY_CALL_RING_PLAYER");
+    if (overridePlayer.isEmpty() && qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
         return;
-    const QString player = !QStandardPaths::findExecutable("pw-play").isEmpty()
-        ? QStandardPaths::findExecutable("pw-play")
-        : QStandardPaths::findExecutable("paplay");
+    QString player = overridePlayer;
+    if (player.isEmpty()) {
+        player = !QStandardPaths::findExecutable("pw-play").isEmpty()
+            ? QStandardPaths::findExecutable("pw-play")
+            : QStandardPaths::findExecutable("paplay");
+    }
     if (player.isEmpty())
         return;
     if (m_callRingProc && m_callRingProc->state() != QProcess::NotRunning)
@@ -399,7 +505,8 @@ void DesktopBridge::playRingChimeOnce() {
 }
 
 void DesktopBridge::startCallRing() {
-    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+    if (qEnvironmentVariableIsEmpty("OMARLEXY_CALL_RING_PLAYER")
+        && qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
         return;
     if (!m_callRingTimer.isActive()) {
         m_callRingTimer.start();
@@ -409,14 +516,45 @@ void DesktopBridge::startCallRing() {
 
 void DesktopBridge::stopCallRing() {
     m_callRingTimer.stop();
-    if (m_callRingProc) {
-        if (m_callRingProc->state() != QProcess::NotRunning) {
-            m_callRingProc->kill();
-            m_callRingProc->waitForFinished(100);
-        }
-        m_callRingProc->deleteLater();
-        m_callRingProc = nullptr;
-    }
+    stopOwnedProcess(m_callRingProc, this, false, 100);
+    closeIncomingCallNotification();
+}
+
+void DesktopBridge::pauseMediaForCall() {
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+        return;
+    if (!m_pausedMprisService.isEmpty())
+        return;
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    QVariantMap state;
+    const QString svc = pickPrimaryMprisService(bus, &state);
+    if (svc.isEmpty() || state.value(QStringLiteral("status")).toString() != QLatin1String("Playing"))
+        return;
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        svc,
+        QStringLiteral("/org/mpris/MediaPlayer2"),
+        QStringLiteral("org.mpris.MediaPlayer2.Player"),
+        QStringLiteral("Pause"));
+    bus.asyncCall(msg);
+    m_pausedMprisService = svc;
+}
+
+void DesktopBridge::resumeMediaAfterCall() {
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+        return;
+    if (m_pausedMprisService.isEmpty())
+        return;
+    const QString svc = m_pausedMprisService;
+    m_pausedMprisService.clear();
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected())
+        return;
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        svc,
+        QStringLiteral("/org/mpris/MediaPlayer2"),
+        QStringLiteral("org.mpris.MediaPlayer2.Player"),
+        QStringLiteral("Play"));
+    bus.asyncCall(msg);
 }
 
 void DesktopBridge::ringLaptop() {
@@ -1578,12 +1716,7 @@ void DesktopBridge::startLiveScreen(const QString &monitor, double scale, int qu
 void DesktopBridge::stopLiveScreen() {
     const bool wasActive = m_screenTimer.isActive();
     m_screenTimer.stop();
-    if (m_screenProc) {
-        m_screenProc->disconnect(this);
-        m_screenProc->kill();
-        m_screenProc->deleteLater();
-        m_screenProc = nullptr;
-    }
+    stopOwnedProcess(m_screenProc, this, false, 0);
     m_screenCaptureBusy = false;
     m_screenFrameCallback = nullptr;
     if (wasActive)
@@ -2207,10 +2340,6 @@ void DesktopBridge::launchScrcpyCamera(const QString &facing) {
 void DesktopBridge::stopScrcpy() {
     if (!m_scrcpyProcess)
         return;
-    m_scrcpyProcess->terminate();
-    if (!m_scrcpyProcess->waitForFinished(1000))
-        m_scrcpyProcess->kill();
-    m_scrcpyProcess->deleteLater();
-    m_scrcpyProcess = nullptr;
+    stopOwnedProcess(m_scrcpyProcess, this, true, 1000);
     emit scrcpyRunningChanged();
 }

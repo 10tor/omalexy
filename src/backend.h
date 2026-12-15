@@ -7,6 +7,7 @@
 #include <QVariantMap>
 #include <memory>
 
+#include "call_bridge.h"
 #include "camera_provider.h"
 #include "desktop_bridge.h"
 #include "filepicker.h"
@@ -50,10 +51,17 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList smsThreads READ smsThreads NOTIFY smsChanged)
     Q_PROPERTY(QVariantList smsMessages READ smsMessages NOTIFY smsChanged)
     Q_PROPERTY(QString activeSmsThreadId READ activeSmsThreadId NOTIFY smsChanged)
+    Q_PROPERTY(QVariantList phoneContacts READ phoneContacts NOTIFY contactsChanged)
     Q_PROPERTY(QString incomingCallText READ incomingCallText NOTIFY callChanged)
     Q_PROPERTY(QString incomingCallState READ incomingCallState NOTIFY callChanged)
     Q_PROPERTY(bool callMuted READ callMuted NOTIFY callChanged)
     Q_PROPERTY(bool callSpeaker READ callSpeaker NOTIFY callChanged)
+    Q_PROPERTY(qint64 callStartedAtMs READ callStartedAtMs NOTIFY callChanged)
+    Q_PROPERTY(bool hfpAvailable READ hfpAvailable NOTIFY callAudioChanged)
+    Q_PROPERTY(bool hfpConnected READ hfpConnected NOTIFY callAudioChanged)
+    Q_PROPERTY(bool hfpPaired READ hfpPaired NOTIFY callAudioChanged)
+    Q_PROPERTY(QString hfpDeviceName READ hfpDeviceName NOTIFY callAudioChanged)
+    Q_PROPERTY(bool callAudioActive READ callAudioActive NOTIFY callAudioChanged)
 
     Q_PROPERTY(bool adbAvailable READ adbAvailable NOTIFY toolsChanged)
     Q_PROPERTY(bool scrcpyAvailable READ scrcpyAvailable NOTIFY toolsChanged)
@@ -136,10 +144,17 @@ public:
     QVariantList smsThreads() const { return m_smsThreads; }
     QVariantList smsMessages() const { return m_smsMessages; }
     QString activeSmsThreadId() const { return m_activeSmsThreadId; }
+    QVariantList phoneContacts() const { return m_phoneContacts; }
     QString incomingCallText() const { return m_incomingCallText; }
     QString incomingCallState() const { return m_incomingCallState; }
     bool callMuted() const { return m_callMuted; }
     bool callSpeaker() const { return m_callSpeaker; }
+    qint64 callStartedAtMs() const { return m_callStartedAtMs; }
+    bool hfpAvailable() const { return m_callBridge && m_callBridge->hfpAvailable(); }
+    bool hfpConnected() const { return m_callBridge && m_callBridge->hfpConnected(); }
+    bool hfpPaired() const { return m_callBridge && m_callBridge->hfpPaired(); }
+    QString hfpDeviceName() const { return m_callBridge ? m_callBridge->hfpDeviceName() : QString(); }
+    bool callAudioActive() const { return m_callBridge && m_callBridge->callAudioActive(); }
 
     bool adbAvailable() const { return m_bridge->adbAvailable(); }
     bool scrcpyAvailable() const { return m_bridge->scrcpyAvailable(); }
@@ -180,6 +195,9 @@ public:
     Q_INVOKABLE void unpairDevice(const QString &deviceId);
     Q_INVOKABLE void ringPhone(bool active = true);
     Q_INVOKABLE void respondToCall(const QString &action);
+    Q_INVOKABLE void dialNumber(const QString &number);
+    Q_INVOKABLE void refreshContacts();
+    Q_INVOKABLE void enableLaptopCallAudio();
 
     Q_INVOKABLE void sendFilesPrompt();
     Q_INVOKABLE void sendFilePaths(const QStringList &paths);
@@ -224,7 +242,9 @@ signals:
     void phoneFilesChanged();
     void notificationsChanged();
     void smsChanged();
+    void contactsChanged();
     void callChanged();
+    void callAudioChanged();
     void toolsChanged();
     void scrcpyRunningChanged();
     void liveScreenChanged();
@@ -255,6 +275,7 @@ private:
     std::unique_ptr<DesktopBridge> m_bridge;
     std::unique_ptr<WaylandInput> m_input;
     std::unique_ptr<MidiBridge> m_midi;
+    std::unique_ptr<CallBridge> m_callBridge;
     std::unique_ptr<NetworkServer> m_server;
 
     int m_qrVersion = 1;
@@ -274,11 +295,13 @@ private:
     QVariantList m_smsThreads;
     QVariantList m_smsMessages;
     QString m_activeSmsThreadId;
+    QVariantList m_phoneContacts;
     QString m_incomingCallText;
     QString m_incomingCallState;
     QString m_callCaller;
     bool m_callMuted = false;
     bool m_callSpeaker = false;
+    qint64 m_callStartedAtMs = 0;
 
     bool m_phoneCameraStreaming = false;
     int m_cameraFrameCounter = 0;

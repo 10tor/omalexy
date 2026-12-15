@@ -43,6 +43,18 @@ int main(int argc, char *argv[]) {
             ipcAction = QStringLiteral("answer_call");
         else if (qstrcmp(argv[i], "--decline-call") == 0)
             ipcAction = QStringLiteral("decline_call");
+        else if (qstrcmp(argv[i], "--end-call") == 0)
+            ipcAction = QStringLiteral("end_call");
+        else if (qstrcmp(argv[i], "--toggle-call-mute") == 0)
+            ipcAction = QStringLiteral("toggle_call_mute");
+        else if (qstrcmp(argv[i], "--call-to-phone") == 0)
+            ipcAction = QStringLiteral("call_to_phone");
+        else if (qstrcmp(argv[i], "--call-to-laptop") == 0)
+            ipcAction = QStringLiteral("call_to_laptop");
+        else if (qstrcmp(argv[i], "--dial-call") == 0 && i + 1 < argc)
+            ipcAction = QStringLiteral("dial_call:") + QString::fromUtf8(argv[++i]);
+        else if (qstrncmp(argv[i], "--dial-call=", 12) == 0)
+            ipcAction = QStringLiteral("dial_call:") + QString::fromUtf8(argv[i] + 12);
         else if (qstrcmp(argv[i], "--open-gui") == 0)
             ipcAction = QStringLiteral("yield_or_raise");
     }
@@ -160,6 +172,31 @@ int main(int argc, char *argv[]) {
                             conn->disconnectFromServer();
                         } else if (cmd == "decline_call") {
                             backend.respondToCall(QStringLiteral("decline"));
+                            conn->write("ok\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd == "end_call") {
+                            backend.respondToCall(QStringLiteral("end"));
+                            conn->write("ok\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd == "toggle_call_mute") {
+                            backend.respondToCall(QStringLiteral("mute"));
+                            conn->write("ok\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd == "call_to_phone") {
+                            backend.respondToCall(QStringLiteral("to_phone"));
+                            conn->write("ok\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd == "call_to_laptop") {
+                            backend.respondToCall(QStringLiteral("to_laptop"));
+                            conn->write("ok\n");
+                            conn->flush();
+                            conn->disconnectFromServer();
+                        } else if (cmd.startsWith("dial_call:")) {
+                            backend.dialNumber(QString::fromUtf8(cmd.mid(10)));
                             conn->write("ok\n");
                             conn->flush();
                             conn->disconnectFromServer();

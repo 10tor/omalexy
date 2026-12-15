@@ -45,9 +45,12 @@ public:
 
     void showDesktopNotification(const QString &appName, const QString &title, const QString &body);
     void showIncomingCallNotification(const QString &caller, std::function<void(const QString &action)> onAction);
+    void closeIncomingCallNotification();
     void ringLaptop();
     void startCallRing();
     void stopCallRing();
+    void pauseMediaForCall();
+    void resumeMediaAfterCall();
     void openSafeUrl(const QString &url);
 
     // Privileged laptop controls (called only after PAM session validation)
@@ -119,6 +122,8 @@ private slots:
     void onClipboardChanged();
     void captureNextScreenFrame();
     void checkDesktopNotifications();
+    void onNotificationActionInvoked(quint32 id, const QString &actionKey);
+    void onNotificationClosed(quint32 id, quint32 reason);
 
 private:
     struct OmarchyMenuItem {
@@ -153,6 +158,7 @@ private:
     QVariantList m_customCommands;
     QProcess *m_scrcpyProcess = nullptr;
     QString m_activeMediaSummary;
+    QString m_pausedMprisService;
 
     QString ensureChimeWavPath() const;
     void playRingChimeOnce();
@@ -161,6 +167,9 @@ private:
     QTimer m_screenTimer;
     QTimer m_callRingTimer;
     QProcess *m_callRingProc = nullptr;
+    quint32 m_callNotifId = 0;
+    std::function<void(const QString &)> m_callNotifCallback;
+    bool m_callNotifSignalsConnected = false;
     QFileSystemWatcher m_notifWatcher;
     QSet<QString> m_seenDesktopNotifKeys;
     QHash<QString, QString> m_cachedWindowBusy;

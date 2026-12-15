@@ -804,6 +804,70 @@ private slots:
         QTRY_COMPARE(backend.incomingCallState(), QString(""));
         QCOMPARE(backend.incomingCallText(), QString(""));
 
+        // Verify call audio properties and failed call action feedback
+        QVERIFY(!backend.callAudioActive());
+        backend.enableLaptopCallAudio();
+        sendTlsFrame(phone, QJsonObject{
+            {"type", "call.event"},
+            {"state", "ringing"},
+            {"displayName", "Grace Hopper"},
+        });
+        QTRY_COMPARE(backend.incomingCallState(), QString("ringing"));
+        sendTlsFrame(phone, QJsonObject{
+            {"type", "call.action_result"},
+            {"action", "answer"},
+            {"ok", false},
+            {"message", "Grant Answer Phone Calls on phone"},
+        });
+        QTRY_VERIFY(backend.statusIsError());
+        QVERIFY(backend.statusText().contains("Grant Answer Phone Calls"));
+        QCOMPARE(backend.incomingCallState(), QString("ringing"));
+
+        // Preserves caller name when offhook arrives without displayName
+        sendTlsFrame(phone, QJsonObject{
+            {"type", "call.event"},
+            {"state", "offhook"},
+            {"displayName", ""},
+        });
+        QTRY_COMPARE(backend.incomingCallState(), QString("offhook"));
+        QVERIFY(backend.incomingCallText().contains("Grace Hopper"));
+
+        sendTlsFrame(phone, QJsonObject{
+            {"type", "call.event"},
+            {"state", "idle"},
+        });
+        QTRY_COMPARE(backend.incomingCallState(), QString(""));
+
+        // Dialing from laptop sends call.dial over TLS and handles contacts list
+        sendTlsFrame(phone, QJsonObject{
+            {"type", "contacts.list_resp"},
+            {"contacts", QJsonArray{QJsonObject{{"name", "Ada Lovelace"}, {"number", "+15551234"}}}},
+        });
+        QTRY_COMPARE(backend.phoneContacts().size(), 1);
+        backend.dialNumber("+15551234");
+        QString dialedNumber;
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            pump();
+            while (!msgs.isEmpty()) {
+                const QJsonObject m = msgs.takeFirst();
+                if (m.value("type").toString() == QLatin1String("call.dial"))
+                    dialedNumber = m.value("number").toString();
+            }
+            return dialedNumber == QLatin1String("+15551234");
+        })(), 3000);
+
+        backend.respondToCall("to_phone");
+        QString forwardedAction;
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            pump();
+            while (!msgs.isEmpty()) {
+                const QJsonObject m = msgs.takeFirst();
+                if (m.value("type").toString() == QLatin1String("call.action"))
+                    forwardedAction = m.value("action").toString();
+            }
+            return forwardedAction == QLatin1String("to_phone");
+        })(), 3000);
+
         // 3. Phone fingerprint prompt request over TLS
         QVERIFY(backend.server()->requestPhoneBiometricUnlock());
         QString gotBioType;
@@ -816,6 +880,44 @@ private slots:
             }
             return gotBioType == QLatin1String("auth.biometric_prompt");
         })(), 3000);
+    }
+
+    void stopCallRingWhileChimeRunningDoesNotCrash() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString marker = dir.filePath("ring_started");
+        const QString fakePlayer = dir.filePath("fake-ring-player");
+        QVERIFY(write(fakePlayer,
+                      "#!/bin/bash\n"
+                      "touch '" + marker.toUtf8() + "'\n"
+                      "sleep 5\n"));
+        QVERIFY(QFile::setPermissions(fakePlayer,
+                                      QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QByteArray prevPlayer = qgetenv("OMARLEXY_CALL_RING_PLAYER");
+        const auto restoreEnv = qScopeGuard([&]() {
+            if (prevPlayer.isEmpty())
+                qunsetenv("OMARLEXY_CALL_RING_PLAYER");
+            else
+                qputenv("OMARLEXY_CALL_RING_PLAYER", prevPlayer);
+        });
+        qputenv("OMARLEXY_CALL_RING_PLAYER", fakePlayer.toUtf8());
+
+        DesktopBridge bridge(dir.filePath("cfg"));
+        bridge.startCallRing();
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(marker), 2000);
+
+        // Regression: killing the active ring process synchronously emits finished()
+        // inside waitForFinished(), clearing m_callRingProc before stopCallRing() returns.
+        bridge.stopCallRing();
+        QCoreApplication::processEvents();
+
+        // Repeated start/stop must also stay clean.
+        QFile::remove(marker);
+        bridge.startCallRing();
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(marker), 2000);
+        bridge.stopCallRing();
+        QCoreApplication::processEvents();
     }
 };
 

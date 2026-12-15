@@ -109,6 +109,10 @@ class LinkService : Service() {
     private var lastClipText = ""
     @Volatile
     private var suppressNextClipboard = false
+    @Volatile
+    private var lastCallNumber = ""
+    @Volatile
+    private var lastCallDisplayName = ""
 
     private val incomingFiles = ConcurrentHashMap<String, Pair<OutputStream, String>>()
 
@@ -135,13 +139,34 @@ class LinkService : Service() {
                 else -> "offhook"
             }
             @Suppress("DEPRECATION")
-            val number = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER).orEmpty()
+            val rawNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER).orEmpty().trim()
+            if (mapped == "idle") {
+                lastCallNumber = ""
+                lastCallDisplayName = ""
+                OmarlexyNotificationListener.clearActiveCall()
+                sendPacket(
+                    JSONObject()
+                        .put("type", "call.event")
+                        .put("state", "idle")
+                        .put("number", "")
+                        .put("displayName", "")
+                )
+                return
+            }
+
+            if (rawNumber.isNotEmpty()) {
+                lastCallNumber = rawNumber
+                val contact = PhoneHelpers.lookupContactName(context, rawNumber)
+                lastCallDisplayName = contact.ifEmpty { rawNumber }
+            }
+            val number = rawNumber.ifEmpty { lastCallNumber }
+            val display = lastCallDisplayName.ifEmpty { number }
             sendPacket(
                 JSONObject()
                     .put("type", "call.event")
                     .put("state", mapped)
                     .put("number", number)
-                    .put("displayName", number)
+                    .put("displayName", display)
             )
         }
     }
@@ -888,11 +913,21 @@ class LinkService : Service() {
                     LinkState.pairedPort.value = port
                     LinkState.pairedFingerprint.value = fingerprint
                     LinkState.laptopLocked.value = obj.optBoolean("laptopLocked", false)
+                    val btAddr = obj.optString("btAddress").trim()
+                    if (btAddr.isNotEmpty()) {
+                        LinkState.laptopBtAddress.value = btAddr
+                        LinkState.laptopBtName.value = host
+                    }
                     LinkState.statusText.value = "Connected to $host"
                     updateNotification("Connected to $host")
                     sendPacket(
                         PhoneHelpers.readTelemetry(this)
                             .put("biometricEnrolled", isBiometricEnrolledForHost(host, fingerprint))
+                    )
+                    sendPacket(
+                        JSONObject()
+                            .put("type", "contacts.list_resp")
+                            .put("contacts", PhoneHelpers.readContactsSummary(this))
                     )
                     OmarlexyWidgetUpdater.refreshAll(this)
                 } else {
@@ -1179,6 +1214,9 @@ class LinkService : Service() {
                 when (action) {
                     "answer" -> {
                         val (ok, msg) = PhoneHelpers.answerIncomingCall(this)
+                        if (!ok) {
+                            notifyPermissionActionNeeded("Allow Call Answering", msg)
+                        }
                         sendPacket(
                             JSONObject()
                                 .put("type", "call.action_result")
@@ -1219,8 +1257,100 @@ class LinkService : Service() {
                                 .put("message", if (speaker) "Phone speaker ON" else "Phone speaker OFF")
                         )
                     }
+                    "to_phone" -> {
+                        PhoneHelpers.transferCallAudioToPhone(this)
+                        sendPacket(
+                            JSONObject()
+                                .put("type", "call.action_result")
+                                .put("action", action)
+                                .put("ok", true)
+                                .put("message", "Call audio moved to phone")
+                        )
+                    }
+                    "to_laptop" -> {
+                        PhoneHelpers.routeCallAudioToBluetoothIfAvailable(this)
+                        sendPacket(
+                            JSONObject()
+                                .put("type", "call.action_result")
+                                .put("action", action)
+                                .put("ok", true)
+                                .put("message", "Call audio moved to laptop")
+                        )
+                    }
                 }
             }
+            "call.dial" -> {
+                val number = obj.optString("number").trim()
+                val (ok, msg) = PhoneHelpers.placeOutgoingCall(this, number)
+                if (!ok) {
+                    notifyPermissionActionNeeded("Allow Making Phone Calls", msg)
+                }
+                sendPacket(
+                    JSONObject()
+                        .put("type", "call.action_result")
+                        .put("action", "dial")
+                        .put("ok", ok)
+                        .put("message", msg)
+                )
+            }
+            "contacts.list" -> {
+                sendPacket(
+                    JSONObject()
+                        .put("type", "contacts.list_resp")
+                        .put("contacts", PhoneHelpers.readContactsSummary(this))
+                )
+            }
+            "bt.pair_hint" -> {
+                val addr = obj.optString("address").trim()
+                val name = obj.optString("name", "Omarchy").trim().ifEmpty { "Omarchy" }
+                LinkState.laptopBtAddress.value = addr
+                LinkState.laptopBtName.value = name
+                if (addr.isNotEmpty() && !PhoneHelpers.isBluetoothBonded(this, addr)) {
+                    val (ok, msg) = PhoneHelpers.startBluetoothBond(this, addr)
+                    if (!ok) {
+                        val btIntent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        }
+                        val pi = PendingIntent.getActivity(
+                            this, 2004, btIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                        val notif = NotificationCompat.Builder(this, CHANNEL_BIO_ID)
+                            .setSmallIcon(R.drawable.ic_omarlexy)
+                            .setContentTitle("Pair Bluetooth with $name")
+                            .setContentText("Tap to pair Bluetooth so calls play on your laptop ($msg)")
+                            .setPriority(NotificationCompat.PRIORITY_HIGH)
+                            .setAutoCancel(true)
+                            .setContentIntent(pi)
+                            .build()
+                        try {
+                            getSystemService(NotificationManager::class.java).notify(1004, notif)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun notifyPermissionActionNeeded(title: String, body: String) {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this, 2003, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_BIO_ID)
+            .setSmallIcon(R.drawable.ic_omarlexy)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        try {
+            getSystemService(NotificationManager::class.java).notify(1003, notif)
+        } catch (_: Exception) {
         }
     }
 

@@ -100,6 +100,15 @@ ApplicationWindow {
         topPadding: 0
         bottomPadding: 0
 
+        scale: btn.enabled ? (btn.down ? 0.94 : (btn.hovered ? 1.018 : 1.0)) : 1.0
+        Behavior on scale {
+            NumberAnimation {
+                duration: 150
+                easing.type: Easing.OutBack
+                easing.overshoot: 1.35
+            }
+        }
+
         background: Rectangle {
             radius: height / 2
             color: !btn.enabled
@@ -118,7 +127,8 @@ ApplicationWindow {
                         ? Qt.rgba(win.dangerColor.r, win.dangerColor.g, win.dangerColor.b, 0.45)
                         : win.glassBorder
 
-            Behavior on color { ColorAnimation { duration: 120 } }
+            Behavior on color { ColorAnimation { duration: 130 } }
+            Behavior on border.color { ColorAnimation { duration: 150 } }
 
             Rectangle {
                 anchors.left: parent.left
@@ -129,7 +139,8 @@ ApplicationWindow {
                 anchors.topMargin: 1
                 height: 1
                 color: win.glassHighlight
-                opacity: btn.enabled ? 0.45 : 0.10
+                opacity: btn.enabled ? (btn.hovered ? 0.72 : 0.45) : 0.10
+                Behavior on opacity { NumberAnimation { duration: 140 } }
             }
         }
         contentItem: Label {
@@ -258,6 +269,14 @@ ApplicationWindow {
                                     Layout.preferredHeight: 8
                                     radius: 4
                                     color: backend.phoneConnected ? win.successColor : win.subtleText
+                                    Behavior on color { ColorAnimation { duration: 240 } }
+
+                                    SequentialAnimation on scale {
+                                        running: backend.phoneConnected
+                                        loops: Animation.Infinite
+                                        NumberAnimation { to: 1.32; duration: 900; easing.type: Easing.InOutSine }
+                                        NumberAnimation { to: 1.0; duration: 900; easing.type: Easing.InOutSine }
+                                    }
                                 }
 
                                 Label {
@@ -306,8 +325,11 @@ ApplicationWindow {
                             color: selected ? win.glassAccentFill : (navHover.hovered ? win.glassCard : "transparent")
                             border.width: 1
                             border.color: selected ? win.glassAccentBorder : "transparent"
+                            scale: navMouse.pressed ? 0.96 : (navHover.hovered ? 1.012 : 1.0)
 
-                            Behavior on color { ColorAnimation { duration: 140 } }
+                            Behavior on color { ColorAnimation { duration: 150 } }
+                            Behavior on border.color { ColorAnimation { duration: 150 } }
+                            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutBack; easing.overshoot: 1.25 } }
 
                             HoverHandler { id: navHover }
 
@@ -324,6 +346,7 @@ ApplicationWindow {
                                     font.pixelSize: 13
                                     font.weight: selected ? Font.DemiBold : Font.Medium
                                     color: selected ? theme.foreground : win.mutedText
+                                    Behavior on color { ColorAnimation { duration: 150 } }
                                 }
 
                                 Rectangle {
@@ -331,6 +354,7 @@ ApplicationWindow {
                                     Layout.preferredHeight: 22
                                     radius: 11
                                     color: selected ? theme.accent : win.glassInset
+                                    Behavior on color { ColorAnimation { duration: 170 } }
                                     Label {
                                         anchors.centerIn: parent
                                         text: modelData.key
@@ -342,6 +366,7 @@ ApplicationWindow {
                             }
 
                             MouseArea {
+                                id: navMouse
                                 anchors.fill: parent
                                 onClicked: win.mode = index
                             }
@@ -386,6 +411,15 @@ ApplicationWindow {
                         border.width: 1
                         border.color: win.glassHighlight
                         implicitHeight: callCol.implicitHeight + 16
+                        Behavior on color { ColorAnimation { duration: 200 } }
+                        Behavior on implicitHeight { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+
+                        SequentialAnimation on scale {
+                            running: backend.incomingCallState === "ringing"
+                            loops: Animation.Infinite
+                            NumberAnimation { to: 1.022; duration: 480; easing.type: Easing.InOutSine }
+                            NumberAnimation { to: 1.0; duration: 480; easing.type: Easing.InOutSine }
+                        }
 
                         ColumnLayout {
                             id: callCol
@@ -393,14 +427,43 @@ ApplicationWindow {
                             anchors.margins: 8
                             spacing: 8
 
+                            property int callElapsedSec: 0
+                            function formatCallDur(sec) {
+                                const s = Math.max(0, Math.floor(sec))
+                                const m = Math.floor(s / 60)
+                                const r = s % 60
+                                return (m < 10 ? "0" : "") + m + ":" + (r < 10 ? "0" : "") + r
+                            }
+
+                            Timer {
+                                interval: 1000
+                                running: backend.incomingCallState === "offhook" && backend.callStartedAtMs > 0
+                                repeat: true
+                                triggeredOnStart: true
+                                onTriggered: callCol.callElapsedSec = Math.max(0, Math.floor((Date.now() - backend.callStartedAtMs) / 1000))
+                            }
+
                             Label {
                                 id: callLabel
                                 Layout.fillWidth: true
-                                text: backend.incomingCallText
+                                text: backend.incomingCallState === "offhook" && backend.callStartedAtMs > 0
+                                    ? "%1 · %2".arg(backend.incomingCallText).arg(callCol.formatCallDur(callCol.callElapsedSec))
+                                    : backend.incomingCallText
                                 color: backend.incomingCallState === "offhook" ? theme.foreground : "white"
                                 font.bold: true
                                 wrapMode: Text.Wrap
                                 font.pixelSize: 12
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: backend.callAudioActive || !backend.hfpConnected
+                                text: backend.callAudioActive
+                                    ? qsTr("Laptop mic & speaker active")
+                                    : qsTr("Pair Bluetooth for laptop mic & speaker")
+                                color: backend.incomingCallState === "offhook" ? win.mutedText : Qt.rgba(1, 1, 1, 0.88)
+                                wrapMode: Text.Wrap
+                                font.pixelSize: 11
                             }
 
                             RowLayout {
@@ -422,29 +485,83 @@ ApplicationWindow {
                                 }
                             }
 
-                            RowLayout {
+                            GlassPillButton {
+                                Layout.fillWidth: true
+                                visible: !backend.hfpConnected
+                                text: qsTr("Enable Laptop Call Audio")
+                                onClicked: backend.enableLaptopCallAudio()
+                            }
+
+                            ColumnLayout {
                                 Layout.fillWidth: true
                                 spacing: 6
                                 visible: backend.incomingCallState === "offhook"
 
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    GlassPillButton {
+                                        Layout.fillWidth: true
+                                        leftPadding: 10
+                                        rightPadding: 10
+                                        text: backend.callMuted ? qsTr("Unmute") : qsTr("Mute")
+                                        primary: backend.callMuted
+                                        onClicked: backend.respondToCall("mute")
+                                    }
+                                    GlassPillButton {
+                                        Layout.fillWidth: true
+                                        leftPadding: 10
+                                        rightPadding: 10
+                                        text: qsTr("Speaker")
+                                        primary: backend.callSpeaker
+                                        onClicked: backend.respondToCall("speaker")
+                                    }
+                                }
+
                                 GlassPillButton {
                                     Layout.fillWidth: true
-                                    text: backend.callMuted ? qsTr("Unmute") : qsTr("Mute")
-                                    primary: backend.callMuted
-                                    onClicked: backend.respondToCall("mute")
+                                    visible: backend.hfpConnected || backend.hfpPaired
+                                    text: backend.callAudioActive ? qsTr("Forward to Phone") : qsTr("Move to Laptop")
+                                    onClicked: backend.respondToCall(backend.callAudioActive ? "to_phone" : "to_laptop")
                                 }
-                                GlassPillButton {
-                                    Layout.fillWidth: true
-                                    text: qsTr("Speaker")
-                                    primary: backend.callSpeaker
-                                    onClicked: backend.respondToCall("speaker")
-                                }
+
                                 GlassPillButton {
                                     Layout.fillWidth: true
                                     text: qsTr("End Call")
                                     danger: true
                                     onClicked: backend.respondToCall("end")
                                 }
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        visible: (backend.phoneConnected || backend.hfpConnected) && backend.incomingCallText === ""
+
+                        TextField {
+                            id: sidebarDialInput
+                            Layout.fillWidth: true
+                            placeholderText: qsTr("Call number...")
+                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                            onAccepted: {
+                                if (text.trim() !== "") {
+                                    backend.dialNumber(text)
+                                    text = ""
+                                }
+                            }
+                        }
+                        GlassPillButton {
+                            leftPadding: 12
+                            rightPadding: 12
+                            text: qsTr("Call")
+                            primary: true
+                            enabled: sidebarDialInput.text.trim() !== ""
+                            onClicked: {
+                                backend.dialNumber(sidebarDialInput.text)
+                                sidebarDialInput.text = ""
                             }
                         }
                     }
@@ -503,11 +620,28 @@ ApplicationWindow {
                     opacity: 0.7
                 }
 
+                NumberAnimation {
+                    id: pageFadeAnim
+                    property: "opacity"
+                    from: 0.65
+                    to: 1.0
+                    duration: 160
+                    easing.type: Easing.OutCubic
+                }
+
                 StackLayout {
                     id: pages
                     objectName: "pages"
                     anchors.fill: parent
                     currentIndex: win.mode
+                    onCurrentIndexChanged: {
+                        const page = pages.children[currentIndex]
+                        if (page) {
+                            pageFadeAnim.stop()
+                            pageFadeAnim.target = page
+                            pageFadeAnim.start()
+                        }
+                    }
 
                     // Page 0: Connect & Pair
                     Item {
@@ -710,6 +844,54 @@ ApplicationWindow {
                                                 enabled: backend.apkAvailable && backend.adbAvailable
                                                 onClicked: backend.installApkOnPhone()
                                             }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    implicitHeight: callAudioRow.implicitHeight + 24
+                                    radius: win.cardRadius
+                                    color: win.glassCard
+                                    border.width: 1
+                                    border.color: backend.hfpConnected ? win.glassAccentBorder : win.glassBorder
+
+                                    RowLayout {
+                                        id: callAudioRow
+                                        anchors.fill: parent
+                                        anchors.margins: 12
+                                        spacing: 12
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 3
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: qsTr("Laptop Call Audio (Bluetooth)")
+                                                font.pixelSize: 14
+                                                font.weight: Font.DemiBold
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                wrapMode: Text.Wrap
+                                                font.pixelSize: 12
+                                                color: backend.hfpConnected ? win.successColor : win.mutedText
+                                                text: backend.callAudioActive
+                                                    ? qsTr("Laptop mic & speaker active for phone call")
+                                                    : (backend.hfpConnected
+                                                        ? qsTr("Connected (%1) — answer calls right on this laptop").arg(backend.hfpDeviceName !== "" ? backend.hfpDeviceName : qsTr("Phone"))
+                                                        : (backend.hfpPaired
+                                                            ? qsTr("Paired with %1 — click Connect Audio to use laptop mic & speaker").arg(backend.hfpDeviceName !== "" ? backend.hfpDeviceName : qsTr("Phone"))
+                                                            : qsTr("Pair Bluetooth once so calls play through your laptop speaker & mic even when your phone is across the room")))
+                                            }
+                                        }
+
+                                        GlassPillButton {
+                                            text: backend.hfpConnected ? qsTr("Reconnect Audio") : qsTr("Enable Laptop Call Audio")
+                                            primary: !backend.hfpConnected
+                                            onClicked: backend.enableLaptopCallAudio()
                                         }
                                     }
                                 }
@@ -1100,7 +1282,7 @@ ApplicationWindow {
                                 }
 
                                 Rectangle {
-                                    Layout.preferredWidth: 320
+                                    Layout.preferredWidth: 340
                                     Layout.fillHeight: true
                                     radius: win.cardRadius
                                     color: win.glassCard
@@ -1111,6 +1293,91 @@ ApplicationWindow {
                                         anchors.fill: parent
                                         anchors.margins: 14
                                         spacing: 8
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: qsTr("Make a Call")
+                                                font.pixelSize: 15
+                                                font.weight: Font.DemiBold
+                                            }
+                                            GlassPillButton {
+                                                leftPadding: 10
+                                                rightPadding: 10
+                                                text: qsTr("Contacts")
+                                                onClicked: backend.refreshContacts()
+                                            }
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+                                            TextField {
+                                                id: pageDialAddr
+                                                Layout.fillWidth: true
+                                                placeholderText: qsTr("Number or search contact...")
+                                                onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                                onAccepted: backend.dialNumber(text)
+                                            }
+                                            GlassPillButton {
+                                                leftPadding: 14
+                                                rightPadding: 14
+                                                text: qsTr("Call")
+                                                primary: true
+                                                enabled: pageDialAddr.text.trim() !== ""
+                                                onClicked: backend.dialNumber(pageDialAddr.text)
+                                            }
+                                        }
+
+                                        ListView {
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: backend.phoneContacts.length > 0 ? 110 : 0
+                                            visible: backend.phoneContacts.length > 0
+                                            clip: true
+                                            spacing: 4
+                                            model: backend.phoneContacts
+                                            delegate: Rectangle {
+                                                required property var modelData
+                                                readonly property string q: pageDialAddr.text.trim().toLowerCase()
+                                                readonly property bool matches: q === ""
+                                                    || (modelData.name || "").toLowerCase().indexOf(q) >= 0
+                                                    || (modelData.number || "").toLowerCase().indexOf(q) >= 0
+                                                width: ListView.view.width
+                                                height: matches ? 36 : 0
+                                                visible: matches
+                                                radius: win.itemRadius
+                                                color: win.glassInset
+                                                border.width: 1
+                                                border.color: win.glassBorder
+
+                                                RowLayout {
+                                                    anchors.fill: parent
+                                                    anchors.leftMargin: 8
+                                                    anchors.rightMargin: 6
+                                                    spacing: 6
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        text: "%1 · %2".arg(modelData.name || "").arg(modelData.number || "")
+                                                        font.pixelSize: 12
+                                                        elide: Text.ElideRight
+                                                    }
+                                                    GlassPillButton {
+                                                        implicitHeight: 28
+                                                        leftPadding: 10
+                                                        rightPadding: 10
+                                                        text: qsTr("Call")
+                                                        onClicked: backend.dialNumber(modelData.number || "")
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 1
+                                            color: win.glassBorder
+                                        }
 
                                         Label { text: qsTr("Quick SMS"); font.pixelSize: 15; font.weight: Font.DemiBold }
                                         TextField {
@@ -1129,13 +1396,24 @@ ApplicationWindow {
                                                 smsBody.text = ""
                                             }
                                         }
-                                        GlassPillButton {
+                                        RowLayout {
                                             Layout.fillWidth: true
-                                            text: qsTr("Send SMS")
-                                            primary: true
-                                            onClicked: {
-                                                backend.sendSms(smsAddr.text, smsBody.text)
-                                                smsBody.text = ""
+                                            spacing: 6
+                                            GlassPillButton {
+                                                Layout.fillWidth: true
+                                                text: qsTr("Send SMS")
+                                                primary: true
+                                                onClicked: {
+                                                    backend.sendSms(smsAddr.text, smsBody.text)
+                                                    smsBody.text = ""
+                                                }
+                                            }
+                                            GlassPillButton {
+                                                leftPadding: 12
+                                                rightPadding: 12
+                                                text: qsTr("Call")
+                                                enabled: smsAddr.text.trim() !== ""
+                                                onClicked: backend.dialNumber(smsAddr.text)
                                             }
                                         }
                                         ListView {

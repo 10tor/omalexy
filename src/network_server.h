@@ -18,6 +18,7 @@
 #include <QVariantMap>
 #include <memory>
 
+#include "call_bridge.h"
 #include "desktop_bridge.h"
 #include "midi_bridge.h"
 #include "pam_auth.h"
@@ -43,6 +44,7 @@ public:
                   DesktopBridge *bridge,
                   WaylandInput *input,
                   MidiBridge *midi = nullptr,
+                  CallBridge *callBridge = nullptr,
                   QObject *parent = nullptr);
     ~NetworkServer() override;
 
@@ -83,6 +85,8 @@ public:
     void sendUrl(const QString &url);
     void ringPhone(bool start);
     void sendCallAction(const QString &action);
+    void dialNumber(const QString &number);
+    void requestContacts();
     void sendFiles(const QStringList &paths);
     void requestPhoneDir(const QString &path);
     void downloadPhoneFile(const QString &remotePath);
@@ -93,6 +97,7 @@ public:
     void sendSms(const QString &address, const QString &body);
     void togglePhoneCameraStream(bool start, const QString &facing);
     bool requestPhoneBiometricUnlock();
+    void sendBluetoothPairHint(const QString &adapterAddress, const QString &adapterName);
 
     // Expose packet dispatch for unit tests over real TLS or direct injection.
     void sendJsonToActive(const QJsonObject &obj);
@@ -108,6 +113,7 @@ signals:
     void phoneDirReceived(const QString &path, const QVariantList &entries);
     void phoneSmsThreadsReceived(const QVariantList &threads);
     void phoneSmsMessagesReceived(const QString &threadId, const QVariantList &messages);
+    void phoneContactsReceived(const QVariantList &contacts);
     void phoneCallEventReceived(const QVariantMap &callInfo);
     void phoneCameraFrameReceived(const QByteArray &jpegBytes);
     void fileTransferProgress(const QString &label, double progress);
@@ -190,6 +196,7 @@ private:
     DesktopBridge *m_bridge = nullptr;
     WaylandInput *m_input = nullptr;
     MidiBridge *m_midi = nullptr;
+    CallBridge *m_callBridge = nullptr;
 
     TlsCert m_tlsCert;
     QUdpSocket m_udpSocket;
@@ -214,4 +221,8 @@ private:
     QString m_phoneWifi;
     QString m_callState;
     QString m_callCaller;
+    bool m_callMuted = false;
+    qint64 m_callStartedAtMs = 0;
+    QVariantList m_cachedContacts;
+    QVariantList m_recentCallers;
 };

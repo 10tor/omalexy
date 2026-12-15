@@ -66,6 +66,7 @@ void Backend::init(const Options &opts) {
     m_bridge = std::make_unique<DesktopBridge>(opts.configDir, this);
     m_input = std::make_unique<WaylandInput>(this);
     m_midi = std::make_unique<MidiBridge>(this);
+    m_callBridge = std::make_unique<CallBridge>(this);
 
     NetworkServer::Config netCfg;
     netCfg.configDir = opts.configDir;
@@ -74,7 +75,7 @@ void Backend::init(const Options &opts) {
     netCfg.discoveryPort = opts.discoveryPort;
     netCfg.tlsPort = opts.tlsPort;
     netCfg.httpPort = opts.httpPort;
-    m_server = std::make_unique<NetworkServer>(netCfg, m_pamAuth.get(), m_bridge.get(), m_input.get(), m_midi.get(), this);
+    m_server = std::make_unique<NetworkServer>(netCfg, m_pamAuth.get(), m_bridge.get(), m_input.get(), m_midi.get(), m_callBridge.get(), this);
 
     connect(m_picker, &FilePicker::filesPicked, this, &Backend::sendFilePaths);
     connect(m_picker, &FilePicker::failed, this, [this](const QString &msg) {
@@ -95,6 +96,8 @@ void Backend::init(const Options &opts) {
     connect(m_bridge.get(), &DesktopBridge::mediaChanged, this, &Backend::mediaChanged);
     connect(m_bridge.get(), &DesktopBridge::statusMessage, this, &Backend::pushLog);
     connect(m_midi.get(), &MidiBridge::statusChanged, this, &Backend::midiChanged);
+    connect(m_callBridge.get(), &CallBridge::stateChanged, this, &Backend::callAudioChanged);
+    connect(m_callBridge.get(), &CallBridge::statusMessage, this, &Backend::pushLog);
 
     connect(m_pamAuth.get(), &PamAuth::sessionsChanged, this, &Backend::securityChanged);
     connect(m_pamAuth.get(), &PamAuth::failedAttemptsChanged, this, &Backend::securityChanged);
@@ -174,6 +177,11 @@ void Backend::init(const Options &opts) {
         emit smsChanged();
     });
 
+    connect(m_server.get(), &NetworkServer::phoneContactsReceived, this, [this](const QVariantList &contacts) {
+        m_phoneContacts = contacts;
+        emit contactsChanged();
+    });
+
     connect(m_server.get(), &NetworkServer::phoneCallEventReceived, this, [this](const QVariantMap &callInfo) {
         const QString state = callInfo.value("state").toString();
         const QString dn = callInfo.value("displayName").toString();
@@ -189,17 +197,24 @@ void Backend::init(const Options &opts) {
         if (state == QLatin1String("ringing")) {
             m_incomingCallState = QStringLiteral("ringing");
             m_incomingCallText = tr("Incoming call: %1").arg(m_callCaller.isEmpty() ? tr("Unknown caller") : m_callCaller);
+            m_callStartedAtMs = 0;
         } else if (state == QLatin1String("offhook")) {
             m_incomingCallState = QStringLiteral("offhook");
             m_incomingCallText = m_callCaller.isEmpty()
                 ? tr("Active call on phone")
                 : tr("In call: %1").arg(m_callCaller);
+            const qint64 started = callInfo.value("callStartedAt").toLongLong();
+            if (started > 0)
+                m_callStartedAtMs = started;
+            else if (m_callStartedAtMs == 0)
+                m_callStartedAtMs = QDateTime::currentMSecsSinceEpoch();
         } else if (state == QLatin1String("idle")) {
             m_incomingCallState.clear();
             m_incomingCallText.clear();
             m_callCaller.clear();
             m_callMuted = false;
             m_callSpeaker = false;
+            m_callStartedAtMs = 0;
         }
         emit callChanged();
     });
@@ -319,11 +334,36 @@ void Backend::ringPhone(bool active) {
 }
 
 void Backend::respondToCall(const QString &action) {
-    if (!m_server->isPhoneConnected()) {
+    if (!m_server->isPhoneConnected() && !(m_callBridge && m_callBridge->hfpConnected())) {
         pushLog(tr("Connect a device before answering calls"), true);
         return;
     }
     m_server->sendCallAction(action);
+}
+
+void Backend::dialNumber(const QString &number) {
+    m_server->dialNumber(number);
+}
+
+void Backend::refreshContacts() {
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect a device to load contacts"), true);
+        return;
+    }
+    m_server->requestContacts();
+}
+
+void Backend::enableLaptopCallAudio() {
+    if (!m_callBridge)
+        return;
+    QString addr;
+    QString name;
+    bool needsPairing = false;
+    const QString status = m_callBridge->enableLaptopCallAudio(&addr, &name, &needsPairing);
+    if (needsPairing && m_server->isPhoneConnected() && !addr.isEmpty())
+        m_server->sendBluetoothPairHint(addr, name);
+    if (!status.isEmpty())
+        pushLog(status, false);
 }
 
 void Backend::sendFilesPrompt() {
