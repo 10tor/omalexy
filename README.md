@@ -39,6 +39,26 @@ Wireless multi-device & cross-platform bridge between Android phones/tablets, we
 cmake --install build --prefix ~/.local
 ```
 
+## One-Line Install (Copy & Paste)
+
+Install Omalexy onto another Omarchy Linux laptop with a single command:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/10tor/omalexy/main/install.sh)
+```
+
+While the repository is private (using GitHub CLI auth):
+
+```bash
+bash <(curl -fsSL -H "Authorization: Bearer $(gh auth token)" https://raw.githubusercontent.com/10tor/omalexy/main/install.sh)
+```
+
+To also replicate the full Omarchy laptop setup (`10tor/omarchy-setup`: packages, shell/Hyprland configs, Superwhisper, AI tools, gaming stack, and services) alongside Omalexy, pass `--full`:
+
+```bash
+bash <(curl -fsSL -H "Authorization: Bearer $(gh auth token)" https://raw.githubusercontent.com/10tor/omalexy/main/install.sh) --full
+```
+
 ## Setup on Another Omarchy Laptop (`.omalexy`)
 
 Generate a self-contained `.omalexy` dotfile script (bundles source, Omarchy bar & lock plugins, systemd unit, TTS worker, browser handoff, and `Omalexy.apk` when built):
