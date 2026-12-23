@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Chromium/Brave Native Messaging host for Omalexy tab handoff & live AI DOM control."""
+
+import json
+import os
+import queue
+import socket
+import struct
+import sys
+import threading
+
+BRIDGE_SOCK = "/tmp/omalexy-browser-bridge.sock"
+write_lock = threading.Lock()
+pending_lock = threading.Lock()
+pending_map = {}
+next_req_id = 1
+
+
+def read_native_message():
+    raw_len = sys.stdin.buffer.read(4)
+    if len(raw_len) < 4:
+        return None
+    msg_len = struct.unpack("<I", raw_len)[0]
+    if msg_len == 0 or msg_len > 4 * 1024 * 1024:
+        return None
+    payload = sys.stdin.buffer.read(msg_len)
+    if len(payload) < msg_len:
+        return None
+    return json.loads(payload.decode("utf-8"))
+
+
+def write_native_message(obj):
+    data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    with write_lock:
+        sys.stdout.buffer.write(struct.pack("<I", len(data)))
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+
+
+def send_to_omalexy(url, title):
+    if not isinstance(url, str) or not (url.startswith("http://") or url.startswith("https://")):
+        return False
+    sock_path = "/tmp/omalexy-instance"
+    if not os.path.exists(sock_path):
+        return False
+    payload = json.dumps({"url": url, "title": str(title or "")[:160]}, separators=(",", ":"))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        s.connect(sock_path)
+        s.sendall(("handoff_tab:" + payload + "\n").encode("utf-8"))
+        s.recv(64)
+    return True
+
+
+def handle_rpc_client(conn):
+    global next_req_id
+    try:
+        conn.settimeout(15.0)
+        buf = b""
+        while b"\n" not in buf and len(buf) < 65536:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            conn.sendall(b'{"ok":false,"error":"empty request"}\n')
+            return
+        req = json.loads(line)
+        with pending_lock:
+            req_id = f"r{next_req_id}"
+            next_req_id += 1
+            q = queue.Queue(maxsize=1)
+            pending_map[req_id] = q
+        req["reqId"] = req_id
+        write_native_message(req)
+        try:
+            resp = q.get(timeout=12.0)
+        except queue.Empty:
+            with pending_lock:
+                pending_map.pop(req_id, None)
+            resp = {"ok": False, "error": "browser extension timed out"}
+        conn.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+    except Exception as exc:
+        try:
+            conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+    finally:
+        conn.close()
+
+
+def rpc_server():
+    try:
+        if os.path.exists(BRIDGE_SOCK):
+            os.unlink(BRIDGE_SOCK)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(BRIDGE_SOCK)
+    os.chmod(BRIDGE_SOCK, 0o600)
+    srv.listen(16)
+    while True:
+        try:
+            conn, _ = srv.accept()
+            threading.Thread(target=handle_rpc_client, args=(conn,), daemon=True).start()
+        except OSError:
+            break
+
+
+def main():
+    threading.Thread(target=rpc_server, daemon=True).start()
+    try:
+        while True:
+            msg = read_native_message()
+            if msg is None:
+                break
+            req_id = msg.get("reqId")
+            if req_id:
+                with pending_lock:
+                    q = pending_map.pop(req_id, None)
+                if q is not None:
+                    q.put(msg)
+                continue
+            if msg.get("type") == "handoff.laptop_tab":
+                try:
+                    send_to_omalexy(msg.get("url", ""), msg.get("title", ""))
+                except OSError:
+                    pass
+                # Note: persistent connectNative callers ignore unsolicited acks unless reqId is set.
+    finally:
+        try:
+            if os.path.exists(BRIDGE_SOCK):
+                os.unlink(BRIDGE_SOCK)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

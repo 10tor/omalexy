@@ -1,6 +1,8 @@
 /build/
+/.omalexy
 /android/.gradle/
 /android/.kotlin/
 /android/build/
 /android/app/build/
+/android/watch/build/
 /android/local.properties

@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Omalexy AI Web & Tab Bridge",
+  "version": "0.2.0",
+  "description": "Zero-click tab handoff and live DOM website control for Omalexy voice & AI",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1fBY/FRZlFWN44JU/1Hg2aAj7NaBe9J3W+bgdN3RhGUL0hlGue48T7zNyWeHcVKc970dcUoMEJNwUw40BoJUUhI5ZE9cC9CGGdXk+NcVnapnl1ISQp1HQnR50SFKVzjJJOSGeFfzpVboILNMhvBzQJtFFpGmHra7W0DNGWrxKpWECpE3eex9OZFrmn+YGfR1uq2z7M/BQDPD/oh6ANmfd/ySeedo+ypTwLEamm4m5YQ0xpzN0P6+ycI/t/FLdIBmp/7pT9t9D2YElsfsWBdK6rLYRaucpAImSpBQ/VB9BbJqYIbmgYzQYgM9yy8TjL+Zp66mtugTrG1Of+AMXM2mZQIDAQAB",
+  "permissions": ["tabs", "scripting", "nativeMessaging"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Send Tab to Phone (Omalexy)"
+  }
+}

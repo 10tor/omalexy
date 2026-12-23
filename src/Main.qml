@@ -1,17 +1,18 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import QtQuick.Controls.impl
 import QtQuick.Layouts
 
 ApplicationWindow {
     id: win
-    width: 1120
-    height: 740
+    width: 1280
+    height: 800
     minimumWidth: 800
     minimumHeight: 560
     visible: true
-    title: "Omarlexy"
-    color: theme.background
+    title: "Omalexy"
+    color: canvasBg
 
     Material.theme: theme.light ? Material.Light : Material.Dark
     Material.accent: theme.accent
@@ -23,31 +24,48 @@ ApplicationWindow {
     property int inputFocusCount: 0
     readonly property bool typing: help.opened || cmdDialog.opened || inputFocusCount > 0
 
-    // Liquid Glass surface tokens derived live from the Omarchy theme.
-    readonly property int glassRadius: Math.max(18, theme.radius)
-    readonly property int cardRadius: Math.max(14, theme.radius)
-    readonly property int itemRadius: Math.max(10, theme.radius)
-    readonly property color glassSurface: theme.light
-        ? Qt.rgba(1, 1, 1, 0.78)
-        : Qt.rgba(1, 1, 1, 0.055)
+    // Vercel-inspired monochrome + Omarchy live theme tokens
+    readonly property color canvasBg: theme.light
+        ? theme.background
+        : (Qt.colorEqual(theme.background, "#0e0e10") ? "#0a0a0a" : theme.background)
+    readonly property color sidebarBg: theme.light
+        ? Qt.rgba(0, 0, 0, 0.025)
+        : (Qt.colorEqual(theme.background, "#0e0e10") ? "#0e0e0e" : Qt.darker(theme.background, 1.12))
+    readonly property color hairlineDivider: theme.light
+        ? Qt.rgba(0, 0, 0, 0.09)
+        : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.11)
+    readonly property color tonalSurface: theme.light
+        ? Qt.rgba(0, 0, 0, 0.05)
+        : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.065)
+    readonly property color pillPrimaryBg: theme.light
+        ? "#171717"
+        : (Qt.colorEqual(theme.accent, "#FFD60A") ? "#ededed" : theme.accent)
+    readonly property color pillPrimaryFg: theme.light
+        ? "#ffffff"
+        : (Qt.colorEqual(theme.accent, "#FFD60A") ? "#0a0a0a" : theme.accentForeground)
+    readonly property string monoFontFamily: "JetBrainsMono Nerd Font, monospace"
+
+    // Surface tokens derived live from the Omarchy theme.
+    readonly property int glassRadius: Math.max(12, theme.radius)
+    readonly property int cardRadius: Math.max(10, theme.radius)
+    readonly property int itemRadius: Math.max(8, theme.radius)
+    readonly property color glassSurface: sidebarBg
     readonly property color glassCard: theme.light
-        ? Qt.rgba(1, 1, 1, 0.90)
-        : Qt.rgba(1, 1, 1, 0.075)
+        ? Qt.rgba(1, 1, 1, 0.92)
+        : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.045)
     readonly property color glassInset: theme.light
         ? Qt.rgba(0, 0, 0, 0.045)
-        : Qt.rgba(0, 0, 0, 0.28)
-    readonly property color glassBorder: theme.light
-        ? Qt.rgba(0, 0, 0, 0.12)
-        : Qt.rgba(1, 1, 1, 0.16)
+        : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.06)
+    readonly property color glassBorder: hairlineDivider
     readonly property color glassHighlight: theme.light
         ? Qt.rgba(1, 1, 1, 0.95)
-        : Qt.rgba(1, 1, 1, 0.24)
-    readonly property color glassAccentFill: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, theme.light ? 0.16 : 0.22)
-    readonly property color glassAccentBorder: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.52)
+        : Qt.rgba(1, 1, 1, 0.12)
+    readonly property color glassAccentFill: tonalSurface
+    readonly property color glassAccentBorder: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.42)
     readonly property color dangerColor: theme.colors.red || "#FF453A"
-    readonly property color successColor: theme.colors.green || "#30D158"
-    readonly property color mutedText: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.72)
-    readonly property color subtleText: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.52)
+    readonly property color successColor: theme.colors.green || "#3291FF"
+    readonly property color mutedText: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.68)
+    readonly property color subtleText: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.44)
 
     Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "F1"; onActivated: help.opened ? help.close() : help.open() }
@@ -59,6 +77,7 @@ ApplicationWindow {
     Shortcut { sequence: "4"; enabled: !win.typing; onActivated: win.mode = 3 }
     Shortcut { sequence: "5"; enabled: !win.typing; onActivated: win.mode = 4 }
     Shortcut { sequence: "6"; enabled: !win.typing; onActivated: win.mode = 5 }
+    Shortcut { sequence: "7"; enabled: !win.typing; onActivated: win.mode = 6 }
     Shortcut { sequence: "F"; enabled: !win.typing; onActivated: backend.sendFilesPrompt() }
     Shortcut { sequence: "R"; enabled: !win.typing; onActivated: backend.ringPhone(true) }
     Shortcut { sequence: "C"; enabled: !win.typing; onActivated: backend.sendClipboardNow() }
@@ -85,7 +104,74 @@ ApplicationWindow {
     Shortcut {
         sequence: "Escape"
         enabled: !win.typing
-        onActivated: win.mode = 0
+        onActivated: win.mode = backend.phoneConnected ? 1 : 0
+    }
+
+    Connections {
+        target: backend
+        function onConnectionChanged() {
+            if (backend.phoneConnected && win.mode === 0)
+                win.mode = 1
+        }
+    }
+
+    function normalizeDigits(raw) {
+        return String(raw || "").replace(/[^0-9]/g, "")
+    }
+
+    function contactNameFor(addr) {
+        const clean = String(addr || "").trim()
+        if (!clean) return ""
+        const digits = normalizeDigits(clean)
+        const list = backend.phoneContacts || []
+        for (let i = 0; i < list.length; ++i) {
+            const c = list[i]
+            const cNum = String(c.number || "").trim()
+            if (cNum === clean) return c.name || clean
+            const cDigits = normalizeDigits(cNum)
+            if (digits.length >= 7 && cDigits.length >= 7 &&
+                (cDigits.endsWith(digits.slice(-7)) || digits.endsWith(cDigits.slice(-7)))) {
+                return c.name || clean
+            }
+        }
+        return clean
+    }
+
+    function findThreadIdForAddress(addr) {
+        const digits = normalizeDigits(addr)
+        const threads = backend.smsThreads || []
+        for (let i = 0; i < threads.length; ++i) {
+            const t = threads[i]
+            if (String(t.address || "").trim() === String(addr || "").trim())
+                return t.threadId || ""
+            const tDigits = normalizeDigits(t.address)
+            if (digits.length >= 7 && tDigits.length >= 7 &&
+                (tDigits.endsWith(digits.slice(-7)) || digits.endsWith(tDigits.slice(-7)))) {
+                return t.threadId || ""
+            }
+        }
+        return ""
+    }
+
+    function formatEventTime(startMs, allDay) {
+        if (!startMs || startMs <= 0) return ""
+        const d = new Date(startMs)
+        return allDay
+            ? Qt.formatDate(d, "ddd, MMM d") + " · " + qsTr("All day")
+            : Qt.formatDateTime(d, "ddd, MMM d · hh:mm")
+    }
+
+    component PhSvgIcon: IconImage {
+        property url iconSource: ""
+        property color iconColor: theme.foreground
+        property int iconSize: 16
+        width: iconSize
+        height: iconSize
+        source: iconSource
+        sourceSize.width: iconSize
+        sourceSize.height: iconSize
+        color: iconColor
+        smooth: true
     }
 
     component GlassPillButton: Button {
@@ -94,63 +180,44 @@ ApplicationWindow {
         property bool danger: false
         focusPolicy: Qt.NoFocus
         Material.roundedScale: theme.radius
-        implicitHeight: 38
+        implicitHeight: 36
         leftPadding: 16
         rightPadding: 16
         topPadding: 0
         bottomPadding: 0
 
-        scale: btn.enabled ? (btn.down ? 0.94 : (btn.hovered ? 1.018 : 1.0)) : 1.0
+        scale: btn.enabled ? (btn.down ? 0.96 : 1.0) : 1.0
         Behavior on scale {
             NumberAnimation {
-                duration: 150
-                easing.type: Easing.OutBack
-                easing.overshoot: 1.35
+                duration: 120
+                easing.type: Easing.OutCubic
             }
         }
 
         background: Rectangle {
             radius: height / 2
             color: !btn.enabled
-                ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.05)
+                ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.04)
                 : btn.primary
-                    ? (btn.down ? Qt.darker(theme.accent, 1.1) : (btn.hovered ? Qt.lighter(theme.accent, 1.07) : theme.accent))
+                    ? (btn.down ? Qt.darker(win.pillPrimaryBg, 1.1) : (btn.hovered ? Qt.lighter(win.pillPrimaryBg, 1.06) : win.pillPrimaryBg))
                     : btn.danger
                         ? Qt.rgba(win.dangerColor.r, win.dangerColor.g, win.dangerColor.b, btn.down ? 0.28 : (btn.hovered ? 0.22 : 0.14))
-                        : (btn.down ? win.glassInset : (btn.hovered ? win.glassCard : win.glassSurface))
-            border.width: 1
-            border.color: !btn.enabled
-                ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.10)
-                : btn.primary
-                    ? win.glassHighlight
-                    : btn.danger
-                        ? Qt.rgba(win.dangerColor.r, win.dangerColor.g, win.dangerColor.b, 0.45)
-                        : win.glassBorder
+                        : (btn.down ? win.glassInset : (btn.hovered ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.11) : win.tonalSurface))
+            border.width: btn.danger ? 1 : 0
+            border.color: btn.danger
+                ? Qt.rgba(win.dangerColor.r, win.dangerColor.g, win.dangerColor.b, 0.45)
+                : "transparent"
 
-            Behavior on color { ColorAnimation { duration: 130 } }
-            Behavior on border.color { ColorAnimation { duration: 150 } }
-
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.leftMargin: parent.radius * 0.65
-                anchors.rightMargin: parent.radius * 0.65
-                anchors.topMargin: 1
-                height: 1
-                color: win.glassHighlight
-                opacity: btn.enabled ? (btn.hovered ? 0.72 : 0.45) : 0.10
-                Behavior on opacity { NumberAnimation { duration: 140 } }
-            }
+            Behavior on color { ColorAnimation { duration: 120 } }
         }
         contentItem: Label {
             text: btn.text
             font.pixelSize: 13
-            font.weight: btn.primary ? Font.DemiBold : Font.Medium
+            font.weight: Font.Medium
             color: !btn.enabled
                 ? win.subtleText
                 : btn.primary
-                    ? theme.accentForeground
+                    ? win.pillPrimaryFg
                     : (btn.danger ? win.dangerColor : theme.foreground)
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
@@ -165,20 +232,7 @@ ApplicationWindow {
 
         Rectangle {
             anchors.fill: parent
-            gradient: Gradient {
-                GradientStop {
-                    position: 0.0
-                    color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, theme.light ? 0.10 : 0.12)
-                }
-                GradientStop {
-                    position: 0.48
-                    color: Qt.rgba(theme.background.r, theme.background.g, theme.background.b, 0.0)
-                }
-                GradientStop {
-                    position: 1.0
-                    color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, theme.light ? 0.05 : 0.06)
-                }
-            }
+            color: win.canvasBg
         }
 
         DropArea {
@@ -199,168 +253,187 @@ ApplicationWindow {
 
         RowLayout {
             anchors.fill: parent
-            anchors.margins: 14
-            spacing: 14
+            spacing: 0
 
-            // Floating Liquid Glass Sidebar
+            // 240px Left Sidebar (#0E0E0E with 1px right hairline)
             Rectangle {
-                Layout.preferredWidth: 256
+                Layout.preferredWidth: 240
                 Layout.fillHeight: true
-                radius: win.glassRadius
-                color: win.glassSurface
-                border.width: 1
-                border.color: win.glassBorder
+                color: win.sidebarBg
 
                 Rectangle {
-                    anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
-                    anchors.leftMargin: 20
-                    anchors.rightMargin: 20
-                    anchors.topMargin: 1
-                    height: 1
-                    color: win.glassHighlight
-                    opacity: 0.7
+                    anchors.bottom: parent.bottom
+                    width: 1
+                    color: win.hairlineDivider
                 }
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 14
-                    spacing: 10
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    anchors.topMargin: 20
+                    anchors.bottomMargin: 16
+                    spacing: 14
 
-                    RowLayout {
+                    // Brand Header
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 10
+                        spacing: 8
 
-                        Rectangle {
-                            Layout.preferredWidth: 36
-                            Layout.preferredHeight: 36
-                            radius: 11
-                            color: theme.accent
-                            border.width: 1
-                            border.color: win.glassHighlight
-
-                            Label {
-                                anchors.centerIn: parent
-                                text: "O"
-                                font.pixelSize: 17
-                                font.bold: true
-                                color: theme.accentForeground
-                            }
-                        }
-
-                        ColumnLayout {
+                        RowLayout {
                             Layout.fillWidth: true
-                            spacing: 2
+                            spacing: 10
+
+                            PhSvgIcon {
+                                iconSource: "qrc:/omalexy.svg"
+                                iconSize: 26
+                                iconColor: theme.foreground
+                            }
 
                             Label {
                                 Layout.fillWidth: true
-                                text: "Omarlexy"
+                                text: "Omalexy"
                                 font.pixelSize: 17
-                                font.bold: true
+                                font.weight: Font.DemiBold
+                                color: theme.foreground
                             }
 
-                            RowLayout {
+                            ToolButton {
+                                visible: backend.phoneConnected
+                                implicitWidth: 28
+                                implicitHeight: 28
+                                padding: 0
+                                ToolTip.visible: hovered
+                                ToolTip.text: qsTr("Devices & Link")
+                                onClicked: win.mode = 0
+                                background: Rectangle {
+                                    radius: 6
+                                    color: parent.hovered ? win.tonalSurface : "transparent"
+                                }
+                                contentItem: PhSvgIcon {
+                                    anchors.centerIn: parent
+                                    iconSource: "qrc:/icons/qr_code.svg"
+                                    iconSize: 15
+                                    iconColor: win.mode === 0 ? theme.foreground : win.mutedText
+                                }
+                            }
+
+                            ToolButton {
+                                visible: backend.phoneConnected
+                                implicitWidth: 28
+                                implicitHeight: 28
+                                padding: 0
+                                ToolTip.visible: hovered
+                                ToolTip.text: qsTr("Disconnect")
+                                onClicked: backend.disconnectPhone()
+                                background: Rectangle {
+                                    radius: 6
+                                    color: parent.hovered ? Qt.rgba(win.dangerColor.r, win.dangerColor.g, win.dangerColor.b, 0.16) : "transparent"
+                                }
+                                contentItem: PhSvgIcon {
+                                    anchors.centerIn: parent
+                                    iconSource: "qrc:/icons/power.svg"
+                                    iconSize: 15
+                                    iconColor: parent.hovered ? win.dangerColor : win.mutedText
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                Layout.preferredWidth: 6
+                                Layout.preferredHeight: 6
+                                radius: 3
+                                color: backend.phoneConnected ? win.successColor : "#3291FF"
+                                Behavior on color { ColorAnimation { duration: 240 } }
+                            }
+
+                            Label {
+                                objectName: "connectionStatus"
                                 Layout.fillWidth: true
-                                spacing: 6
-
-                                Rectangle {
-                                    Layout.preferredWidth: 8
-                                    Layout.preferredHeight: 8
-                                    radius: 4
-                                    color: backend.phoneConnected ? win.successColor : win.subtleText
-                                    Behavior on color { ColorAnimation { duration: 240 } }
-
-                                    SequentialAnimation on scale {
-                                        running: backend.phoneConnected
-                                        loops: Animation.Infinite
-                                        NumberAnimation { to: 1.32; duration: 900; easing.type: Easing.InOutSine }
-                                        NumberAnimation { to: 1.0; duration: 900; easing.type: Easing.InOutSine }
-                                    }
-                                }
-
-                                Label {
-                                    objectName: "connectionStatus"
-                                    Layout.fillWidth: true
-                                    elide: Text.ElideRight
-                                    font.pixelSize: 11
-                                    color: win.mutedText
-                                    text: backend.phoneConnected
-                                        ? qsTr("%1 · %2%").arg(backend.deviceName).arg(backend.phoneBattery >= 0 ? backend.phoneBattery : "--")
-                                        : qsTr("Waiting on %1:%2").arg(backend.localIp).arg(backend.tlsPort)
-                                }
+                                elide: Text.ElideRight
+                                font.pixelSize: 11
+                                font.family: win.monoFontFamily
+                                color: win.mutedText
+                                text: backend.phoneConnected
+                                    ? qsTr("%1 · %2%").arg(backend.deviceName).arg(backend.phoneBattery >= 0 ? backend.phoneBattery : "--")
+                                    : qsTr("Waiting on %1:%2").arg(backend.localIp).arg(backend.tlsPort)
                             }
                         }
                     }
 
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 1
-                        color: win.glassBorder
-                    }
-
+                    // Navigation Rows with Shortcut Pills (Connect & Pair hides automatically once connected)
                     ListView {
                         id: navList
                         objectName: "navList"
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
-                        spacing: 5
-                        currentIndex: win.mode
-                        model: [
-                            { title: qsTr("Connect & Pair"), key: "1" },
-                            { title: qsTr("Share & Clipboard"), key: "2" },
-                            { title: qsTr("Device Files"), key: "3" },
-                            { title: qsTr("Notifications & SMS"), key: "4" },
-                            { title: qsTr("Mirror & Camera"), key: "5" },
-                            { title: qsTr("Remote & Security"), key: "6" }
-                        ]
+                        spacing: 4
+                        model: {
+                            const items = []
+                            if (!backend.phoneConnected) {
+                                items.push({ title: qsTr("Connect & Pair"), key: "1", icon: "qrc:/icons/qr_code.svg", page: 0 })
+                            }
+                            items.push({ title: qsTr("Share & Clipboard"), key: "2", icon: "qrc:/icons/clipboard_text.svg", page: 1 })
+                            items.push({ title: qsTr("Device Files"), key: "3", icon: "qrc:/icons/folder.svg", page: 2 })
+                            items.push({ title: qsTr("Calls & Messages"), key: "7", icon: "qrc:/icons/phone.svg", page: 6 })
+                            items.push({ title: qsTr("Notifications & Events"), key: "4", icon: "qrc:/icons/bell.svg", page: 3 })
+                            items.push({ title: qsTr("Mirror & Camera"), key: "5", icon: "qrc:/icons/camera.svg", page: 4 })
+                            items.push({ title: qsTr("Remote & Security"), key: "6", icon: "qrc:/icons/lock_simple.svg", page: 5 })
+                            return items
+                        }
                         delegate: Rectangle {
                             required property int index
                             required property var modelData
-                            readonly property bool selected: win.mode === index
+                            readonly property bool selected: win.mode === modelData.page
                             width: ListView.view.width
-                            height: 42
-                            radius: height / 2
-                            color: selected ? win.glassAccentFill : (navHover.hovered ? win.glassCard : "transparent")
-                            border.width: 1
-                            border.color: selected ? win.glassAccentBorder : "transparent"
-                            scale: navMouse.pressed ? 0.96 : (navHover.hovered ? 1.012 : 1.0)
+                            height: 36
+                            radius: 6
+                            color: selected ? win.tonalSurface : (navHover.hovered ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.04) : "transparent")
 
-                            Behavior on color { ColorAnimation { duration: 150 } }
-                            Behavior on border.color { ColorAnimation { duration: 150 } }
-                            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutBack; easing.overshoot: 1.25 } }
+                            Behavior on color { ColorAnimation { duration: 120 } }
 
                             HoverHandler { id: navHover }
 
                             RowLayout {
                                 anchors.fill: parent
-                                anchors.leftMargin: 14
-                                anchors.rightMargin: 12
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
                                 spacing: 8
+
+                                PhSvgIcon {
+                                    iconSource: modelData.icon
+                                    iconSize: 16
+                                    iconColor: selected ? theme.foreground : win.mutedText
+                                }
 
                                 Label {
                                     Layout.fillWidth: true
                                     text: modelData.title
                                     elide: Text.ElideRight
                                     font.pixelSize: 13
-                                    font.weight: selected ? Font.DemiBold : Font.Medium
+                                    font.weight: selected ? Font.Medium : Font.Normal
                                     color: selected ? theme.foreground : win.mutedText
-                                    Behavior on color { ColorAnimation { duration: 150 } }
+                                    Behavior on color { ColorAnimation { duration: 120 } }
                                 }
 
                                 Rectangle {
-                                    Layout.preferredWidth: 22
-                                    Layout.preferredHeight: 22
-                                    radius: 11
-                                    color: selected ? theme.accent : win.glassInset
-                                    Behavior on color { ColorAnimation { duration: 170 } }
+                                    Layout.preferredWidth: 20
+                                    Layout.preferredHeight: 18
+                                    radius: 4
+                                    color: selected ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.10) : win.tonalSurface
                                     Label {
                                         anchors.centerIn: parent
                                         text: modelData.key
                                         font.pixelSize: 11
-                                        font.bold: selected
-                                        color: selected ? theme.accentForeground : win.mutedText
+                                        font.family: win.monoFontFamily
+                                        color: selected ? theme.foreground : win.subtleText
                                     }
                                 }
                             }
@@ -368,7 +441,7 @@ ApplicationWindow {
                             MouseArea {
                                 id: navMouse
                                 anchors.fill: parent
-                                onClicked: win.mode = index
+                                onClicked: win.mode = modelData.page
                             }
                         }
                     }
@@ -536,89 +609,55 @@ ApplicationWindow {
                         }
                     }
 
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-                        visible: (backend.phoneConnected || backend.hfpConnected) && backend.incomingCallText === ""
-
-                        TextField {
-                            id: sidebarDialInput
-                            Layout.fillWidth: true
-                            placeholderText: qsTr("Call number...")
-                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
-                            onAccepted: {
-                                if (text.trim() !== "") {
-                                    backend.dialNumber(text)
-                                    text = ""
-                                }
-                            }
-                        }
-                        GlassPillButton {
-                            leftPadding: 12
-                            rightPadding: 12
-                            text: qsTr("Call")
-                            primary: true
-                            enabled: sidebarDialInput.text.trim() !== ""
-                            onClicked: {
-                                backend.dialNumber(sidebarDialInput.text)
-                                sidebarDialInput.text = ""
-                            }
-                        }
-                    }
-
                     GlassPillButton {
                         id: ringBtn
                         objectName: "ringPhoneButton"
                         Layout.fillWidth: true
+                        visible: backend.phoneConnected
                         text: qsTr("Ring Device")
                         primary: backend.phoneConnected
                         enabled: backend.phoneConnected
                         onClicked: backend.ringPhone(true)
                     }
 
+                    // Quiet Bottom Hint separated by 1px hairline
                     Rectangle {
                         Layout.fillWidth: true
-                        implicitHeight: statusFoot.implicitHeight + 14
-                        radius: 10
-                        color: win.glassInset
-                        border.width: 1
-                        border.color: win.glassBorder
+                        Layout.preferredHeight: 1
+                        color: win.hairlineDivider
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
 
                         Label {
-                            id: statusFoot
-                            anchors.fill: parent
-                            anchors.margins: 7
+                            Layout.fillWidth: true
                             font.pixelSize: 11
-                            color: backend.statusIsError ? win.dangerColor : win.mutedText
-                            wrapMode: Text.Wrap
-                            maximumLineCount: 2
+                            font.family: win.monoFontFamily
+                            color: backend.statusIsError ? win.dangerColor : win.subtleText
                             elide: Text.ElideRight
-                            text: backend.statusText !== "" ? backend.statusText : qsTr("Press ? for shortcuts")
+                            text: backend.statusText !== "" ? backend.statusText : qsTr("? Shortcuts")
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: help.open()
+                            }
+                        }
+
+                        Label {
+                            font.pixelSize: 11
+                            font.family: win.monoFontFamily
+                            color: win.subtleText
+                            text: "v2.4"
                         }
                     }
                 }
             }
 
-            // Floating Liquid Glass Main Content Pane
-            Rectangle {
+            // Open Main Content Canvas (#0A0A0A, zero outer card box)
+            Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                radius: win.glassRadius
-                color: win.glassSurface
-                border.width: 1
-                border.color: win.glassBorder
-
-                Rectangle {
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.leftMargin: 24
-                    anchors.rightMargin: 24
-                    anchors.topMargin: 1
-                    height: 1
-                    color: win.glassHighlight
-                    opacity: 0.7
-                }
 
                 NumberAnimation {
                     id: pageFadeAnim
@@ -643,38 +682,39 @@ ApplicationWindow {
                         }
                     }
 
-                    // Page 0: Connect & Pair
+                    // Page 0: Connect & Pair (Cardless 2-Column Layout + 1px Hairlines)
                     Item {
                         ScrollView {
                             id: pairScroll
                             anchors.fill: parent
-                            anchors.margins: 24
+                            anchors.margins: 32
                             contentWidth: availableWidth
                             clip: true
 
                             ColumnLayout {
-                                width: pairScroll.availableWidth
-                                spacing: 18
+                                width: Math.min(pairScroll.availableWidth, 920)
+                                spacing: 26
 
+                                // Editorial Header
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 12
 
                                     ColumnLayout {
                                         Layout.fillWidth: true
-                                        spacing: 4
+                                        spacing: 6
 
                                         Label {
                                             Layout.fillWidth: true
                                             text: qsTr("Device & Omarchy Link")
-                                            font.pixelSize: 24
-                                            font.bold: true
+                                            font.pixelSize: 28
+                                            font.weight: Font.DemiBold
                                         }
 
                                         Label {
                                             Layout.fillWidth: true
                                             wrapMode: Text.Wrap
-                                            font.pixelSize: 13
+                                            font.pixelSize: 15
                                             color: win.mutedText
                                             text: backend.phoneConnected
                                                 ? qsTr("Connected to %1 (%2) at %3. Battery %4%%5.")
@@ -683,7 +723,7 @@ ApplicationWindow {
                                                     .arg(backend.deviceIp)
                                                     .arg(backend.phoneBattery >= 0 ? backend.phoneBattery : 0)
                                                     .arg(backend.phoneCharging ? qsTr(" charging") : "")
-                                                : qsTr("Scan the Pair QR in the Omarlexy Android app, or scan the Web & APK QR from any phone, tablet, or computer.")
+                                                : qsTr("Scan the Pair QR in the Omalexy Android app, or scan the Web & APK QR from any phone, tablet, or computer.")
                                         }
                                     }
 
@@ -695,172 +735,185 @@ ApplicationWindow {
                                     }
                                 }
 
+                                // Open 2-Column QR Pairing Area separated by 1px vertical hairline
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 16
+                                    spacing: 32
 
-                                    Rectangle {
+                                    // Left Column: Pair Device QR
+                                    ColumnLayout {
                                         Layout.fillWidth: true
-                                        Layout.fillHeight: true
-                                        implicitHeight: pairCol.implicitHeight + 32
-                                        radius: win.cardRadius
-                                        color: win.glassCard
-                                        border.width: 1
-                                        border.color: win.glassBorder
+                                        Layout.alignment: Qt.AlignTop
+                                        spacing: 14
+
+                                        Label {
+                                            text: qsTr("PAIR DEVICE QR")
+                                            font.pixelSize: 11
+                                            font.weight: Font.Medium
+                                            font.family: win.monoFontFamily
+                                            color: win.subtleText
+                                        }
+
+                                        Rectangle {
+                                            Layout.preferredWidth: 180
+                                            Layout.preferredHeight: 180
+                                            radius: 12
+                                            color: "white"
+
+                                            Image {
+                                                anchors.fill: parent
+                                                anchors.margins: 10
+                                                source: backend.pairQrSource
+                                                sourceSize.width: 440
+                                                sourceSize.height: 440
+                                                fillMode: Image.PreserveAspectFit
+                                                smooth: false
+                                            }
+                                        }
 
                                         ColumnLayout {
-                                            id: pairCol
-                                            anchors.fill: parent
-                                            anchors.margins: 16
-                                            spacing: 12
-
-                                            Label {
-                                                Layout.alignment: Qt.AlignHCenter
-                                                text: qsTr("Pair Device QR")
-                                                font.pixelSize: 15
-                                                font.weight: Font.DemiBold
-                                            }
+                                            spacing: 4
 
                                             Rectangle {
-                                                Layout.alignment: Qt.AlignHCenter
-                                                Layout.preferredWidth: 192
-                                                Layout.preferredHeight: 192
-                                                radius: win.itemRadius
-                                                color: "white"
-
-                                                Image {
-                                                    anchors.fill: parent
-                                                    anchors.margins: 4
-                                                    source: backend.pairQrSource
-                                                    sourceSize.width: 440
-                                                    sourceSize.height: 440
-                                                    fillMode: Image.PreserveAspectFit
-                                                    smooth: false
-                                                }
-                                            }
-
-                                            Rectangle {
-                                                Layout.alignment: Qt.AlignHCenter
-                                                implicitWidth: codeLbl.implicitWidth + 28
-                                                implicitHeight: codeLbl.implicitHeight + 12
-                                                radius: win.itemRadius
-                                                color: win.glassInset
-                                                border.width: 1
-                                                border.color: win.glassAccentBorder
+                                                implicitWidth: codeLbl.implicitWidth + 24
+                                                implicitHeight: codeLbl.implicitHeight + 10
+                                                radius: height / 2
+                                                color: win.tonalSurface
 
                                                 Label {
                                                     id: codeLbl
                                                     objectName: "pairingCodeLabel"
                                                     anchors.centerIn: parent
                                                     text: qsTr("Code: %1").arg(backend.pairingCode)
-                                                    font.pixelSize: 18
-                                                    font.bold: true
-                                                    font.family: "monospace"
-                                                    color: theme.accent
+                                                    font.pixelSize: 15
+                                                    font.weight: Font.Medium
+                                                    font.family: win.monoFontFamily
+                                                    color: theme.foreground
                                                 }
                                             }
 
                                             Label {
-                                                Layout.alignment: Qt.AlignHCenter
                                                 text: "%1:%2".arg(backend.localIp).arg(backend.tlsPort)
-                                                font.pixelSize: 12
+                                                font.pixelSize: 11
+                                                font.family: win.monoFontFamily
                                                 color: win.mutedText
                                             }
+                                        }
 
-                                            RowLayout {
-                                                Layout.alignment: Qt.AlignHCenter
-                                                spacing: 8
+                                        RowLayout {
+                                            spacing: 8
 
-                                                GlassPillButton {
-                                                    text: qsTr("Copy Code")
-                                                    onClicked: backend.copyPairingCode()
-                                                }
+                                            GlassPillButton {
+                                                text: qsTr("Copy Code")
+                                                onClicked: backend.copyPairingCode()
+                                            }
 
-                                                GlassPillButton {
-                                                    text: qsTr("New Code")
-                                                    primary: true
-                                                    onClicked: backend.regenerateCode()
-                                                }
+                                            GlassPillButton {
+                                                text: qsTr("New Code")
+                                                primary: true
+                                                onClicked: backend.regenerateCode()
                                             }
                                         }
                                     }
 
+                                    // 1px Vertical Hairline Divider
                                     Rectangle {
-                                        Layout.fillWidth: true
+                                        Layout.preferredWidth: 1
                                         Layout.fillHeight: true
-                                        implicitHeight: apkCol.implicitHeight + 32
-                                        radius: win.cardRadius
-                                        color: win.glassCard
-                                        border.width: 1
-                                        border.color: win.glassBorder
+                                        color: win.hairlineDivider
+                                    }
+
+                                    // Right Column: APK & Web Companion
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        Layout.alignment: Qt.AlignTop
+                                        spacing: 14
+
+                                        Label {
+                                            text: qsTr("APK & WEB COMPANION")
+                                            font.pixelSize: 11
+                                            font.weight: Font.Medium
+                                            font.family: win.monoFontFamily
+                                            color: win.subtleText
+                                        }
+
+                                        Rectangle {
+                                            Layout.preferredWidth: 180
+                                            Layout.preferredHeight: 180
+                                            radius: 12
+                                            color: "white"
+
+                                            Image {
+                                                anchors.fill: parent
+                                                anchors.margins: 10
+                                                source: backend.apkQrSource
+                                                sourceSize.width: 440
+                                                sourceSize.height: 440
+                                                fillMode: Image.PreserveAspectFit
+                                                smooth: false
+                                            }
+                                        }
 
                                         ColumnLayout {
-                                            id: apkCol
-                                            anchors.fill: parent
-                                            anchors.margins: 16
-                                            spacing: 12
+                                            Layout.fillWidth: true
+                                            spacing: 4
 
                                             Label {
-                                                Layout.alignment: Qt.AlignHCenter
-                                                text: qsTr("APK & Web Companion")
+                                                Layout.fillWidth: true
+                                                text: "http://%1:%2/".arg(backend.localIp).arg(backend.httpPort)
                                                 font.pixelSize: 15
-                                                font.weight: Font.DemiBold
-                                            }
-
-                                            Rectangle {
-                                                Layout.alignment: Qt.AlignHCenter
-                                                Layout.preferredWidth: 192
-                                                Layout.preferredHeight: 192
-                                                radius: win.itemRadius
-                                                color: "white"
-
-                                                Image {
-                                                    anchors.fill: parent
-                                                    anchors.margins: 4
-                                                    source: backend.apkQrSource
-                                                    sourceSize.width: 440
-                                                    sourceSize.height: 440
-                                                    fillMode: Image.PreserveAspectFit
-                                                    smooth: false
-                                                }
+                                                font.weight: Font.Medium
+                                                font.family: win.monoFontFamily
+                                                color: theme.foreground
+                                                elide: Text.ElideRight
                                             }
 
                                             Label {
                                                 Layout.fillWidth: true
-                                                horizontalAlignment: Text.AlignHCenter
                                                 wrapMode: Text.Wrap
-                                                font.pixelSize: 12
+                                                font.pixelSize: 11
+                                                font.family: win.monoFontFamily
+                                                color: win.mutedText
                                                 text: backend.apkAvailable
                                                     ? qsTr("Open http://%1:%2/ on any device for Web Companion or APK").arg(backend.localIp).arg(backend.httpPort)
                                                     : qsTr("Web Companion: http://%1:%2/ (APK not built yet)").arg(backend.localIp).arg(backend.httpPort)
-                                                color: win.mutedText
                                             }
+                                        }
 
-                                            Item { Layout.fillHeight: true }
-
-                                            GlassPillButton {
-                                                Layout.alignment: Qt.AlignHCenter
-                                                text: qsTr("Install APK via ADB")
-                                                enabled: backend.apkAvailable && backend.adbAvailable
-                                                onClicked: backend.installApkOnPhone()
-                                            }
+                                        GlassPillButton {
+                                            text: qsTr("Install APK via ADB")
+                                            enabled: backend.apkAvailable && backend.adbAvailable
+                                            onClicked: backend.installApkOnPhone()
                                         }
                                     }
                                 }
 
-                                Rectangle {
+                                // Hairline-Separated Row: Laptop Call Audio · Bluetooth
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    implicitHeight: callAudioRow.implicitHeight + 24
-                                    radius: win.cardRadius
-                                    color: win.glassCard
-                                    border.width: 1
-                                    border.color: backend.hfpConnected ? win.glassAccentBorder : win.glassBorder
+                                    spacing: 0
+
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
 
                                     RowLayout {
-                                        id: callAudioRow
-                                        anchors.fill: parent
-                                        anchors.margins: 12
-                                        spacing: 12
+                                        Layout.fillWidth: true
+                                        Layout.topMargin: 20
+                                        Layout.bottomMargin: 20
+                                        spacing: 14
+
+                                        Rectangle {
+                                            Layout.preferredWidth: 40
+                                            Layout.preferredHeight: 40
+                                            radius: 20
+                                            color: win.tonalSurface
+
+                                            PhSvgIcon {
+                                                anchors.centerIn: parent
+                                                iconSource: "qrc:/icons/bluetooth.svg"
+                                                iconSize: 20
+                                                iconColor: backend.hfpConnected ? win.successColor : theme.foreground
+                                            }
+                                        }
 
                                         ColumnLayout {
                                             Layout.fillWidth: true
@@ -869,14 +922,14 @@ ApplicationWindow {
                                             Label {
                                                 Layout.fillWidth: true
                                                 text: qsTr("Laptop Call Audio (Bluetooth)")
-                                                font.pixelSize: 14
-                                                font.weight: Font.DemiBold
+                                                font.pixelSize: 15
+                                                font.weight: Font.Medium
                                             }
 
                                             Label {
                                                 Layout.fillWidth: true
                                                 wrapMode: Text.Wrap
-                                                font.pixelSize: 12
+                                                font.pixelSize: 13
                                                 color: backend.hfpConnected ? win.successColor : win.mutedText
                                                 text: backend.callAudioActive
                                                     ? qsTr("Laptop mic & speaker active for phone call")
@@ -894,50 +947,70 @@ ApplicationWindow {
                                             onClicked: backend.enableLaptopCallAudio()
                                         }
                                     }
+
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
                                 }
 
-                                Label {
+                                // Paired Devices Hairline List
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    text: qsTr("Paired Devices")
-                                    font.pixelSize: 14
-                                    font.weight: Font.DemiBold
-                                }
+                                    spacing: 8
 
-                                Label {
-                                    Layout.fillWidth: true
-                                    visible: backend.pairedDevices.length === 0
-                                    text: qsTr("No devices paired yet.")
-                                    color: win.mutedText
-                                }
-
-                                Repeater {
-                                    model: backend.pairedDevices
-                                    delegate: Rectangle {
-                                        required property var modelData
+                                    Label {
                                         Layout.fillWidth: true
-                                        implicitHeight: 54
-                                        radius: win.itemRadius
-                                        color: win.glassCard
-                                        border.width: 1
-                                        border.color: win.glassBorder
+                                        text: qsTr("Paired Devices")
+                                        font.pixelSize: 11
+                                        font.weight: Font.Medium
+                                        font.family: win.monoFontFamily
+                                        color: win.subtleText
+                                    }
 
-                                        RowLayout {
-                                            anchors.fill: parent
-                                            anchors.leftMargin: 14
-                                            anchors.rightMargin: 12
-                                            spacing: 10
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: backend.pairedDevices.length === 0
+                                        text: qsTr("No devices paired yet.")
+                                        font.pixelSize: 13
+                                        color: win.mutedText
+                                    }
 
-                                            Label {
+                                    Repeater {
+                                        model: backend.pairedDevices
+                                        delegate: ColumnLayout {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            spacing: 0
+
+                                            RowLayout {
                                                 Layout.fillWidth: true
-                                                text: "%1 (%2)".arg(modelData.deviceName || qsTr("Android Device")).arg(modelData.model || "")
-                                                font.weight: Font.Medium
-                                                elide: Text.ElideRight
+                                                Layout.topMargin: 12
+                                                Layout.bottomMargin: 12
+                                                spacing: 12
+
+                                                Rectangle {
+                                                    Layout.preferredWidth: 8
+                                                    Layout.preferredHeight: 8
+                                                    radius: 4
+                                                    color: backend.phoneConnected && backend.deviceName === (modelData.deviceName || "")
+                                                        ? win.successColor
+                                                        : win.subtleText
+                                                }
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    text: "%1 (%2)".arg(modelData.deviceName || qsTr("Android Device")).arg(modelData.model || "")
+                                                    font.pixelSize: 14
+                                                    font.weight: Font.Medium
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                GlassPillButton {
+                                                    text: qsTr("Unpair")
+                                                    danger: true
+                                                    onClicked: backend.unpairDevice(modelData.deviceId)
+                                                }
                                             }
-                                            GlassPillButton {
-                                                text: qsTr("Unpair")
-                                                danger: true
-                                                onClicked: backend.unpairDevice(modelData.deviceId)
-                                            }
+
+                                            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
                                         }
                                     }
                                 }
@@ -947,133 +1020,142 @@ ApplicationWindow {
 
                     // Page 1: Share & Clipboard
                     Item {
-                        ColumnLayout {
+                        ScrollView {
+                            id: shareScroll
                             anchors.fill: parent
-                            anchors.margins: 24
-                            spacing: 14
+                            anchors.margins: 32
+                            contentWidth: availableWidth
+                            clip: true
 
-                            Label {
-                                text: qsTr("Share & Live Clipboard")
-                                font.pixelSize: 24
-                                font.bold: true
-                            }
+                            ColumnLayout {
+                                width: Math.min(shareScroll.availableWidth, 920)
+                                spacing: 24
 
-                            Rectangle {
-                                Layout.fillWidth: true
-                                implicitHeight: shareTopRow.implicitHeight + 20
-                                radius: win.cardRadius
-                                color: win.glassCard
-                                border.width: 1
-                                border.color: win.glassBorder
-
-                                RowLayout {
-                                    id: shareTopRow
-                                    anchors.fill: parent
-                                    anchors.margins: 10
-                                    spacing: 10
-
-                                    Switch {
-                                        text: qsTr("Auto-sync clipboard with connected device")
-                                        checked: backend.clipboardSyncEnabled
-                                        onToggled: backend.clipboardSyncEnabled = checked
-                                    }
-
-                                    Item { Layout.fillWidth: true }
-
-                                    GlassPillButton {
-                                        id: sendFilesBtn
-                                        text: qsTr("Send Files (F)")
-                                        primary: true
-                                        onClicked: backend.sendFilesPrompt()
-                                    }
-
-                                    GlassPillButton {
-                                        text: qsTr("Push Clipboard (C)")
-                                        onClicked: backend.sendClipboardNow()
-                                    }
-                                }
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 10
-
-                                TextField {
-                                    id: shareInput
+                                Label {
                                     Layout.fillWidth: true
-                                    Layout.alignment: Qt.AlignVCenter
-                                    placeholderText: qsTr("Type text or paste a URL to send to your device...")
-                                    onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
-                                    onAccepted: {
-                                        if (text.indexOf("http://") === 0 || text.indexOf("https://") === 0)
-                                            backend.sendUrlToPhone(text)
-                                        else
-                                            backend.sendTextToPhone(text)
-                                        text = ""
-                                    }
+                                    text: qsTr("Share & Live Clipboard")
+                                    font.pixelSize: 28
+                                    font.weight: Font.DemiBold
                                 }
-                                GlassPillButton {
-                                    Layout.alignment: Qt.AlignVCenter
-                                    text: qsTr("Send Text")
-                                    primary: true
-                                    onClicked: {
-                                        backend.sendTextToPhone(shareInput.text)
-                                        shareInput.text = ""
-                                    }
-                                }
-                                GlassPillButton {
-                                    Layout.alignment: Qt.AlignVCenter
-                                    text: qsTr("Open URL")
-                                    onClicked: {
-                                        backend.sendUrlToPhone(shareInput.text)
-                                        shareInput.text = ""
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                Layout.fillWidth: true
-                                visible: backend.transferStatus !== ""
-                                implicitHeight: 56
-                                radius: win.itemRadius
-                                color: win.glassCard
-                                border.width: 1
-                                border.color: win.glassBorder
 
                                 ColumnLayout {
-                                    anchors.fill: parent
-                                    anchors.margins: 12
-                                    spacing: 5
-                                    Label { text: backend.transferStatus; font.pixelSize: 12 }
+                                    Layout.fillWidth: true
+                                    spacing: 0
+
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Layout.topMargin: 16
+                                        Layout.bottomMargin: 16
+                                        spacing: 10
+
+                                        Switch {
+                                            text: qsTr("Auto-sync clipboard with connected device")
+                                            checked: backend.clipboardSyncEnabled
+                                            onToggled: backend.clipboardSyncEnabled = checked
+                                        }
+
+                                        Item { Layout.fillWidth: true }
+
+                                        GlassPillButton {
+                                            id: sendFilesBtn
+                                            text: qsTr("Send Files (F)")
+                                            primary: true
+                                            onClicked: backend.sendFilesPrompt()
+                                        }
+
+                                        GlassPillButton {
+                                            text: qsTr("Push Clipboard (C)")
+                                            onClicked: backend.sendClipboardNow()
+                                        }
+                                    }
+
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+
+                                    TextField {
+                                        id: shareInput
+                                        Layout.fillWidth: true
+                                        Layout.alignment: Qt.AlignVCenter
+                                        placeholderText: qsTr("Type text or paste a URL to send to your device...")
+                                        onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                        onAccepted: {
+                                            if (text.indexOf("http://") === 0 || text.indexOf("https://") === 0)
+                                                backend.sendUrlToPhone(text)
+                                            else
+                                                backend.sendTextToPhone(text)
+                                            text = ""
+                                        }
+                                    }
+                                    GlassPillButton {
+                                        Layout.alignment: Qt.AlignVCenter
+                                        text: qsTr("Send Text")
+                                        primary: true
+                                        onClicked: {
+                                            backend.sendTextToPhone(shareInput.text)
+                                            shareInput.text = ""
+                                        }
+                                    }
+                                    GlassPillButton {
+                                        Layout.alignment: Qt.AlignVCenter
+                                        text: qsTr("Open URL")
+                                        onClicked: {
+                                            backend.sendUrlToPhone(shareInput.text)
+                                            shareInput.text = ""
+                                        }
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    visible: backend.transferStatus !== ""
+                                    spacing: 8
+
+                                    Label {
+                                        text: backend.transferStatus
+                                        font.pixelSize: 12
+                                        font.family: win.monoFontFamily
+                                        color: win.mutedText
+                                    }
                                     ProgressBar {
                                         Layout.fillWidth: true
                                         value: backend.transferProgress
                                     }
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
                                 }
-                            }
 
-                            Label {
-                                text: qsTr("Latest Shared Clipboard")
-                                font.pixelSize: 14
-                                font.weight: Font.DemiBold
-                            }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 10
 
-                            Rectangle {
-                                Layout.fillWidth: true
-                                Layout.fillHeight: true
-                                radius: win.cardRadius
-                                color: win.glassInset
-                                border.width: 1
-                                border.color: win.glassBorder
+                                    Label {
+                                        text: qsTr("Latest Shared Clipboard")
+                                        font.pixelSize: 11
+                                        font.weight: Font.Medium
+                                        font.family: win.monoFontFamily
+                                        color: win.subtleText
+                                    }
 
-                                Label {
-                                    anchors.fill: parent
-                                    anchors.margins: 16
-                                    wrapMode: Text.Wrap
-                                    text: backend.latestClipboard !== ""
-                                        ? backend.latestClipboard
-                                        : qsTr("Drop files anywhere on this window or copy text on either device.")
-                                    color: backend.latestClipboard !== "" ? theme.foreground : win.mutedText
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        Layout.topMargin: 8
+                                        Layout.bottomMargin: 8
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: 15
+                                        text: backend.latestClipboard !== ""
+                                            ? backend.latestClipboard
+                                            : qsTr("Drop files anywhere on this window or copy text on either device.")
+                                        color: backend.latestClipboard !== "" ? theme.foreground : win.mutedText
+                                    }
+
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
                                 }
                             }
                         }
@@ -1083,8 +1165,8 @@ ApplicationWindow {
                     Item {
                         ColumnLayout {
                             anchors.fill: parent
-                            anchors.margins: 24
-                            spacing: 14
+                            anchors.margins: 32
+                            spacing: 20
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -1093,69 +1175,162 @@ ApplicationWindow {
                                 Label {
                                     Layout.fillWidth: true
                                     text: qsTr("Device Storage · %1").arg(backend.phonePath)
-                                    font.pixelSize: 22
-                                    font.bold: true
+                                    font.pixelSize: 28
+                                    font.weight: Font.DemiBold
                                     elide: Text.ElideMiddle
                                 }
                                 GlassPillButton {
+                                    visible: backend.phoneConnected && !backend.phoneFilesLocked
+                                    text: qsTr("Lock Files")
+                                    onClicked: backend.lockPhoneFiles()
+                                }
+                                GlassPillButton {
+                                    visible: !backend.phoneFilesLocked
                                     text: qsTr("Up")
                                     onClicked: backend.browsePhoneParent()
                                 }
                                 GlassPillButton {
                                     text: qsTr("Refresh")
-                                    primary: true
+                                    primary: !backend.phoneFilesLocked
                                     onClicked: backend.browsePhonePath(backend.phonePath)
                                 }
                             }
 
-                            Rectangle {
+                            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                            Item {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
-                                radius: win.cardRadius
-                                color: win.glassCard
-                                border.width: 1
-                                border.color: win.glassBorder
 
                                 ListView {
                                     anchors.fill: parent
-                                    anchors.margins: 10
+                                    visible: !backend.phoneFilesLocked
                                     clip: true
                                     model: backend.phoneEntries
-                                    spacing: 4
-                                    delegate: Rectangle {
+                                    spacing: 0
+                                    delegate: Column {
                                         required property var modelData
                                         width: ListView.view.width
-                                        height: 46
-                                        radius: win.itemRadius
-                                        color: fileHover.hovered ? win.glassInset : "transparent"
 
-                                        HoverHandler { id: fileHover }
+                                        Rectangle {
+                                            width: parent.width
+                                            height: 52
+                                            radius: 6
+                                            color: fileHover.hovered ? win.tonalSurface : "transparent"
 
-                                        RowLayout {
-                                            anchors.fill: parent
-                                            anchors.leftMargin: 12
-                                            anchors.rightMargin: 10
-                                            spacing: 10
+                                            HoverHandler { id: fileHover }
 
-                                            Label {
-                                                text: modelData.isDir ? "[DIR]" : "[FILE]"
-                                                color: modelData.isDir ? theme.accent : win.mutedText
-                                                font.pixelSize: 11
-                                                font.bold: true
-                                            }
-                                            Label {
-                                                Layout.fillWidth: true
-                                                text: modelData.name || ""
-                                                elide: Text.ElideRight
-                                            }
-                                            GlassPillButton {
-                                                text: modelData.isDir ? qsTr("Open") : qsTr("Download")
-                                                onClicked: {
-                                                    if (modelData.isDir)
-                                                        backend.browsePhonePath(modelData.path)
-                                                    else
-                                                        backend.downloadPhoneFile(modelData.path)
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 8
+                                                anchors.rightMargin: 8
+                                                spacing: 12
+
+                                                Label {
+                                                    text: modelData.isDir ? "[DIR]" : "[FILE]"
+                                                    color: modelData.isDir ? win.successColor : win.subtleText
+                                                    font.pixelSize: 11
+                                                    font.family: win.monoFontFamily
+                                                    font.weight: Font.Medium
                                                 }
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    text: modelData.name || ""
+                                                    font.pixelSize: 14
+                                                    elide: Text.ElideRight
+                                                }
+                                                GlassPillButton {
+                                                    text: modelData.isDir ? qsTr("Open") : qsTr("Download")
+                                                    onClicked: {
+                                                        if (modelData.isDir)
+                                                            backend.browsePhonePath(modelData.path)
+                                                        else
+                                                            backend.downloadPhoneFile(modelData.path)
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: parent.width
+                                            height: 1
+                                            color: win.hairlineDivider
+                                        }
+                                    }
+                                }
+
+                                // Phone File Password Gate
+                                ColumnLayout {
+                                    anchors.centerIn: parent
+                                    width: Math.min(parent.width - 40, 380)
+                                    visible: backend.phoneFilesLocked
+                                    spacing: 14
+
+                                    Rectangle {
+                                        Layout.alignment: Qt.AlignHCenter
+                                        Layout.preferredWidth: 52
+                                        Layout.preferredHeight: 52
+                                        radius: 26
+                                        color: win.tonalSurface
+
+                                        PhSvgIcon {
+                                            anchors.centerIn: parent
+                                            iconSource: "qrc:/icons/lock_simple.svg"
+                                            iconSize: 24
+                                            iconColor: theme.foreground
+                                        }
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        text: qsTr("Device Files Locked")
+                                        font.pixelSize: 20
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.Wrap
+                                        text: qsTr("Enter the file password configured in Omalexy on your phone to browse storage.")
+                                        font.pixelSize: 13
+                                        color: win.mutedText
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        visible: backend.phoneFileUnlockError !== ""
+                                        wrapMode: Text.Wrap
+                                        text: backend.phoneFileUnlockError
+                                        font.pixelSize: 12
+                                        color: win.dangerColor
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        TextField {
+                                            id: fileUnlockInput
+                                            Layout.fillWidth: true
+                                            echoMode: TextInput.Password
+                                            placeholderText: qsTr("Phone file password")
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                            onAccepted: {
+                                                backend.unlockPhoneFiles(text)
+                                                text = ""
+                                            }
+                                        }
+
+                                        GlassPillButton {
+                                            text: qsTr("Unlock")
+                                            primary: true
+                                            enabled: fileUnlockInput.text.length > 0
+                                            onClicked: {
+                                                backend.unlockPhoneFiles(fileUnlockInput.text)
+                                                fileUnlockInput.text = ""
                                             }
                                         }
                                     }
@@ -1163,7 +1338,8 @@ ApplicationWindow {
 
                                 Label {
                                     anchors.centerIn: parent
-                                    visible: backend.phoneEntries.length === 0
+                                    visible: !backend.phoneFilesLocked && backend.phoneEntries.length === 0
+                                    font.pixelSize: 14
                                     text: backend.phoneConnected
                                         ? qsTr("Press Refresh to browse device storage")
                                         : qsTr("Connect an Android device to browse files")
@@ -1173,71 +1349,88 @@ ApplicationWindow {
                         }
                     }
 
-                    // Page 3: Notifications & SMS
+                    // Page 3: Notifications & Events
                     Item {
                         ColumnLayout {
                             anchors.fill: parent
-                            anchors.margins: 24
-                            spacing: 14
+                            anchors.margins: 32
+                            spacing: 20
 
                             RowLayout {
                                 Layout.fillWidth: true
+                                spacing: 10
+
                                 Label {
                                     Layout.fillWidth: true
-                                    text: qsTr("Notifications & SMS")
-                                    font.pixelSize: 24
-                                    font.bold: true
+                                    text: qsTr("Notifications & Events")
+                                    font.pixelSize: 28
+                                    font.weight: Font.DemiBold
+                                }
+                                Switch {
+                                    text: qsTr("Desktop Popups")
+                                    checked: backend.desktopNotificationPopups
+                                    onToggled: backend.desktopNotificationPopups = checked
                                 }
                                 GlassPillButton {
-                                    text: qsTr("Load SMS Threads")
+                                    text: qsTr("Clear All")
+                                    enabled: backend.phoneNotifications.length > 0
+                                    onClicked: backend.clearAllNotifications()
+                                }
+                                GlassPillButton {
+                                    text: qsTr("Sync Events")
                                     primary: true
-                                    onClicked: backend.refreshSmsThreads()
+                                    onClicked: backend.refreshPhoneEvents()
                                 }
                             }
+
+                            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
 
                             RowLayout {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
-                                spacing: 14
+                                spacing: 24
 
-                                Rectangle {
+                                // Left Column: Phone Notifications Inbox
+                                Item {
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
-                                    radius: win.cardRadius
-                                    color: win.glassCard
-                                    border.width: 1
-                                    border.color: win.glassBorder
 
                                     ListView {
                                         anchors.fill: parent
-                                        anchors.margins: 10
                                         clip: true
-                                        spacing: 8
+                                        spacing: 0
                                         model: backend.phoneNotifications
-                                        delegate: Rectangle {
+                                        delegate: Column {
                                             required property var modelData
                                             width: ListView.view.width
-                                            implicitHeight: notifCol.implicitHeight + 18
-                                            radius: win.itemRadius
-                                            color: win.glassInset
-                                            border.width: 1
-                                            border.color: win.glassBorder
 
                                             ColumnLayout {
-                                                id: notifCol
-                                                anchors.fill: parent
-                                                anchors.margins: 10
+                                                width: parent.width
                                                 spacing: 6
+
+                                                Item { Layout.preferredHeight: 8 }
 
                                                 RowLayout {
                                                     Layout.fillWidth: true
+                                                    spacing: 8
                                                     Label {
                                                         Layout.fillWidth: true
                                                         text: "%1 · %2".arg(modelData.app || "").arg(modelData.title || "")
-                                                        font.bold: true
+                                                        font.pixelSize: 14
+                                                        font.weight: Font.Medium
                                                         elide: Text.ElideRight
                                                     }
                                                     GlassPillButton {
+                                                        implicitHeight: 28
+                                                        leftPadding: 10
+                                                        rightPadding: 10
+                                                        text: backend.isNotificationAppMuted(modelData.app || "") ? qsTr("Unmute") : qsTr("Mute App")
+                                                        onClicked: backend.toggleMuteNotificationApp(modelData.app || "")
+                                                    }
+                                                    GlassPillButton {
+                                                        implicitHeight: 28
+                                                        leftPadding: 10
+                                                        rightPadding: 10
                                                         text: qsTr("Clear")
                                                         onClicked: backend.dismissNotification(modelData.key)
                                                     }
@@ -1245,6 +1438,8 @@ ApplicationWindow {
                                                 Label {
                                                     Layout.fillWidth: true
                                                     text: modelData.text || ""
+                                                    color: win.mutedText
+                                                    font.pixelSize: 13
                                                     wrapMode: Text.Wrap
                                                 }
                                                 RowLayout {
@@ -1269,6 +1464,14 @@ ApplicationWindow {
                                                         }
                                                     }
                                                 }
+
+                                                Item { Layout.preferredHeight: 10 }
+
+                                                Rectangle {
+                                                    Layout.fillWidth: true
+                                                    Layout.preferredHeight: 1
+                                                    color: win.hairlineDivider
+                                                }
                                             }
                                         }
                                     }
@@ -1276,180 +1479,103 @@ ApplicationWindow {
                                     Label {
                                         anchors.centerIn: parent
                                         visible: backend.phoneNotifications.length === 0
+                                        font.pixelSize: 14
                                         text: qsTr("No active device notifications")
                                         color: win.mutedText
                                     }
                                 }
 
                                 Rectangle {
-                                    Layout.preferredWidth: 340
+                                    Layout.preferredWidth: 1
                                     Layout.fillHeight: true
-                                    radius: win.cardRadius
-                                    color: win.glassCard
-                                    border.width: 1
-                                    border.color: win.glassBorder
+                                    color: win.hairlineDivider
+                                }
 
-                                    ColumnLayout {
-                                        anchors.fill: parent
-                                        anchors.margins: 14
-                                        spacing: 8
+                                // Right Column: Synced Calendar Events
+                                ColumnLayout {
+                                    Layout.preferredWidth: 360
+                                    Layout.fillHeight: true
+                                    spacing: 10
 
-                                        RowLayout {
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label {
                                             Layout.fillWidth: true
-                                            Label {
-                                                Layout.fillWidth: true
-                                                text: qsTr("Make a Call")
-                                                font.pixelSize: 15
-                                                font.weight: Font.DemiBold
-                                            }
-                                            GlassPillButton {
-                                                leftPadding: 10
-                                                rightPadding: 10
-                                                text: qsTr("Contacts")
-                                                onClicked: backend.refreshContacts()
-                                            }
+                                            text: qsTr("Upcoming Events")
+                                            font.pixelSize: 15
+                                            font.weight: Font.DemiBold
                                         }
+                                        Label {
+                                            text: qsTr("Next 14 days")
+                                            font.pixelSize: 11
+                                            font.family: win.monoFontFamily
+                                            color: win.subtleText
+                                        }
+                                    }
 
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: 6
-                                            TextField {
-                                                id: pageDialAddr
-                                                Layout.fillWidth: true
-                                                placeholderText: qsTr("Number or search contact...")
-                                                onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
-                                                onAccepted: backend.dialNumber(text)
-                                            }
-                                            GlassPillButton {
-                                                leftPadding: 14
-                                                rightPadding: 14
-                                                text: qsTr("Call")
-                                                primary: true
-                                                enabled: pageDialAddr.text.trim() !== ""
-                                                onClicked: backend.dialNumber(pageDialAddr.text)
-                                            }
-                                        }
+                                    Item {
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
 
                                         ListView {
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: backend.phoneContacts.length > 0 ? 110 : 0
-                                            visible: backend.phoneContacts.length > 0
+                                            anchors.fill: parent
                                             clip: true
-                                            spacing: 4
-                                            model: backend.phoneContacts
-                                            delegate: Rectangle {
+                                            model: backend.phoneEvents
+                                            spacing: 0
+                                            delegate: Column {
                                                 required property var modelData
-                                                readonly property string q: pageDialAddr.text.trim().toLowerCase()
-                                                readonly property bool matches: q === ""
-                                                    || (modelData.name || "").toLowerCase().indexOf(q) >= 0
-                                                    || (modelData.number || "").toLowerCase().indexOf(q) >= 0
                                                 width: ListView.view.width
-                                                height: matches ? 36 : 0
-                                                visible: matches
-                                                radius: win.itemRadius
-                                                color: win.glassInset
-                                                border.width: 1
-                                                border.color: win.glassBorder
 
-                                                RowLayout {
-                                                    anchors.fill: parent
-                                                    anchors.leftMargin: 8
-                                                    anchors.rightMargin: 6
-                                                    spacing: 6
+                                                ColumnLayout {
+                                                    width: parent.width
+                                                    spacing: 3
+
+                                                    Item { Layout.preferredHeight: 8 }
+
                                                     Label {
                                                         Layout.fillWidth: true
-                                                        text: "%1 · %2".arg(modelData.name || "").arg(modelData.number || "")
-                                                        font.pixelSize: 12
-                                                        elide: Text.ElideRight
-                                                    }
-                                                    GlassPillButton {
-                                                        implicitHeight: 28
-                                                        leftPadding: 10
-                                                        rightPadding: 10
-                                                        text: qsTr("Call")
-                                                        onClicked: backend.dialNumber(modelData.number || "")
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        Rectangle {
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: 1
-                                            color: win.glassBorder
-                                        }
-
-                                        Label { text: qsTr("Quick SMS"); font.pixelSize: 15; font.weight: Font.DemiBold }
-                                        TextField {
-                                            id: smsAddr
-                                            Layout.fillWidth: true
-                                            placeholderText: qsTr("Phone number")
-                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
-                                        }
-                                        TextField {
-                                            id: smsBody
-                                            Layout.fillWidth: true
-                                            placeholderText: qsTr("Message")
-                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
-                                            onAccepted: {
-                                                backend.sendSms(smsAddr.text, smsBody.text)
-                                                smsBody.text = ""
-                                            }
-                                        }
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: 6
-                                            GlassPillButton {
-                                                Layout.fillWidth: true
-                                                text: qsTr("Send SMS")
-                                                primary: true
-                                                onClicked: {
-                                                    backend.sendSms(smsAddr.text, smsBody.text)
-                                                    smsBody.text = ""
-                                                }
-                                            }
-                                            GlassPillButton {
-                                                leftPadding: 12
-                                                rightPadding: 12
-                                                text: qsTr("Call")
-                                                enabled: smsAddr.text.trim() !== ""
-                                                onClicked: backend.dialNumber(smsAddr.text)
-                                            }
-                                        }
-                                        ListView {
-                                            Layout.fillWidth: true
-                                            Layout.fillHeight: true
-                                            clip: true
-                                            model: backend.smsThreads
-                                            spacing: 5
-                                            delegate: Rectangle {
-                                                required property var modelData
-                                                width: ListView.view.width
-                                                height: 46
-                                                radius: win.itemRadius
-                                                color: win.glassInset
-                                                border.width: 1
-                                                border.color: win.glassBorder
-                                                ColumnLayout {
-                                                    anchors.fill: parent
-                                                    anchors.margins: 8
-                                                    Label {
-                                                        text: modelData.address || ""
-                                                        font.bold: true
+                                                        text: modelData.title || ""
+                                                        font.pixelSize: 14
+                                                        font.weight: Font.Medium
                                                         elide: Text.ElideRight
                                                     }
                                                     Label {
-                                                        text: modelData.snippet || ""
+                                                        Layout.fillWidth: true
+                                                        text: win.formatEventTime(modelData.startMs, Boolean(modelData.allDay))
+                                                        font.pixelSize: 11
+                                                        font.family: win.monoFontFamily
+                                                        color: win.successColor
+                                                    }
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        visible: (modelData.location || "") !== "" || (modelData.calendar || "") !== ""
+                                                        text: {
+                                                            const loc = modelData.location || ""
+                                                            const cal = modelData.calendar || ""
+                                                            return (loc && cal) ? (loc + " · " + cal) : (loc || cal)
+                                                        }
                                                         font.pixelSize: 11
                                                         color: win.mutedText
                                                         elide: Text.ElideRight
                                                     }
-                                                }
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    onClicked: smsAddr.text = modelData.address || ""
+
+                                                    Item { Layout.preferredHeight: 8 }
+                                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
                                                 }
                                             }
+                                        }
+
+                                        Label {
+                                            anchors.centerIn: parent
+                                            width: parent.width - 24
+                                            horizontalAlignment: Text.AlignHCenter
+                                            wrapMode: Text.Wrap
+                                            visible: backend.phoneEvents.length === 0
+                                            font.pixelSize: 13
+                                            text: backend.phoneConnected
+                                                ? qsTr("No upcoming calendar events synced yet. Grant Calendar access on your phone and click Sync Events.")
+                                                : qsTr("Connect your phone to sync upcoming calendar events")
+                                            color: win.mutedText
                                         }
                                     }
                                 }
@@ -1459,90 +1585,162 @@ ApplicationWindow {
 
                     // Page 4: Mirror & Camera
                     Item {
+                        id: mirrorCamPage
+                        property string camFacing: "back"
                         ScrollView {
                             id: mirrorScroll
                             anchors.fill: parent
-                            anchors.margins: 24
+                            anchors.margins: 32
                             contentWidth: availableWidth
                             clip: true
 
                             ColumnLayout {
-                                width: mirrorScroll.availableWidth
-                                spacing: 16
+                                width: Math.min(mirrorScroll.availableWidth, 920)
+                                spacing: 24
 
-                                Label {
-                                    text: qsTr("Screen Mirror & Device Camera")
-                                    font.pixelSize: 24
-                                    font.bold: true
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: qsTr("Phone Webcam & Screen Mirror")
+                                        font.pixelSize: 28
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: 13
+                                        font.family: win.monoFontFamily
+                                        color: backend.webcamActive ? win.successColor : win.mutedText
+                                        text: backend.webcamActive
+                                            ? qsTr("PipeWire virtual camera 'Omalexy-Webcam' is live (no USB debugging required)")
+                                            : (backend.webcamAvailable
+                                                ? qsTr("Stream your phone camera over Wi-Fi as a real PipeWire webcam — no USB or ADB debugging needed")
+                                                : qsTr("Install gstreamer gst-launch-1.0 to expose PipeWire virtual webcam"))
+                                    }
                                 }
 
-                                Rectangle {
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    implicitHeight: mirrorCtrlCol.implicitHeight + 28
-                                    radius: win.cardRadius
-                                    color: win.glassCard
-                                    border.width: 1
-                                    border.color: win.glassBorder
+                                    spacing: 10
 
-                                    ColumnLayout {
-                                        id: mirrorCtrlCol
-                                        anchors.fill: parent
-                                        anchors.margins: 14
-                                        spacing: 12
+                                    GlassPillButton {
+                                        text: backend.webcamActive ? qsTr("Stop Phone Webcam") : qsTr("Start Phone Webcam (Wi-Fi)")
+                                        primary: !backend.webcamActive
+                                        danger: backend.webcamActive
+                                        enabled: backend.phoneConnected && backend.webcamAvailable
+                                        onClicked: backend.toggleVirtualWebcam(mirrorCamPage.camFacing)
+                                    }
 
-                                        Label {
-                                            Layout.fillWidth: true
-                                            wrapMode: Text.Wrap
-                                            color: backend.scrcpyAvailable ? win.mutedText : win.dangerColor
-                                            text: backend.scrcpyAvailable
-                                                ? qsTr("ADB: %1 · scrcpy ready").arg(backend.adbStatus)
-                                                : qsTr("scrcpy is not installed. Run: omarchy pkg add scrcpy android-tools")
-                                        }
-
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: 10
-
-                                            GlassPillButton {
-                                                id: mirrorBtn
-                                                text: qsTr("Mirror Phone Screen (M)")
-                                                primary: true
-                                                enabled: backend.scrcpyAvailable
-                                                onClicked: backend.startMirror(turnOffSwitch.checked, true)
-                                            }
-                                            GlassPillButton {
-                                                text: qsTr("Camera (scrcpy)")
-                                                enabled: backend.scrcpyAvailable
-                                                onClicked: backend.startScrcpyCamera("back")
-                                            }
-                                            GlassPillButton {
-                                                text: backend.phoneCameraStreaming ? qsTr("Stop Wi-Fi Cam") : qsTr("Stream Wi-Fi Cam")
-                                                enabled: backend.phoneConnected
-                                                onClicked: backend.togglePhoneCameraStream("back")
-                                            }
-                                            GlassPillButton {
-                                                visible: backend.scrcpyRunning
-                                                text: qsTr("Stop scrcpy")
-                                                danger: true
-                                                onClicked: backend.stopScrcpy()
-                                            }
-                                        }
-
-                                        Switch {
-                                            id: turnOffSwitch
-                                            text: qsTr("Turn off phone screen while mirroring")
+                                    GlassPillButton {
+                                        text: mirrorCamPage.camFacing === "back" ? qsTr("Lens: Back") : qsTr("Lens: Front")
+                                        onClicked: {
+                                            mirrorCamPage.camFacing = mirrorCamPage.camFacing === "back" ? "front" : "back"
+                                            if (backend.phoneCameraStreaming)
+                                                backend.togglePhoneCameraStream(mirrorCamPage.camFacing)
                                         }
                                     }
+
+                                    GlassPillButton {
+                                        text: backend.phoneCameraStreaming ? qsTr("Stop Preview") : qsTr("Preview Only")
+                                        enabled: backend.phoneConnected
+                                        onClicked: backend.togglePhoneCameraStream(mirrorCamPage.camFacing)
+                                    }
+
+                                    GlassPillButton {
+                                        visible: backend.phoneConnected && !backend.phoneCameraLocked && (backend.phoneCameraStreaming || backend.webcamActive)
+                                        text: qsTr("Lock Camera")
+                                        onClicked: backend.lockPhoneCamera()
+                                    }
+                                }
+
+                                // Phone Webcam Verification Gate (Fingerprint on Phone or Phone Password)
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    visible: backend.phoneCameraLocked
+                                    spacing: 10
+
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 12
+
+                                        PhSvgIcon {
+                                            iconSource: "qrc:/icons/lock_simple.svg"
+                                            iconSize: 20
+                                            iconColor: theme.foreground
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 2
+
+                                            Label {
+                                                text: qsTr("Phone Verification Required for Webcam")
+                                                font.pixelSize: 15
+                                                font.weight: Font.DemiBold
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                wrapMode: Text.Wrap
+                                                text: backend.phoneCameraUnlockError !== ""
+                                                    ? backend.phoneCameraUnlockError
+                                                    : qsTr("Approve the fingerprint/PIN prompt on your phone, or enter your phone access password below.")
+                                                font.pixelSize: 12
+                                                color: backend.phoneCameraUnlockError !== "" ? win.dangerColor : win.mutedText
+                                            }
+                                        }
+
+                                        GlassPillButton {
+                                            text: qsTr("Prompt Phone Fingerprint")
+                                            primary: !backend.phoneCameraHasPassword
+                                            onClicked: backend.promptPhoneCameraApproval(mirrorCamPage.camFacing)
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        visible: backend.phoneCameraHasPassword
+                                        spacing: 8
+
+                                        TextField {
+                                            id: webcamPwField
+                                            Layout.fillWidth: true
+                                            echoMode: TextInput.Password
+                                            placeholderText: qsTr("Phone access password")
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                            onAccepted: {
+                                                backend.unlockPhoneCamera(text, mirrorCamPage.camFacing)
+                                                text = ""
+                                            }
+                                        }
+
+                                        GlassPillButton {
+                                            text: qsTr("Unlock Camera")
+                                            primary: true
+                                            enabled: webcamPwField.text.length > 0
+                                            onClicked: {
+                                                backend.unlockPhoneCamera(webcamPwField.text, mirrorCamPage.camFacing)
+                                                webcamPwField.text = ""
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
                                 }
 
                                 Rectangle {
                                     Layout.fillWidth: true
                                     visible: backend.phoneCameraStreaming || backend.cameraFrameCounter > 0
-                                    implicitHeight: 240
-                                    radius: win.cardRadius
+                                    implicitHeight: 280
+                                    radius: 10
                                     color: "black"
                                     border.width: 1
-                                    border.color: win.glassBorder
+                                    border.color: win.hairlineDivider
                                     Image {
                                         anchors.fill: parent
                                         anchors.margins: 4
@@ -1551,81 +1749,399 @@ ApplicationWindow {
                                     }
                                 }
 
-                                Rectangle {
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                                // Watch Bridge & Live Display (Headless Watch -> Laptop & Phone)
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    implicitHeight: adbCol.implicitHeight + 28
-                                    radius: win.cardRadius
-                                    color: win.glassCard
-                                    border.width: 1
-                                    border.color: win.glassBorder
+                                    spacing: 12
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: qsTr("Watch Bridge & Display")
+                                        font.pixelSize: 18
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: 12
+                                        font.family: win.monoFontFamily
+                                        color: backend.watchConnected ? win.successColor : win.mutedText
+                                        text: backend.watchConnected
+                                            ? qsTr("%1 (%2) · Battery %3% · Bridge %4")
+                                                .arg(backend.watchName !== "" ? backend.watchName : qsTr("Watch"))
+                                                .arg(backend.watchIp)
+                                                .arg(backend.watchBattery >= 0 ? backend.watchBattery : 0)
+                                                .arg(backend.watchBridgeEnabled ? qsTr("ON") : qsTr("OFF"))
+                                            : qsTr("No watch bridge connected — pair your watch APK to forward BT keyboard & mirror its display")
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        visible: backend.watchConnected && !backend.watchInputUnlocked
+                                        spacing: 8
+
+                                        TextField {
+                                            id: watchUnlockPwField
+                                            Layout.fillWidth: true
+                                            echoMode: TextInput.Password
+                                            placeholderText: qsTr("Laptop password to authorize watch keyboard input")
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                            onAccepted: {
+                                                backend.unlockWatchInput(text)
+                                                text = ""
+                                            }
+                                        }
+
+                                        GlassPillButton {
+                                            text: qsTr("Authorize Watch Input")
+                                            primary: true
+                                            enabled: watchUnlockPwField.text.length > 0
+                                            onClicked: {
+                                                backend.unlockWatchInput(watchUnlockPwField.text)
+                                                watchUnlockPwField.text = ""
+                                            }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        visible: backend.watchConnected
+                                        spacing: 10
+
+                                        GlassPillButton {
+                                            text: backend.watchScreenStreaming ? qsTr("Stop Watch Display") : qsTr("View Watch Display")
+                                            primary: !backend.watchScreenStreaming
+                                            danger: backend.watchScreenStreaming
+                                            onClicked: backend.toggleWatchScreenStream()
+                                        }
+
+                                        GlassPillButton {
+                                            text: backend.watchBridgeEnabled ? qsTr("BT Passthrough: ON") : qsTr("BT Passthrough: OFF")
+                                            onClicked: backend.toggleWatchBridge()
+                                        }
+
+                                        GlassPillButton {
+                                            text: qsTr("Ring Watch")
+                                            onClicked: backend.ringWatch(true)
+                                        }
+
+                                        GlassPillButton {
+                                            text: qsTr("Disconnect Watch")
+                                            onClicked: backend.disconnectWatch()
+                                        }
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: backend.watchConnected && backend.watchScreenError !== ""
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: 12
+                                        color: win.dangerColor
+                                        text: backend.watchScreenError
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        visible: backend.watchConnected && (backend.watchScreenStreaming || backend.watchScreenCounter > 0)
+                                        implicitHeight: 340
+                                        radius: 10
+                                        color: "black"
+                                        border.width: 1
+                                        border.color: win.hairlineDivider
+
+                                        Image {
+                                            id: watchScreenImg
+                                            anchors.fill: parent
+                                            anchors.margins: 6
+                                            fillMode: Image.PreserveAspectFit
+                                            source: "image://watchscreen/latest?" + backend.watchScreenCounter
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: watchScreenImg
+                                            property real downX: 0
+                                            property real downY: 0
+                                            function toNorm(mx, my) {
+                                                var pw = watchScreenImg.paintedWidth
+                                                var ph = watchScreenImg.paintedHeight
+                                                if (pw <= 1 || ph <= 1)
+                                                    return { ok: false, x: 0.5, y: 0.5 }
+                                                var ox = (watchScreenImg.width - pw) * 0.5
+                                                var oy = (watchScreenImg.height - ph) * 0.5
+                                                var nx = (mx - ox) / pw
+                                                var ny = (my - oy) / ph
+                                                return {
+                                                    ok: true,
+                                                    x: Math.max(0, Math.min(1, nx)),
+                                                    y: Math.max(0, Math.min(1, ny))
+                                                }
+                                            }
+                                            onPressed: function(mouse) {
+                                                var pt = toNorm(mouse.x, mouse.y)
+                                                downX = pt.x
+                                                downY = pt.y
+                                            }
+                                            onReleased: function(mouse) {
+                                                var pt = toNorm(mouse.x, mouse.y)
+                                                if (!pt.ok)
+                                                    return
+                                                var dist = Math.hypot((pt.x - downX) * watchScreenImg.paintedWidth,
+                                                                      (pt.y - downY) * watchScreenImg.paintedHeight)
+                                                if (dist >= 14)
+                                                    backend.sendWatchSwipe(downX, downY, pt.x, pt.y)
+                                                else
+                                                    backend.sendWatchTap(pt.x, pt.y)
+                                            }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        visible: backend.watchConnected
+                                        spacing: 8
+
+                                        GlassPillButton { text: qsTr("Back"); onClicked: backend.sendWatchAction("back") }
+                                        GlassPillButton { text: qsTr("Home"); onClicked: backend.sendWatchAction("home") }
+                                        GlassPillButton { text: qsTr("Recents"); onClicked: backend.sendWatchAction("recents") }
+                                        GlassPillButton { text: qsTr("Wake"); onClicked: backend.sendWatchAction("wake") }
+
+                                        TextField {
+                                            id: watchTypeField
+                                            Layout.fillWidth: true
+                                            placeholderText: qsTr("Type text into watch...")
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                            onAccepted: {
+                                                if (text.length > 0) {
+                                                    backend.sendWatchText(text)
+                                                    text = ""
+                                                }
+                                            }
+                                        }
+                                    }
 
                                     ColumnLayout {
-                                        id: adbCol
-                                        anchors.fill: parent
-                                        anchors.margins: 14
-                                        spacing: 12
+                                        Layout.fillWidth: true
+                                        spacing: 8
 
-                                        RowLayout {
+                                        Label {
                                             Layout.fillWidth: true
-                                            spacing: 10
-                                            Label { Layout.fillWidth: true; text: qsTr("Wireless ADB Setup"); font.pixelSize: 15; font.weight: Font.DemiBold }
-                                            GlassPillButton {
-                                                text: qsTr("Refresh ADB")
-                                                onClicked: backend.refreshAdb()
-                                            }
-                                            GlassPillButton {
-                                                text: qsTr("Enable Wi-Fi 5555")
-                                                onClicked: backend.enableTcpipAdb()
-                                            }
+                                            wrapMode: Text.Wrap
+                                            font.pixelSize: 12
+                                            font.family: win.monoFontFamily
+                                            color: backend.voiceBusy ? win.accentColor : win.mutedText
+                                            text: backend.voiceBusy
+                                                ? qsTr("Watch AI busy (Superwhisper / agy)...")
+                                                : qsTr("Voice Match: %1 (%2 samples) · Provision URL: http://%3:45925/")
+                                                    .arg(backend.voiceEnrolled ? (backend.voiceMatchEnabled ? qsTr("Active") : qsTr("Paused")) : qsTr("Not enrolled"))
+                                                    .arg(backend.voiceSampleCount)
+                                                    .arg(backend.watchIp !== "" ? backend.watchIp : "watch")
                                         }
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 10
-                                            TextField {
-                                                id: adbHost
-                                                Layout.fillWidth: true
-                                                Layout.alignment: Qt.AlignVCenter
-                                                placeholderText: qsTr("Device IP (e.g. 192.168.1.42)")
-                                                text: backend.deviceIp
-                                                onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
-                                            }
-                                            TextField {
-                                                id: adbPort
-                                                Layout.preferredWidth: 112
-                                                Layout.alignment: Qt.AlignVCenter
-                                                placeholderText: qsTr("Port")
-                                                text: "5555"
-                                                onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
-                                            }
-                                            TextField {
-                                                id: adbCode
-                                                Layout.preferredWidth: 128
-                                                Layout.alignment: Qt.AlignVCenter
-                                                placeholderText: qsTr("Pair code")
-                                                onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
-                                            }
+                                            visible: backend.watchConnected
+                                            spacing: 8
+
                                             GlassPillButton {
-                                                Layout.alignment: Qt.AlignVCenter
-                                                text: qsTr("Pair")
-                                                onClicked: backend.pairWirelessAdb(adbHost.text, parseInt(adbPort.text), adbCode.text)
-                                            }
-                                            GlassPillButton {
-                                                Layout.alignment: Qt.AlignVCenter
-                                                text: qsTr("Connect")
+                                                text: qsTr("Ask Watch AI (Mic)")
                                                 primary: true
-                                                onClicked: backend.connectWirelessAdb(adbHost.text, parseInt(adbPort.text))
+                                                enabled: !backend.voiceBusy
+                                                onClicked: backend.triggerWatchVoice(false)
+                                            }
+                                            GlassPillButton {
+                                                text: qsTr("Enroll Voice Sample")
+                                                enabled: !backend.voiceBusy
+                                                onClicked: backend.triggerWatchVoice(true)
+                                            }
+                                            GlassPillButton {
+                                                visible: backend.voiceEnrolled
+                                                text: backend.voiceMatchEnabled ? qsTr("Voice Match: ON") : qsTr("Voice Match: OFF")
+                                                onClicked: backend.voiceMatchEnabled = !backend.voiceMatchEnabled
+                                            }
+                                            GlassPillButton {
+                                                text: backend.voiceTtsStyle === "ava" ? qsTr("Voice: Ava (Neural)") : qsTr("Voice: Amy (Fast)")
+                                                onClicked: backend.voiceTtsStyle = backend.voiceTtsStyle === "ava" ? "amy" : "ava"
+                                            }
+                                            GlassPillButton {
+                                                visible: backend.voiceEnrolled
+                                                text: qsTr("Reset Voice")
+                                                onClicked: backend.clearVoiceprint()
                                             }
                                         }
 
-                                        Repeater {
-                                            model: backend.adbDevices
-                                            delegate: Label {
-                                                required property var modelData
-                                                text: "• %1 (%2) — %3".arg(modelData.model).arg(modelData.serial).arg(modelData.state)
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            visible: backend.voicePendingApproval !== ""
+                                            spacing: 8
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                wrapMode: Text.Wrap
                                                 font.pixelSize: 12
-                                                color: win.mutedText
+                                                color: win.dangerColor
+                                                text: qsTr("Sensitive voice request pending: %1").arg(backend.voicePendingApproval)
                                             }
+                                            GlassPillButton {
+                                                text: qsTr("Approve")
+                                                primary: true
+                                                onClicked: backend.approvePendingVoiceTask()
+                                            }
+                                            GlassPillButton {
+                                                text: qsTr("Cancel")
+                                                danger: true
+                                                onClicked: backend.cancelPendingVoiceTask()
+                                            }
+                                        }
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: backend.voiceLastTranscript !== ""
+                                            wrapMode: Text.Wrap
+                                            font.pixelSize: 12
+                                            color: win.mutedText
+                                            text: qsTr("Heard: %1").arg(backend.voiceLastTranscript)
+                                        }
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: backend.voiceLastReply !== ""
+                                            wrapMode: Text.Wrap
+                                            font.pixelSize: 12
+                                            color: theme.foreground
+                                            text: qsTr("AI Reply: %1").arg(backend.voiceLastReply)
+                                        }
+                                    }
+                                }
+
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: qsTr("Screen Mirror (scrcpy / ADB)")
+                                        font.pixelSize: 18
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: 12
+                                        font.family: win.monoFontFamily
+                                        color: backend.scrcpyAvailable ? win.mutedText : win.dangerColor
+                                        text: backend.scrcpyAvailable
+                                            ? qsTr("ADB: %1 · scrcpy ready").arg(backend.adbStatus)
+                                            : qsTr("scrcpy is not installed. Run: omarchy pkg add scrcpy android-tools")
+                                    }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+
+                                    GlassPillButton {
+                                        id: mirrorBtn
+                                        text: qsTr("Mirror Phone Screen (M)")
+                                        primary: true
+                                        enabled: backend.scrcpyAvailable
+                                        onClicked: backend.startMirror(turnOffSwitch.checked, true)
+                                    }
+                                    GlassPillButton {
+                                        text: qsTr("Camera (scrcpy)")
+                                        enabled: backend.scrcpyAvailable
+                                        onClicked: backend.startScrcpyCamera(mirrorCamPage.camFacing)
+                                    }
+                                    GlassPillButton {
+                                        visible: backend.scrcpyRunning
+                                        text: qsTr("Stop scrcpy")
+                                        danger: true
+                                        onClicked: backend.stopScrcpy()
+                                    }
+                                }
+
+                                Switch {
+                                    id: turnOffSwitch
+                                    text: qsTr("Turn off phone screen while mirroring")
+                                }
+
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 14
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: qsTr("Wireless ADB Setup")
+                                            font.pixelSize: 17
+                                            font.weight: Font.DemiBold
+                                        }
+                                        GlassPillButton {
+                                            text: qsTr("Refresh ADB")
+                                            onClicked: backend.refreshAdb()
+                                        }
+                                        GlassPillButton {
+                                            text: qsTr("Enable Wi-Fi 5555")
+                                            onClicked: backend.enableTcpipAdb()
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+                                        TextField {
+                                            id: adbHost
+                                            Layout.fillWidth: true
+                                            Layout.alignment: Qt.AlignVCenter
+                                            placeholderText: qsTr("Device IP (e.g. 192.168.1.42)")
+                                            text: backend.deviceIp
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                        }
+                                        TextField {
+                                            id: adbPort
+                                            Layout.preferredWidth: 112
+                                            Layout.alignment: Qt.AlignVCenter
+                                            placeholderText: qsTr("Port")
+                                            text: "5555"
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                        }
+                                        TextField {
+                                            id: adbCode
+                                            Layout.preferredWidth: 128
+                                            Layout.alignment: Qt.AlignVCenter
+                                            placeholderText: qsTr("Pair code")
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                        }
+                                        GlassPillButton {
+                                            Layout.alignment: Qt.AlignVCenter
+                                            text: qsTr("Pair")
+                                            onClicked: backend.pairWirelessAdb(adbHost.text, parseInt(adbPort.text), adbCode.text)
+                                        }
+                                        GlassPillButton {
+                                            Layout.alignment: Qt.AlignVCenter
+                                            text: qsTr("Connect")
+                                            primary: true
+                                            onClicked: backend.connectWirelessAdb(adbHost.text, parseInt(adbPort.text))
+                                        }
+                                    }
+
+                                    Repeater {
+                                        model: backend.adbDevices
+                                        delegate: Label {
+                                            required property var modelData
+                                            text: "• %1 (%2) — %3".arg(modelData.model).arg(modelData.serial).arg(modelData.state)
+                                            font.pixelSize: 12
+                                            font.family: win.monoFontFamily
+                                            color: win.mutedText
                                         }
                                     }
                                 }
@@ -1638,167 +2154,181 @@ ApplicationWindow {
                         ScrollView {
                             id: secScroll
                             anchors.fill: parent
-                            anchors.margins: 24
+                            anchors.margins: 32
                             contentWidth: availableWidth
                             clip: true
 
                             ColumnLayout {
-                                width: secScroll.availableWidth
-                                spacing: 16
+                                width: Math.min(secScroll.availableWidth, 920)
+                                spacing: 24
 
-                                Label {
-                                    text: qsTr("Remote Laptop Access & Security")
-                                    font.pixelSize: 24
-                                    font.bold: true
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: qsTr("Remote Laptop Access & Security")
+                                        font.pixelSize: 28
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: 14
+                                        color: win.mutedText
+                                        text: qsTr("Full terminal (PTY), live laptop screen, Omarchy Menu, wireless touchpad/keyboard, media, MIDI, and system controls require verifying your laptop login password via PAM.")
+                                    }
                                 }
 
-                                Rectangle {
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    implicitHeight: secCol.implicitHeight + 28
-                                    radius: win.cardRadius
-                                    color: win.glassCard
-                                    border.width: 1
-                                    border.color: win.glassBorder
+                                    spacing: 0
 
-                                    ColumnLayout {
-                                        id: secCol
-                                        anchors.fill: parent
-                                        anchors.margins: 14
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Layout.topMargin: 16
+                                        Layout.bottomMargin: 16
                                         spacing: 12
 
                                         Label {
                                             Layout.fillWidth: true
-                                            wrapMode: Text.Wrap
-                                            color: win.mutedText
-                                            text: qsTr("Full terminal (PTY), live laptop screen, Omarchy Menu, wireless touchpad/keyboard, media, MIDI, and system controls require verifying your laptop login password via PAM.")
+                                            font.pixelSize: 15
+                                            font.weight: Font.Medium
+                                            text: backend.activeRemoteSessions > 0
+                                                ? qsTr("%Ln active unlocked session(s)", "", backend.activeRemoteSessions)
+                                                : qsTr("Remote control is currently locked")
+                                            color: backend.activeRemoteSessions > 0 ? win.successColor : theme.foreground
                                         }
 
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: 12
-
-                                            Label {
-                                                Layout.fillWidth: true
-                                                font.bold: true
-                                                text: backend.activeRemoteSessions > 0
-                                                    ? qsTr("%Ln active unlocked session(s)", "", backend.activeRemoteSessions)
-                                                    : qsTr("Remote control is currently locked")
-                                                color: backend.activeRemoteSessions > 0 ? theme.accent : theme.foreground
-                                            }
-
-                                            GlassPillButton {
-                                                text: qsTr("Lock Remote Access (L)")
-                                                danger: backend.activeRemoteSessions > 0
-                                                enabled: backend.activeRemoteSessions > 0
-                                                onClicked: backend.lockRemoteAccess()
-                                            }
+                                        GlassPillButton {
+                                            text: qsTr("Lock Remote Access (L)")
+                                            danger: backend.activeRemoteSessions > 0
+                                            enabled: backend.activeRemoteSessions > 0
+                                            onClicked: backend.lockRemoteAccess()
                                         }
+                                    }
 
-                                        Rectangle {
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: 1
-                                            color: win.glassBorder
-                                        }
+                                    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+                                }
 
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: 16
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 10
 
-                                            Switch {
-                                                text: qsTr("Allow Live Screen Stream")
-                                                checked: backend.allowLiveScreen
-                                                enabled: backend.grimAvailable
-                                                onToggled: backend.allowLiveScreen = checked
-                                            }
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 20
 
-                                            Switch {
-                                                text: qsTr("Allow Omarchy Menu Access")
-                                                checked: backend.allowOmarchyMenu
-                                                onToggled: backend.allowOmarchyMenu = checked
-                                            }
+                                        Switch {
+                                            text: qsTr("Allow Live Screen Stream")
+                                            checked: backend.allowLiveScreen
+                                            enabled: backend.grimAvailable
+                                            onToggled: backend.allowLiveScreen = checked
                                         }
 
                                         Switch {
-                                            text: qsTr("Keep running in background when closed or locked")
-                                            checked: backend.backgroundServiceEnabled
-                                            onToggled: backend.backgroundServiceEnabled = checked
+                                            text: qsTr("Allow Omarchy Menu Access")
+                                            checked: backend.allowOmarchyMenu
+                                            onToggled: backend.allowOmarchyMenu = checked
                                         }
+                                    }
 
+                                    Switch {
+                                        text: qsTr("Keep running in background when closed or locked")
+                                        checked: backend.backgroundServiceEnabled
+                                        onToggled: backend.backgroundServiceEnabled = checked
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                        font.pixelSize: 12
+                                        font.family: win.monoFontFamily
+                                        color: backend.midiAvailable ? win.successColor : win.mutedText
+                                        text: backend.midiAvailable
+                                            ? qsTr("MIDI: %1").arg(backend.midiPortName)
+                                            : qsTr("MIDI unavailable")
+                                    }
+                                }
+
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
                                         Label {
                                             Layout.fillWidth: true
-                                            elide: Text.ElideRight
-                                            font.pixelSize: 12
-                                            color: backend.midiAvailable ? win.successColor : win.mutedText
-                                            text: backend.midiAvailable
-                                                ? qsTr("MIDI: %1").arg(backend.midiPortName)
-                                                : qsTr("MIDI unavailable")
+                                            text: qsTr("Custom Commands Runnable from Device")
+                                            font.pixelSize: 15
+                                            font.weight: Font.DemiBold
+                                        }
+                                        GlassPillButton {
+                                            text: qsTr("Add Command")
+                                            primary: true
+                                            onClicked: cmdDialog.open()
                                         }
                                     }
-                                }
 
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    Label { Layout.fillWidth: true; text: qsTr("Custom Commands Runnable from Device"); font.pixelSize: 15; font.weight: Font.DemiBold }
-                                    GlassPillButton {
-                                        text: qsTr("Add Command")
-                                        primary: true
-                                        onClicked: cmdDialog.open()
-                                    }
-                                }
+                                    Repeater {
+                                        model: backend.customCommands
+                                        delegate: ColumnLayout {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            spacing: 0
 
-                                Repeater {
-                                    model: backend.customCommands
-                                    delegate: Rectangle {
-                                        required property var modelData
-                                        Layout.fillWidth: true
-                                        implicitHeight: 52
-                                        radius: win.itemRadius
-                                        color: win.glassCard
-                                        border.width: 1
-                                        border.color: win.glassBorder
-
-                                        RowLayout {
-                                            anchors.fill: parent
-                                            anchors.leftMargin: 14
-                                            anchors.rightMargin: 12
-                                            spacing: 10
-
-                                            Label {
-                                                Layout.preferredWidth: 160
-                                                text: modelData.label || ""
-                                                font.weight: Font.DemiBold
-                                                elide: Text.ElideRight
-                                            }
-                                            Label {
+                                            RowLayout {
                                                 Layout.fillWidth: true
-                                                text: modelData.command || ""
-                                                color: win.mutedText
-                                                elide: Text.ElideRight
+                                                Layout.topMargin: 12
+                                                Layout.bottomMargin: 12
+                                                spacing: 12
+
+                                                Label {
+                                                    Layout.preferredWidth: 160
+                                                    text: modelData.label || ""
+                                                    font.weight: Font.Medium
+                                                    elide: Text.ElideRight
+                                                }
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    text: modelData.command || ""
+                                                    font.family: win.monoFontFamily
+                                                    font.pixelSize: 12
+                                                    color: win.mutedText
+                                                    elide: Text.ElideRight
+                                                }
+                                                GlassPillButton {
+                                                    text: qsTr("Remove")
+                                                    danger: true
+                                                    onClicked: backend.removeCustomCommand(modelData.id)
+                                                }
                                             }
-                                            GlassPillButton {
-                                                text: qsTr("Remove")
-                                                danger: true
-                                                onClicked: backend.removeCustomCommand(modelData.id)
-                                            }
+                                            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
                                         }
                                     }
                                 }
 
-                                Label { text: qsTr("Recent Activity"); font.pixelSize: 15; font.weight: Font.DemiBold }
-
-                                Rectangle {
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    visible: backend.activityLog.length > 0
-                                    implicitHeight: actCol.implicitHeight + 24
-                                    radius: win.cardRadius
-                                    color: win.glassInset
-                                    border.width: 1
-                                    border.color: win.glassBorder
+                                    spacing: 8
+
+                                    Label {
+                                        text: qsTr("Recent Activity")
+                                        font.pixelSize: 11
+                                        font.weight: Font.Medium
+                                        font.family: win.monoFontFamily
+                                        color: win.subtleText
+                                    }
 
                                     ColumnLayout {
-                                        id: actCol
-                                        anchors.fill: parent
-                                        anchors.margins: 12
+                                        Layout.fillWidth: true
+                                        visible: backend.activityLog.length > 0
                                         spacing: 4
 
                                         Repeater {
@@ -1808,8 +2338,374 @@ ApplicationWindow {
                                                 Layout.fillWidth: true
                                                 wrapMode: Text.Wrap
                                                 font.pixelSize: 12
+                                                font.family: win.monoFontFamily
                                                 color: modelData.isError ? win.dangerColor : win.mutedText
                                                 text: "[%1] %2".arg(modelData.time || "").arg(modelData.message || "")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Page 6: Dedicated Calls & Messages Section (with Contacts)
+                    Item {
+                        id: callsMsgsPage
+                        property string selectedNumber: ""
+                        property string selectedLabel: ""
+
+                        function selectRecipient(name, number) {
+                            selectedNumber = number || ""
+                            selectedLabel = name || number || ""
+                            const tid = win.findThreadIdForAddress(selectedNumber)
+                            if (tid !== "")
+                                backend.openSmsThread(tid)
+                        }
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.margins: 32
+                            spacing: 20
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: qsTr("Calls & Messages")
+                                    font.pixelSize: 28
+                                    font.weight: Font.DemiBold
+                                }
+                                GlassPillButton {
+                                    text: backend.hfpConnected ? qsTr("Laptop Call Audio Ready") : qsTr("Enable Call Audio")
+                                    primary: !backend.hfpConnected
+                                    onClicked: backend.enableLaptopCallAudio()
+                                }
+                                GlassPillButton {
+                                    text: qsTr("Sync Contacts")
+                                    onClicked: backend.refreshContacts()
+                                }
+                                GlassPillButton {
+                                    text: qsTr("Load Threads")
+                                    primary: true
+                                    onClicked: backend.refreshSmsThreads()
+                                }
+                            }
+
+                            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.hairlineDivider }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                spacing: 24
+
+                                // Left Column: Contacts + Quick Dial
+                                ColumnLayout {
+                                    Layout.preferredWidth: 340
+                                    Layout.fillHeight: true
+                                    spacing: 12
+
+                                    Label {
+                                        text: qsTr("CONTACTS & DIALER")
+                                        font.pixelSize: 11
+                                        font.weight: Font.Medium
+                                        font.family: win.monoFontFamily
+                                        color: win.subtleText
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        TextField {
+                                            id: contactSearchField
+                                            Layout.fillWidth: true
+                                            placeholderText: qsTr("Search contact or type number...")
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                            onAccepted: backend.dialNumber(text)
+                                        }
+                                        GlassPillButton {
+                                            leftPadding: 14
+                                            rightPadding: 14
+                                            text: qsTr("Call")
+                                            primary: true
+                                            enabled: contactSearchField.text.trim() !== ""
+                                            onClicked: backend.dialNumber(contactSearchField.text)
+                                        }
+                                    }
+
+                                    Item {
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+
+                                        ListView {
+                                            anchors.fill: parent
+                                            clip: true
+                                            model: backend.phoneContacts
+                                            spacing: 0
+                                            delegate: Column {
+                                                required property var modelData
+                                                readonly property string q: contactSearchField.text.trim().toLowerCase()
+                                                readonly property bool matches: q === ""
+                                                    || (modelData.name || "").toLowerCase().indexOf(q) >= 0
+                                                    || (modelData.number || "").toLowerCase().indexOf(q) >= 0
+                                                width: ListView.view.width
+                                                visible: matches
+                                                height: matches ? 55 : 0
+
+                                                RowLayout {
+                                                    width: parent.width
+                                                    height: 54
+                                                    spacing: 8
+
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true
+                                                        spacing: 2
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            text: modelData.name || modelData.number || ""
+                                                            font.pixelSize: 14
+                                                            font.weight: Font.Medium
+                                                            elide: Text.ElideRight
+                                                        }
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            text: modelData.number || ""
+                                                            font.pixelSize: 11
+                                                            font.family: win.monoFontFamily
+                                                            color: win.mutedText
+                                                            elide: Text.ElideRight
+                                                        }
+                                                    }
+
+                                                    GlassPillButton {
+                                                        implicitHeight: 28
+                                                        leftPadding: 10
+                                                        rightPadding: 10
+                                                        text: qsTr("Msg")
+                                                        onClicked: callsMsgsPage.selectRecipient(modelData.name || "", modelData.number || "")
+                                                    }
+
+                                                    GlassPillButton {
+                                                        implicitHeight: 28
+                                                        leftPadding: 10
+                                                        rightPadding: 10
+                                                        text: qsTr("Call")
+                                                        primary: true
+                                                        onClicked: backend.dialNumber(modelData.number || "")
+                                                    }
+                                                }
+                                                Rectangle { width: parent.width; height: 1; color: win.hairlineDivider }
+                                            }
+                                        }
+
+                                        Label {
+                                            anchors.centerIn: parent
+                                            width: parent.width - 24
+                                            horizontalAlignment: Text.AlignHCenter
+                                            wrapMode: Text.Wrap
+                                            visible: backend.phoneContacts.length === 0
+                                            font.pixelSize: 13
+                                            text: backend.phoneConnected
+                                                ? qsTr("No contacts loaded yet. Grant Contacts access on phone and click Sync Contacts.")
+                                                : qsTr("Connect your phone to view contacts")
+                                            color: win.mutedText
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.preferredWidth: 1
+                                    Layout.fillHeight: true
+                                    color: win.hairlineDivider
+                                }
+
+                                // Right Column: SMS Threads & Chat View
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    spacing: 12
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: callsMsgsPage.selectedLabel !== ""
+                                                ? qsTr("MESSAGES · %1").arg(callsMsgsPage.selectedLabel)
+                                                : qsTr("SMS CONVERSATIONS")
+                                            font.pixelSize: 11
+                                            font.weight: Font.Medium
+                                            font.family: win.monoFontFamily
+                                            color: win.subtleText
+                                            elide: Text.ElideRight
+                                        }
+                                        GlassPillButton {
+                                            visible: callsMsgsPage.selectedNumber !== ""
+                                            implicitHeight: 28
+                                            leftPadding: 12
+                                            rightPadding: 12
+                                            text: qsTr("Call %1").arg(callsMsgsPage.selectedLabel)
+                                            onClicked: backend.dialNumber(callsMsgsPage.selectedNumber)
+                                        }
+                                    }
+
+                                    // Recent SMS Threads Strip
+                                    ListView {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: backend.smsThreads.length > 0 ? 156 : 0
+                                        visible: backend.smsThreads.length > 0
+                                        clip: true
+                                        model: backend.smsThreads
+                                        spacing: 0
+                                        delegate: Column {
+                                            required property var modelData
+                                            readonly property string displayContact: win.contactNameFor(modelData.address || "")
+                                            readonly property bool isCurrent: backend.activeSmsThreadId === (modelData.threadId || "")
+                                            width: ListView.view.width
+
+                                            Rectangle {
+                                                width: parent.width
+                                                height: 50
+                                                radius: 6
+                                                color: isCurrent ? win.tonalSurface : "transparent"
+
+                                                ColumnLayout {
+                                                    anchors.fill: parent
+                                                    anchors.leftMargin: 8
+                                                    anchors.rightMargin: 8
+                                                    anchors.topMargin: 6
+                                                    anchors.bottomMargin: 6
+                                                    spacing: 2
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        text: displayContact !== (modelData.address || "")
+                                                            ? "%1 · %2".arg(displayContact).arg(modelData.address || "")
+                                                            : displayContact
+                                                        font.pixelSize: 13
+                                                        font.weight: Font.Medium
+                                                        elide: Text.ElideRight
+                                                    }
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        text: modelData.snippet || ""
+                                                        font.pixelSize: 11
+                                                        color: win.mutedText
+                                                        elide: Text.ElideRight
+                                                    }
+                                                }
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    onClicked: {
+                                                        callsMsgsPage.selectedNumber = modelData.address || ""
+                                                        callsMsgsPage.selectedLabel = displayContact
+                                                        backend.openSmsThread(modelData.threadId || "")
+                                                    }
+                                                }
+                                            }
+                                            Rectangle { width: parent.width; height: 1; color: win.hairlineDivider }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 1
+                                        visible: backend.smsThreads.length > 0
+                                        color: win.hairlineDivider
+                                    }
+
+                                    // Active Chat Messages
+                                    Item {
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+
+                                        ListView {
+                                            id: smsMsgList
+                                            anchors.fill: parent
+                                            clip: true
+                                            spacing: 8
+                                            model: backend.smsMessages
+                                            onCountChanged: positionViewAtEnd()
+                                            delegate: RowLayout {
+                                                required property var modelData
+                                                width: ListView.view.width
+                                                readonly property bool incoming: Boolean(modelData.incoming)
+
+                                                Item { Layout.fillWidth: !incoming }
+
+                                                Rectangle {
+                                                    Layout.maximumWidth: smsMsgList.width * 0.72
+                                                    implicitWidth: msgLbl.implicitWidth + 24
+                                                    implicitHeight: msgLbl.implicitHeight + 16
+                                                    radius: 10
+                                                    color: incoming ? win.tonalSurface : win.pillPrimaryBg
+
+                                                    Label {
+                                                        id: msgLbl
+                                                        anchors.fill: parent
+                                                        anchors.leftMargin: 12
+                                                        anchors.rightMargin: 12
+                                                        anchors.topMargin: 8
+                                                        anchors.bottomMargin: 8
+                                                        text: modelData.body || ""
+                                                        wrapMode: Text.Wrap
+                                                        font.pixelSize: 13
+                                                        color: incoming ? theme.foreground : win.pillPrimaryFg
+                                                    }
+                                                }
+
+                                                Item { Layout.fillWidth: incoming }
+                                            }
+                                        }
+
+                                        Label {
+                                            anchors.centerIn: parent
+                                            visible: backend.smsMessages.length === 0
+                                            font.pixelSize: 13
+                                            color: win.mutedText
+                                            text: callsMsgsPage.selectedNumber !== ""
+                                                ? qsTr("Send a message below to %1").arg(callsMsgsPage.selectedLabel)
+                                                : qsTr("Pick a contact on the left or a conversation above")
+                                        }
+                                    }
+
+                                    // Composer
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        TextField {
+                                            id: composeNumber
+                                            Layout.preferredWidth: 165
+                                            text: callsMsgsPage.selectedNumber
+                                            placeholderText: qsTr("Number or pick contact")
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                            onTextEdited: {
+                                                callsMsgsPage.selectedNumber = text
+                                                callsMsgsPage.selectedLabel = win.contactNameFor(text)
+                                            }
+                                        }
+
+                                        TextField {
+                                            id: composeBody
+                                            Layout.fillWidth: true
+                                            placeholderText: qsTr("Type a message...")
+                                            onActiveFocusChanged: win.inputFocusCount += activeFocus ? 1 : -1
+                                            onAccepted: {
+                                                if (composeNumber.text.trim() !== "" && text.trim() !== "") {
+                                                    backend.sendSms(composeNumber.text, text)
+                                                    text = ""
+                                                }
+                                            }
+                                        }
+
+                                        GlassPillButton {
+                                            text: qsTr("Send SMS")
+                                            primary: true
+                                            enabled: composeNumber.text.trim() !== "" && composeBody.text.trim() !== ""
+                                            onClicked: {
+                                                backend.sendSms(composeNumber.text, composeBody.text)
+                                                composeBody.text = ""
                                             }
                                         }
                                     }
@@ -1829,9 +2725,9 @@ ApplicationWindow {
         title: qsTr("Add Remote Command")
         Material.roundedScale: theme.radius
         background: Rectangle {
-            color: theme.background
-            border.color: win.glassBorder
-            radius: win.glassRadius
+            color: theme.light ? "#FFFFFF" : "#141414"
+            border.color: win.hairlineDivider
+            radius: 12
         }
         standardButtons: Dialog.Ok | Dialog.Cancel
         onOpened: {
@@ -1871,9 +2767,9 @@ ApplicationWindow {
         focus: true
         padding: 24
         background: Rectangle {
-            color: theme.background
-            border.color: win.glassBorder
-            radius: win.glassRadius
+            color: theme.light ? "#FFFFFF" : "#141414"
+            border.color: win.hairlineDivider
+            radius: 12
         }
 
         ColumnLayout {
@@ -1883,7 +2779,7 @@ ApplicationWindow {
 
             Repeater {
                 model: [
-                    { keys: "1 – 6", action: qsTr("Switch section") },
+                    { keys: "1 – 7", action: qsTr("Switch section") },
                     { keys: "Space", action: qsTr("Primary action for current section") },
                     { keys: "F", action: qsTr("Send files to connected device") },
                     { keys: "C", action: qsTr("Push desktop clipboard to device") },
@@ -1900,16 +2796,17 @@ ApplicationWindow {
                     Rectangle {
                         Layout.preferredWidth: 74
                         Layout.preferredHeight: 26
-                        radius: 13
-                        color: win.glassAccentFill
+                        radius: 6
+                        color: win.tonalSurface
                         border.width: 1
-                        border.color: win.glassAccentBorder
+                        border.color: win.hairlineDivider
                         Label {
                             anchors.centerIn: parent
                             text: modelData.keys
-                            color: theme.accent
+                            color: theme.foreground
                             font.pixelSize: 12
-                            font.bold: true
+                            font.family: win.monoFontFamily
+                            font.weight: Font.Medium
                         }
                     }
                     Label { text: modelData.action }

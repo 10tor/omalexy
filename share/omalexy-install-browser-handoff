@@ -1,0 +1,45 @@
+#!/bin/bash
+set -euo pipefail
+
+# Deterministic ID derived from the RSA public key in share/browser-extension/manifest.json
+DEFAULT_EXT_ID="hcdinggfppjidfppplcpojljjfnhlfeg"
+EXT_ID="${1:-$DEFAULT_EXT_ID}"
+HOST_BIN="${OMALEXY_NATIVE_HOST:-$HOME/.local/bin/omalexy-native-host}"
+EXT_DIR="$HOME/.local/share/omalexy/browser-extension"
+
+manifest="$(cat <<EOF
+{
+  "name": "com.omalexy.handoff",
+  "description": "Omalexy zero-click tab handoff and live AI browser bridge",
+  "path": "$HOST_BIN",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://$EXT_ID/"
+  ]
+}
+EOF
+)"
+
+for dir in \
+    "$HOME/.config/chromium/NativeMessagingHosts" \
+    "$HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts" \
+    "$HOME/.config/google-chrome/NativeMessagingHosts"; do
+    mkdir -p "$dir"
+    printf '%s\n' "$manifest" > "$dir/com.omalexy.handoff.json"
+    echo "Installed native host manifest in $dir/com.omalexy.handoff.json"
+done
+
+for flags_file in \
+    "$HOME/.config/brave-flags.conf" \
+    "$HOME/.config/chromium-flags.conf"; do
+    if [ -f "$flags_file" ] && [ -d "$EXT_DIR" ]; then
+        if ! grep -Fq "$EXT_DIR" "$flags_file"; then
+            if grep -q "^--load-extension=" "$flags_file"; then
+                sed -i --follow-symlinks "s|^--load-extension=\(.*\)$|--load-extension=\1,$EXT_DIR|" "$flags_file"
+            else
+                printf '\n--load-extension=%s\n' "$EXT_DIR" >> "$flags_file"
+            fi
+            echo "Added $EXT_DIR to $flags_file"
+        fi
+    fi
+done

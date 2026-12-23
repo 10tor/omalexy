@@ -1,7 +1,22 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
-        <file alias="omarlexy.svg">../share/omarlexy.svg</file>
+        <file alias="omalexy.svg">../share/omalexy.svg</file>
+        <file alias="omalexy_logo.png">../share/omalexy_logo.png</file>
+        <file alias="icons/qr_code.svg">../share/icons/qr_code.svg</file>
+        <file alias="icons/clipboard_text.svg">../share/icons/clipboard_text.svg</file>
+        <file alias="icons/folder.svg">../share/icons/folder.svg</file>
+        <file alias="icons/bell.svg">../share/icons/bell.svg</file>
+        <file alias="icons/laptop.svg">../share/icons/laptop.svg</file>
+        <file alias="icons/lock_simple.svg">../share/icons/lock_simple.svg</file>
+        <file alias="icons/bluetooth.svg">../share/icons/bluetooth.svg</file>
+        <file alias="icons/phone.svg">../share/icons/phone.svg</file>
+        <file alias="icons/camera.svg">../share/icons/camera.svg</file>
+        <file alias="icons/bell_slash.svg">../share/icons/bell_slash.svg</file>
+        <file alias="icons/wifi_high.svg">../share/icons/wifi_high.svg</file>
+        <file alias="icons/check.svg">../share/icons/check.svg</file>
+        <file alias="icons/arrow_left.svg">../share/icons/arrow_left.svg</file>
+        <file alias="icons/power.svg">../share/icons/power.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
     </qresource>

@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.Omarlexy" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Theme.Omalexy" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">#FFD60A</item>
         <item name="colorOnPrimary">#111111</item>
     </style>

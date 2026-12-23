@@ -1,6 +1,6 @@
 #include "midi_bridge.h"
 
-#ifdef OMARLEXY_HAS_ALSA
+#ifdef OMALEXY_HAS_ALSA
 #include <alsa/asoundlib.h>
 #endif
 
@@ -9,7 +9,7 @@ MidiBridge::MidiBridge(QObject *parent) : QObject(parent) {
 }
 
 MidiBridge::~MidiBridge() {
-#ifdef OMARLEXY_HAS_ALSA
+#ifdef OMALEXY_HAS_ALSA
     if (m_seq) {
         auto *seq = static_cast<snd_seq_t *>(m_seq);
         if (m_port >= 0)
@@ -22,7 +22,7 @@ MidiBridge::~MidiBridge() {
 }
 
 bool MidiBridge::ensureOpen() {
-#ifdef OMARLEXY_HAS_ALSA
+#ifdef OMALEXY_HAS_ALSA
     if (m_seq && m_port >= 0)
         return true;
 
@@ -30,10 +30,10 @@ bool MidiBridge::ensureOpen() {
     if (snd_seq_open(&seq, "default", SND_SEQ_OPEN_OUTPUT, SND_SEQ_NONBLOCK) < 0 || !seq)
         return false;
 
-    snd_seq_set_client_name(seq, "Omarlexy MIDI");
+    snd_seq_set_client_name(seq, "Omalexy MIDI");
     const int port = snd_seq_create_simple_port(
         seq,
-        "Omarlexy Out",
+        "Omalexy Out",
         SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ,
         SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION);
     if (port < 0) {
@@ -44,7 +44,7 @@ bool MidiBridge::ensureOpen() {
     m_seq = seq;
     m_port = port;
     m_available = true;
-    m_portName = QStringLiteral("Omarlexy MIDI:Omarlexy Out");
+    m_portName = QStringLiteral("Omalexy MIDI:Omalexy Out");
     emit statusChanged();
     return true;
 #else
@@ -53,7 +53,7 @@ bool MidiBridge::ensureOpen() {
 }
 
 void MidiBridge::sendNoteOn(int channel, int note, int velocity) {
-#ifdef OMARLEXY_HAS_ALSA
+#ifdef OMALEXY_HAS_ALSA
     if (!ensureOpen())
         return;
     snd_seq_event_t ev;
@@ -71,7 +71,7 @@ void MidiBridge::sendNoteOn(int channel, int note, int velocity) {
 }
 
 void MidiBridge::sendNoteOff(int channel, int note) {
-#ifdef OMARLEXY_HAS_ALSA
+#ifdef OMALEXY_HAS_ALSA
     if (!ensureOpen())
         return;
     snd_seq_event_t ev;
@@ -88,7 +88,7 @@ void MidiBridge::sendNoteOff(int channel, int note) {
 }
 
 void MidiBridge::sendControlChange(int channel, int controller, int value) {
-#ifdef OMARLEXY_HAS_ALSA
+#ifdef OMALEXY_HAS_ALSA
     if (!ensureOpen())
         return;
     snd_seq_event_t ev;
@@ -106,7 +106,7 @@ void MidiBridge::sendControlChange(int channel, int controller, int value) {
 }
 
 void MidiBridge::sendProgramChange(int channel, int program) {
-#ifdef OMARLEXY_HAS_ALSA
+#ifdef OMALEXY_HAS_ALSA
     if (!ensureOpen())
         return;
     snd_seq_event_t ev;

@@ -1,14 +1,20 @@
 #include "desktop_bridge.h"
 
+#include <QBuffer>
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
+#include <QDBusArgument>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
 #include <QDBusPendingCall>
 #include <QDBusReply>
+#include <QDBusUnixFileDescriptor>
 #include <QDBusVariant>
+#include <fcntl.h>
+#include <unistd.h>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -17,9 +23,14 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHash>
+#include <QImage>
+#include <QLocalSocket>
+#include <QTimer>
+#include <cstring>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMimeData>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -211,6 +222,10 @@ DesktopBridge::~DesktopBridge() {
     closeIncomingCallNotification();
     stopCallRing();
     stopLiveScreen();
+    stopVirtualWebcam();
+    stopWifiPhoneMic();
+    stopLaptopAudioForward();
+    stopSidecar();
     stopScrcpy();
 }
 
@@ -244,12 +259,20 @@ void DesktopBridge::refreshTools() {
     const QString nextAdb = findAdbBinary();
     const QString nextScrcpy = findScrcpyBinary();
     const QString nextGrim = findGrimBinary();
+    const QString nextGst = QStandardPaths::findExecutable(QStringLiteral("gst-launch-1.0"));
+    const QString nextFfmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    const QString nextPwCat = QStandardPaths::findExecutable(QStringLiteral("pw-cat"));
     const QString nextMenu = findOmarchyMenuBinary();
     if (nextAdb != m_adbPath || nextScrcpy != m_scrcpyPath
-        || nextGrim != m_grimPath || nextMenu != m_omarchyMenuPath) {
+        || nextGrim != m_grimPath || nextGst != m_gstPath
+        || nextFfmpeg != m_ffmpegPath
+        || nextPwCat != m_pwCatPath || nextMenu != m_omarchyMenuPath) {
         m_adbPath = nextAdb;
         m_scrcpyPath = nextScrcpy;
         m_grimPath = nextGrim;
+        m_gstPath = nextGst;
+        m_ffmpegPath = nextFfmpeg;
+        m_pwCatPath = nextPwCat;
         m_omarchyMenuPath = nextMenu;
         emit toolsChanged();
     }
@@ -278,17 +301,72 @@ QString DesktopBridge::clipboardText() const {
     return cb ? cb->text() : QString();
 }
 
+void DesktopBridge::setClipboardImage(const QByteArray &pngBytes, const QString &hashHex) {
+    if (pngBytes.isEmpty())
+        return;
+    QImage img = QImage::fromData(pngBytes, "PNG");
+    if (img.isNull())
+        img = QImage::fromData(pngBytes);
+    if (img.isNull())
+        return;
+    const QString h = hashHex.isEmpty()
+        ? QString::fromLatin1(QCryptographicHash::hash(pngBytes, QCryptographicHash::Sha256).toHex())
+        : hashHex;
+    if (h == m_lastClipboardImageHash)
+        return;
+    QClipboard *cb = QGuiApplication::clipboard();
+    if (!cb)
+        return;
+    m_suppressNextClipboard = true;
+    m_lastClipboardImageHash = h;
+    cb->setImage(img);
+}
+
+QByteArray DesktopBridge::clipboardImagePng() const {
+    QClipboard *cb = QGuiApplication::clipboard();
+    if (!cb)
+        return {};
+    const QMimeData *md = cb->mimeData();
+    if (!md || !md->hasImage())
+        return {};
+    QImage img = qvariant_cast<QImage>(md->imageData());
+    if (img.isNull())
+        img = cb->image();
+    if (img.isNull())
+        return {};
+    if (img.width() > 2560 || img.height() > 2560)
+        img = img.scaled(2560, 2560, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    QByteArray out;
+    QBuffer buf(&out);
+    buf.open(QIODevice::WriteOnly);
+    img.save(&buf, "PNG");
+    return out;
+}
+
 void DesktopBridge::onClipboardChanged() {
     if (!m_clipboardSyncEnabled)
         return;
     QClipboard *cb = QGuiApplication::clipboard();
     if (!cb)
         return;
-    const QString text = cb->text();
     if (m_suppressNextClipboard) {
         m_suppressNextClipboard = false;
         return;
     }
+    const QMimeData *md = cb->mimeData();
+    if (md && md->hasImage()) {
+        const QByteArray png = clipboardImagePng();
+        if (!png.isEmpty() && png.size() <= 6 * 1024 * 1024) {
+            const QString hash = QString::fromLatin1(
+                QCryptographicHash::hash(png, QCryptographicHash::Sha256).toHex());
+            if (hash != m_lastClipboardImageHash) {
+                m_lastClipboardImageHash = hash;
+                emit clipboardImageChangedByUser(png, hash);
+                return;
+            }
+        }
+    }
+    const QString text = cb->text();
     if (text.isEmpty() || text == m_lastClipboardText)
         return;
     m_lastClipboardText = text;
@@ -323,7 +401,7 @@ void DesktopBridge::scanNotificationsDirectory(bool emitNew) {
                 continue;
 
             const QString app = o.value("app").toString();
-            if (app.startsWith(QLatin1String("Omarlexy"), Qt::CaseInsensitive))
+            if (app.startsWith(QLatin1String("Omalexy"), Qt::CaseInsensitive))
                 continue;
             const double ts = o.value("ts").toDouble(0.0);
             if (ts > 0.0 && (nowSec - static_cast<qint64>(ts)) > 20)
@@ -347,12 +425,101 @@ void DesktopBridge::scanNotificationsDirectory(bool emitNew) {
     }
 }
 
+void DesktopBridge::setAppNotificationMuted(const QString &appName, bool muted) {
+    const QString key = appName.trimmed().toLower();
+    if (key.isEmpty())
+        return;
+    if (muted)
+        m_mutedNotificationApps.insert(key);
+    else
+        m_mutedNotificationApps.remove(key);
+}
+
+bool DesktopBridge::isAppNotificationMuted(const QString &appName) const {
+    return m_mutedNotificationApps.contains(appName.trimmed().toLower());
+}
+
+QStringList DesktopBridge::mutedNotificationApps() const {
+    return m_mutedNotificationApps.values();
+}
+
 void DesktopBridge::showDesktopNotification(const QString &appName, const QString &title, const QString &body) {
+    if (!m_desktopNotificationPopups)
+        return;
+    const QString appKey = appName.trimmed().toLower();
+    if (!appKey.isEmpty() && m_mutedNotificationApps.contains(appKey))
+        return;
+
+    // 15s dedup cooldown prevents repetitive toast spam from chat/background updates.
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const QString sig = appKey + QLatin1Char('\n') + title.trimmed() + QLatin1Char('\n') + body.trimmed();
+    if (m_recentNotifPopupsMs.contains(sig) && (nowMs - m_recentNotifPopupsMs.value(sig)) < 15000)
+        return;
+    m_recentNotifPopupsMs.insert(sig, nowMs);
+    if (m_recentNotifPopupsMs.size() > 64)
+        m_recentNotifPopupsMs.clear();
+
     const QString bin = QStandardPaths::findExecutable("notify-send");
     if (bin.isEmpty())
         return;
-    const QString sender = appName.isEmpty() ? QStringLiteral("Omarlexy") : QStringLiteral("Omarlexy · %1").arg(appName);
-    QProcess::startDetached(bin, {"-a", sender, title.isEmpty() ? sender : title, body});
+    const QString sender = appName.isEmpty() ? QStringLiteral("Omalexy") : QStringLiteral("Omalexy · %1").arg(appName);
+    QProcess::startDetached(bin, {
+        "-a", sender,
+        "-i", QStringLiteral("omalexy"),
+        "-h", QStringLiteral("string:desktop-entry:omalexy"),
+        "-h", QStringLiteral("boolean:transient:true"),
+        title.isEmpty() ? sender : title,
+        body,
+    });
+}
+
+void DesktopBridge::showOtpNotification(const QString &code, const QString &sender,
+                                        const QString &appName, bool autoCopy) {
+    const QString cleanCode = code.trimmed();
+    if (cleanCode.isEmpty())
+        return;
+    if (autoCopy) {
+        setClipboardText(cleanCode);
+        QTimer::singleShot(60000, this, [this, cleanCode]() {
+            if (QClipboard *cb = QGuiApplication::clipboard()) {
+                if (cb->text() == cleanCode) {
+                    m_suppressNextClipboard = true;
+                    m_lastClipboardText.clear();
+                    cb->clear();
+                }
+            }
+        });
+    }
+    const QString src = !sender.trimmed().isEmpty()
+        ? sender.trimmed()
+        : (!appName.trimmed().isEmpty() ? appName.trimmed() : QStringLiteral("Phone"));
+    showDesktopNotification(
+        QStringLiteral("OTP"),
+        tr("Code %1 copied").arg(cleanCode),
+        tr("From %1 (auto-clears in 60s)").arg(src));
+}
+
+bool DesktopBridge::desktopDnd() const {
+    return m_desktopDnd;
+}
+
+void DesktopBridge::setDesktopDnd(bool enabled) {
+    if (m_desktopDnd != enabled) {
+        m_desktopDnd = enabled;
+        emit desktopDndChanged(enabled);
+    }
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+        return;
+    QString shellBin = QStandardPaths::findExecutable(QStringLiteral("omarchy-shell"));
+    if (shellBin.isEmpty() && QFileInfo::exists(QStringLiteral("/usr/share/omarchy/bin/omarchy-shell")))
+        shellBin = QStringLiteral("/usr/share/omarchy/bin/omarchy-shell");
+    if (!shellBin.isEmpty()) {
+        QProcess p;
+        p.start(shellBin, {QStringLiteral("notifications"), QStringLiteral("setDnd"),
+                           enabled ? QStringLiteral("true") : QStringLiteral("false")});
+        p.waitForFinished(350);
+        QProcess::startDetached(shellBin, {QStringLiteral("-q"), QStringLiteral("omarchy.indicators"), QStringLiteral("refresh")});
+    }
 }
 
 void DesktopBridge::showIncomingCallNotification(const QString &caller,
@@ -391,7 +558,7 @@ void DesktopBridge::showIncomingCallNotification(const QString &caller,
         QVariantMap hints;
         hints.insert(QStringLiteral("urgency"), QVariant::fromValue(static_cast<uchar>(2)));
         hints.insert(QStringLiteral("category"), QStringLiteral("call.incoming"));
-        msg << QStringLiteral("Omarlexy · Phone Call")
+        msg << QStringLiteral("Omalexy · Phone Call")
             << m_callNotifId
             << QStringLiteral("phone-call")
             << tr("Incoming Call")
@@ -419,7 +586,7 @@ void DesktopBridge::showIncomingCallNotification(const QString &caller,
             });
     proc->start(bin, {
         "-u", "critical",
-        "-a", QStringLiteral("Omarlexy · Phone Call"),
+        "-a", QStringLiteral("Omalexy · Phone Call"),
         "-A", QStringLiteral("answer=%1").arg(tr("Answer Call")),
         "-A", QStringLiteral("decline=%1").arg(tr("Decline")),
         tr("Incoming Call"),
@@ -474,7 +641,7 @@ QString DesktopBridge::ensureChimeWavPath() const {
 }
 
 void DesktopBridge::playRingChimeOnce() {
-    const QString overridePlayer = qEnvironmentVariable("OMARLEXY_CALL_RING_PLAYER");
+    const QString overridePlayer = qEnvironmentVariable("OMALEXY_CALL_RING_PLAYER");
     if (overridePlayer.isEmpty() && qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
         return;
     QString player = overridePlayer;
@@ -505,7 +672,7 @@ void DesktopBridge::playRingChimeOnce() {
 }
 
 void DesktopBridge::startCallRing() {
-    if (qEnvironmentVariableIsEmpty("OMARLEXY_CALL_RING_PLAYER")
+    if (qEnvironmentVariableIsEmpty("OMALEXY_CALL_RING_PLAYER")
         && qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
         return;
     if (!m_callRingTimer.isActive()) {
@@ -1170,6 +1337,16 @@ void DesktopBridge::setVolume(int percent) {
     QProcess::startDetached(wpctl, {"set-volume", "@DEFAULT_AUDIO_SINK@", QStringLiteral("%1%").arg(clamped)});
 }
 
+void DesktopBridge::adjustVolume(int deltaPercent) {
+    const QString wpctl = QStandardPaths::findExecutable("wpctl");
+    if (wpctl.isEmpty() || deltaPercent == 0)
+        return;
+    const QString arg = deltaPercent > 0
+        ? QStringLiteral("%1%+").arg(qMin(50, deltaPercent))
+        : QStringLiteral("%1%-").arg(qMin(50, -deltaPercent));
+    QProcess::startDetached(wpctl, {"set-volume", "@DEFAULT_AUDIO_SINK@", arg});
+}
+
 void DesktopBridge::toggleMute() {
     const QString wpctl = QStandardPaths::findExecutable("wpctl");
     if (wpctl.isEmpty())
@@ -1183,6 +1360,16 @@ void DesktopBridge::setBrightness(int percent) {
         return;
     const int clamped = qBound(5, percent, 100);
     QProcess::startDetached(bin, {"set", QStringLiteral("%1%").arg(clamped)});
+}
+
+void DesktopBridge::adjustBrightness(int deltaPercent) {
+    const QString bin = QStandardPaths::findExecutable("brightnessctl");
+    if (bin.isEmpty() || deltaPercent == 0)
+        return;
+    const QString arg = deltaPercent > 0
+        ? QStringLiteral("+%1%").arg(qMin(50, deltaPercent))
+        : QStringLiteral("%1%-").arg(qMin(50, -deltaPercent));
+    QProcess::startDetached(bin, {"set", arg});
 }
 
 void DesktopBridge::mediaAction(const QString &action) {
@@ -1424,6 +1611,311 @@ void DesktopBridge::launchDesktopApp(const QString &appId) {
     }
 }
 
+namespace {
+
+QString findBrowserWindowOnWorkspace(int workspaceId) {
+    if (workspaceId <= 0)
+        return {};
+    const QString hyprctl = QStandardPaths::findExecutable(QStringLiteral("hyprctl"));
+    if (hyprctl.isEmpty())
+        return {};
+    QProcess p;
+    p.start(hyprctl, {QStringLiteral("clients"), QStringLiteral("-j")});
+    if (!p.waitForFinished(250) || p.exitCode() != 0)
+        return {};
+    const QJsonArray arr = QJsonDocument::fromJson(p.readAllStandardOutput()).array();
+    for (const QJsonValue &v : arr) {
+        const QJsonObject obj = v.toObject();
+        const int wsId = obj.value(QStringLiteral("workspace")).toObject().value(QStringLiteral("id")).toInt(-1);
+        const QString cls = obj.value(QStringLiteral("class")).toString().toLower();
+        if (wsId == workspaceId && (cls.contains("brave") || cls.contains("chromium") || cls.contains("chrome"))) {
+            return obj.value(QStringLiteral("address")).toString();
+        }
+    }
+    return {};
+}
+
+QString resolveDesktopBrowserBin() {
+    for (const QString &name : {QStringLiteral("brave"), QStringLiteral("chromium"), QStringLiteral("google-chrome-stable"), QStringLiteral("firefox")}) {
+        const QString bin = QStandardPaths::findExecutable(name);
+        if (!bin.isEmpty())
+            return bin;
+    }
+    return {};
+}
+
+QStringList splitDesktopExec(const QString &execLine) {
+    QStringList parts;
+    QString cur;
+    bool inQuotes = false;
+    QChar quoteChar;
+    for (const QChar c : execLine) {
+        if (inQuotes) {
+            if (c == quoteChar) {
+                inQuotes = false;
+            } else {
+                cur.append(c);
+            }
+        } else if (c == QLatin1Char('"') || c == QLatin1Char('\'')) {
+            inQuotes = true;
+            quoteChar = c;
+        } else if (c.isSpace()) {
+            if (!cur.isEmpty()) {
+                if (!cur.startsWith(QLatin1Char('%')))
+                    parts << cur;
+                cur.clear();
+            }
+        } else {
+            cur.append(c);
+        }
+    }
+    if (!cur.isEmpty() && !cur.startsWith(QLatin1Char('%')))
+        parts << cur;
+    return parts;
+}
+
+} // namespace
+
+bool DesktopBridge::openUrlOnWorkspace(const QString &url, int workspaceId) {
+    const QUrl parsed = QUrl::fromUserInput(url.trimmed());
+    if (!parsed.isValid())
+        return false;
+    const QString scheme = parsed.scheme().toLower();
+    if (scheme != QLatin1String("http") && scheme != QLatin1String("https"))
+        return false;
+    const QString cleanUrl = parsed.toString();
+
+    const QString browserBin = resolveDesktopBrowserBin();
+    if (browserBin.isEmpty()) {
+        if (workspaceId > 0)
+            switchWorkspace(workspaceId);
+        openSafeUrl(cleanUrl);
+        return true;
+    }
+
+    if (workspaceId > 0) {
+        const QString existingWin = findBrowserWindowOnWorkspace(workspaceId);
+        switchWorkspace(workspaceId);
+        if (!existingWin.isEmpty()) {
+            focusWindow(existingWin);
+            QTimer::singleShot(50, this, [browserBin, cleanUrl]() {
+                QProcess::startDetached(browserBin, {cleanUrl});
+            });
+        } else {
+            QTimer::singleShot(60, this, [browserBin, cleanUrl]() {
+                QProcess::startDetached(browserBin, {QStringLiteral("--new-window"), cleanUrl});
+            });
+        }
+        return true;
+    }
+
+    QProcess::startDetached(browserBin, {cleanUrl});
+    return true;
+}
+
+bool DesktopBridge::launchAppByNameOnWorkspace(const QString &appQuery, int workspaceId) {
+    const QString needle = appQuery.trimmed().toLower();
+    if (needle.isEmpty())
+        return false;
+
+    auto launchCommand = [this, workspaceId](const QString &bin, const QStringList &args) {
+        if (workspaceId > 0) {
+            switchWorkspace(workspaceId);
+            QTimer::singleShot(60, this, [bin, args]() {
+                QProcess::startDetached(bin, args);
+            });
+        } else {
+            QProcess::startDetached(bin, args);
+        }
+    };
+
+    if (needle == QLatin1String("brave") || needle == QLatin1String("brave browser") || needle == QLatin1String("browser")) {
+        const QString browserBin = resolveDesktopBrowserBin();
+        if (!browserBin.isEmpty()) {
+            launchCommand(browserBin, workspaceId > 0 ? QStringList{QStringLiteral("--new-window")} : QStringList{});
+            return true;
+        }
+    }
+    if (needle == QLatin1String("terminal") || needle == QLatin1String("console")) {
+        const QString term = QStandardPaths::findExecutable(QStringLiteral("xdg-terminal-exec"));
+        if (!term.isEmpty()) {
+            launchCommand(term, {});
+            return true;
+        }
+    }
+    if (needle == QLatin1String("files") || needle == QLatin1String("file manager")) {
+        const QString xdgOpen = QStandardPaths::findExecutable(QStringLiteral("xdg-open"));
+        if (!xdgOpen.isEmpty()) {
+            launchCommand(xdgOpen, {QDir::homePath()});
+            return true;
+        }
+    }
+
+    const QStringList searchDirs{
+        QDir::homePath() + QStringLiteral("/.local/share/applications"),
+        QStringLiteral("/usr/share/applications"),
+    };
+    QStringList bestExec;
+    for (const QString &dirPath : searchDirs) {
+        QDir dir(dirPath);
+        if (!dir.exists())
+            continue;
+        for (const QFileInfo &fi : dir.entryInfoList({QStringLiteral("*.desktop")}, QDir::Files)) {
+            QFile f(fi.absoluteFilePath());
+            if (!f.open(QIODevice::ReadOnly))
+                continue;
+            QString name;
+            QString execLine;
+            bool hidden = false;
+            bool inEntry = false;
+            while (!f.atEnd()) {
+                const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                if (line.startsWith(QLatin1Char('['))) {
+                    if (inEntry)
+                        break;
+                    inEntry = (line == QLatin1String("[Desktop Entry]"));
+                    continue;
+                }
+                if (!inEntry)
+                    continue;
+                if (line.startsWith(QLatin1String("Name=")) && name.isEmpty())
+                    name = line.mid(5).trimmed();
+                else if (line.startsWith(QLatin1String("Exec=")) && execLine.isEmpty())
+                    execLine = line.mid(5).trimmed();
+                else if (line == QLatin1String("NoDisplay=true") || line == QLatin1String("Hidden=true"))
+                    hidden = true;
+            }
+            if (hidden || name.isEmpty() || execLine.isEmpty())
+                continue;
+            const QString lowName = name.toLower();
+            if (lowName == needle || lowName.contains(needle)) {
+                bestExec = splitDesktopExec(execLine);
+                if (!bestExec.isEmpty() && lowName == needle)
+                    break;
+            }
+        }
+        if (!bestExec.isEmpty())
+            break;
+    }
+
+    if (bestExec.isEmpty())
+        return false;
+    const QString bin = bestExec.takeFirst();
+    launchCommand(bin, bestExec);
+    return true;
+}
+
+void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &urlToOpen, int workspaceId,
+                                       const QString &query,
+                                       std::function<void(bool ok, const QString &detail)> callback) {
+    const QString sockPath = QStringLiteral("/tmp/omalexy-browser-bridge.sock");
+    const bool bridgeLive = QFileInfo::exists(sockPath);
+
+    auto sendBridgePlay = [this, sockPath, urlMatch, query, callback]() {
+        auto *sock = new QLocalSocket(this);
+        auto *buf = new QByteArray();
+        auto *done = new bool(false);
+        auto finish = [sock, buf, done, callback](bool ok, const QString &detail) {
+            if (*done)
+                return;
+            *done = true;
+            delete buf;
+            delete done;
+            sock->deleteLater();
+            callback(ok, detail);
+        };
+
+        QTimer::singleShot(9000, sock, [finish]() {
+            finish(false, QStringLiteral("Browser control timed out"));
+        });
+        connect(sock, &QLocalSocket::errorOccurred, sock, [finish, sock](QLocalSocket::LocalSocketError) {
+            finish(false, sock->errorString());
+        });
+        connect(sock, &QLocalSocket::connected, sock, [sock, urlMatch, query]() {
+            const QJsonObject req{
+                {QStringLiteral("cmd"), QStringLiteral("search_and_play")},
+                {QStringLiteral("query"), query},
+                {QStringLiteral("urlMatch"), urlMatch}
+            };
+            sock->write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            sock->flush();
+        });
+        connect(sock, &QLocalSocket::readyRead, sock, [sock, buf, finish]() {
+            buf->append(sock->readAll());
+            const int nl = buf->indexOf('\n');
+            if (nl < 0)
+                return;
+            const QJsonObject obj = QJsonDocument::fromJson(buf->left(nl).trimmed()).object();
+            if (obj.value(QStringLiteral("ok")).toBool(false)) {
+                const QString played = obj.value(QStringLiteral("played")).toString().trimmed();
+                finish(true, played.isEmpty() ? QStringLiteral("Playing now.") : played);
+            } else {
+                finish(false, obj.value(QStringLiteral("error")).toString(QStringLiteral("Play command failed")));
+            }
+        });
+        sock->connectToServer(sockPath);
+    };
+
+    if (!bridgeLive) {
+        // Fallback when Brave hasn't reloaded the extension yet: open direct search URL on target workspace.
+        QString fallbackUrl = urlToOpen;
+        if (urlMatch.contains(QLatin1String("music.youtube")))
+            fallbackUrl = QStringLiteral("https://music.youtube.com/search?q=%1").arg(QString::fromUtf8(QUrl::toPercentEncoding(query)));
+        else if (urlMatch.contains(QLatin1String("youtube.com")))
+            fallbackUrl = QStringLiteral("https://www.youtube.com/results?search_query=%1").arg(QString::fromUtf8(QUrl::toPercentEncoding(query)));
+        openUrlOnWorkspace(fallbackUrl, workspaceId);
+        callback(false, QStringLiteral("extension_not_connected"));
+        return;
+    }
+
+    if (workspaceId > 0 || !urlToOpen.isEmpty()) {
+        // First ask the live extension if a matching tab already exists; if so reuse it, else open on target workspace.
+        auto *probe = new QLocalSocket(this);
+        auto *pbuf = new QByteArray();
+        connect(probe, &QLocalSocket::errorOccurred, probe, [this, probe, pbuf, urlToOpen, workspaceId, sendBridgePlay](QLocalSocket::LocalSocketError) {
+            delete pbuf;
+            probe->deleteLater();
+            if (!urlToOpen.isEmpty())
+                openUrlOnWorkspace(urlToOpen, workspaceId);
+            QTimer::singleShot(1100, this, sendBridgePlay);
+        });
+        connect(probe, &QLocalSocket::connected, probe, [probe]() {
+            probe->write("{\"cmd\":\"list_tabs\"}\n");
+            probe->flush();
+        });
+        connect(probe, &QLocalSocket::readyRead, probe, [this, probe, pbuf, urlMatch, urlToOpen, workspaceId, sendBridgePlay]() {
+            pbuf->append(probe->readAll());
+            const int nl = pbuf->indexOf('\n');
+            if (nl < 0)
+                return;
+            const QJsonObject obj = QJsonDocument::fromJson(pbuf->left(nl).trimmed()).object();
+            delete pbuf;
+            probe->deleteLater();
+
+            bool hasMatchingTab = false;
+            for (const QJsonValue &v : obj.value(QStringLiteral("tabs")).toArray()) {
+                const QString u = v.toObject().value(QStringLiteral("url")).toString().toLower();
+                if (!urlMatch.isEmpty() && u.contains(urlMatch.toLower())) {
+                    hasMatchingTab = true;
+                    break;
+                }
+            }
+            if (!hasMatchingTab && !urlToOpen.isEmpty()) {
+                openUrlOnWorkspace(urlToOpen, workspaceId);
+                QTimer::singleShot(1200, this, sendBridgePlay);
+            } else {
+                if (workspaceId > 0)
+                    switchWorkspace(workspaceId);
+                QTimer::singleShot(80, this, sendBridgePlay);
+            }
+        });
+        probe->connectToServer(sockPath);
+        return;
+    }
+
+    sendBridgePlay();
+}
+
 QStringList DesktopBridge::readClipboardHistory(int maxItems) const {
     QStringList out;
     QFile f(QDir::homePath() + QStringLiteral("/.local/state/omarchy/clipboard-history.json"));
@@ -1511,18 +2003,18 @@ void DesktopBridge::unlockScreenWithPassword(const QString &password) {
 }
 
 bool DesktopBridge::backgroundServiceEnabled() const {
-    const QString unitPath = QDir::homePath() + QStringLiteral("/.config/systemd/user/omarlexy.service");
+    const QString unitPath = QDir::homePath() + QStringLiteral("/.config/systemd/user/omalexy.service");
     const QString enabledLink = QDir::homePath()
-        + QStringLiteral("/.config/systemd/user/graphical-session.target.wants/omarlexy.service");
+        + QStringLiteral("/.config/systemd/user/graphical-session.target.wants/omalexy.service");
     const QString defaultLink = QDir::homePath()
-        + QStringLiteral("/.config/systemd/user/default.target.wants/omarlexy.service");
+        + QStringLiteral("/.config/systemd/user/default.target.wants/omalexy.service");
     return QFileInfo::exists(unitPath)
         && (QFileInfo::exists(enabledLink) || QFileInfo::exists(defaultLink));
 }
 
 bool DesktopBridge::setBackgroundServiceEnabled(bool enabled, QString *errorOut) {
     const QString unitDir = QDir::homePath() + QStringLiteral("/.config/systemd/user");
-    const QString unitPath = unitDir + QStringLiteral("/omarlexy.service");
+    const QString unitPath = unitDir + QStringLiteral("/omalexy.service");
     const QString systemctl = QStandardPaths::findExecutable("systemctl");
     if (systemctl.isEmpty()) {
         if (errorOut)
@@ -1533,13 +2025,13 @@ bool DesktopBridge::setBackgroundServiceEnabled(bool enabled, QString *errorOut)
     if (enabled) {
         QDir(unitDir).mkpath(".");
         QString binPath = QCoreApplication::applicationFilePath();
-        const QString installed = QDir::homePath() + QStringLiteral("/.local/bin/omarlexy");
+        const QString installed = QDir::homePath() + QStringLiteral("/.local/bin/omalexy");
         if (QFileInfo::exists(installed))
             binPath = installed;
 
         const QString unit = QStringLiteral(
             "[Unit]\n"
-            "Description=Omarlexy Background Companion Bridge\n"
+            "Description=Omalexy Background Companion Bridge\n"
             "After=graphical-session.target network-online.target\n"
             "PartOf=graphical-session.target\n\n"
             "[Service]\n"
@@ -1567,19 +2059,19 @@ bool DesktopBridge::setBackgroundServiceEnabled(bool enabled, QString *errorOut)
         p1.start(systemctl, {"--user", "daemon-reload"});
         p1.waitForFinished(2000);
         QProcess p2;
-        p2.start(systemctl, {"--user", "enable", "omarlexy.service"});
+        p2.start(systemctl, {"--user", "enable", "omalexy.service"});
         p2.waitForFinished(2000);
-        emit statusMessage(tr("Enabled background Omarlexy service (stays active when closed or locked)"), false);
+        emit statusMessage(tr("Enabled background Omalexy service (stays active when closed or locked)"), false);
         return p2.exitCode() == 0;
     } else {
         QProcess p1;
-        p1.start(systemctl, {"--user", "disable", "--now", "omarlexy.service"});
+        p1.start(systemctl, {"--user", "disable", "--now", "omalexy.service"});
         p1.waitForFinished(2000);
         QFile::remove(unitPath);
         QProcess p2;
         p2.start(systemctl, {"--user", "daemon-reload"});
         p2.waitForFinished(2000);
-        emit statusMessage(tr("Disabled background Omarlexy service"), false);
+        emit statusMessage(tr("Disabled background Omalexy service"), false);
         return true;
     }
 }
@@ -1692,35 +2184,579 @@ bool DesktopBridge::resolveMonitorExtent(const QString &monitor, double normX, d
     return true;
 }
 
+QByteArray DesktopBridge::extractLatestJpegFrame(QByteArray *buffer) {
+    if (!buffer || buffer->isEmpty())
+        return {};
+    QByteArray latest;
+    qsizetype consumed = 0;
+    while (true) {
+        const qsizetype soi = buffer->indexOf("\xFF\xD8", consumed);
+        if (soi < 0)
+            break;
+        const qsizetype eoi = buffer->indexOf("\xFF\xD9", soi + 2);
+        if (eoi < 0) {
+            if (soi > 0)
+                buffer->remove(0, soi);
+            return latest;
+        }
+        latest = buffer->mid(soi, (eoi + 2) - soi);
+        consumed = eoi + 2;
+    }
+    if (consumed > 0)
+        buffer->remove(0, consumed);
+    else if (buffer->size() > 4 * 1024 * 1024)
+        buffer->clear();
+    return latest;
+}
+
 void DesktopBridge::startLiveScreen(const QString &monitor, double scale, int quality, int fps,
                                     std::function<void(const QByteArray &, const QString &)> onFrame) {
     refreshTools();
-    if (m_grimPath.isEmpty()) {
-        emit statusMessage(tr("grim is not installed for live screen streaming"), true);
-        return;
-    }
     stopLiveScreen();
 
     m_screenMonitor = monitor.trimmed();
     m_screenScale = qBound(0.2, scale, 1.0);
     m_screenQuality = qBound(25, quality, 90);
+    m_screenFps = qBound(2, fps, 60);
     m_screenFrameCallback = std::move(onFrame);
+    const quint64 seq = ++m_screenStreamSeq;
 
-    const int clampedFps = qBound(2, fps, 24);
-    m_screenTimer.setInterval(1000 / clampedFps);
+    const bool canPipeWire = !m_gstPath.isEmpty() && !m_ffmpegPath.isEmpty()
+        && qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")
+        && (m_screenFps > 15 || m_screenMonitor == QLatin1String("OmalexySidecar")
+            || qEnvironmentVariableIntValue("OMALEXY_PIPEWIRE_SCREEN") == 1);
+
+    if (canPipeWire) {
+        m_pipewireStreamActive = true;
+        emit liveScreenChanged();
+        startPipeWireScreenCast(seq);
+        return;
+    }
+
+    if (m_grimPath.isEmpty()) {
+        emit statusMessage(tr("grim is not installed for live screen streaming"), true);
+        return;
+    }
+    startGrimScreenLoop();
+}
+
+void DesktopBridge::startGrimScreenLoop() {
+    if (m_grimPath.isEmpty()) {
+        m_pipewireStreamActive = false;
+        emit liveScreenChanged();
+        return;
+    }
+    m_pipewireStreamActive = false;
+    const int grimFps = qBound(2, m_screenFps, 24);
+    m_screenTimer.setInterval(1000 / grimFps);
     m_screenTimer.start();
     emit liveScreenChanged();
     captureNextScreenFrame();
 }
 
+void DesktopBridge::watchPortalRequest(const QString &requestPath,
+                                         std::function<void(uint, const QVariantMap &)> cb) {
+    m_portalCallbacks.insert(requestPath, std::move(cb));
+    QDBusConnection::sessionBus().connect(
+        QStringLiteral("org.freedesktop.portal.Desktop"),
+        requestPath,
+        QStringLiteral("org.freedesktop.portal.Request"),
+        QStringLiteral("Response"),
+        this,
+        SLOT(onPortalResponse(QDBusMessage)));
+}
+
+void DesktopBridge::onPortalResponse(const QDBusMessage &msg) {
+    const QString path = msg.path();
+    auto cb = m_portalCallbacks.take(path);
+    QDBusConnection::sessionBus().disconnect(
+        QStringLiteral("org.freedesktop.portal.Desktop"),
+        path,
+        QStringLiteral("org.freedesktop.portal.Request"),
+        QStringLiteral("Response"),
+        this,
+        SLOT(onPortalResponse(QDBusMessage)));
+    if (!cb)
+        return;
+    const uint code = msg.arguments().isEmpty() ? 1U : msg.arguments().at(0).toUInt();
+    const QVariantMap res = msg.arguments().size() >= 2
+        ? qdbus_cast<QVariantMap>(msg.arguments().at(1))
+        : QVariantMap();
+    cb(code, res);
+}
+
+void DesktopBridge::startPipeWireScreenCast(quint64 seq) {
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) {
+        startGrimScreenLoop();
+        return;
+    }
+
+    auto fallback = [this, seq]() {
+        if (seq != m_screenStreamSeq || !m_pipewireStreamActive)
+            return;
+        startGrimScreenLoop();
+    };
+
+    const QString senderToken = bus.baseService().mid(1).replace('.', '_');
+    const QString sessToken = QStringLiteral("omalexy_sc_%1").arg(seq);
+    const QString createReqToken = QStringLiteral("omalexy_cr_%1").arg(seq);
+    const QString createPath = QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2").arg(senderToken, createReqToken);
+
+    watchPortalRequest(createPath, [this, seq, senderToken, fallback](uint code, const QVariantMap &res) {
+        if (seq != m_screenStreamSeq || !m_pipewireStreamActive || code != 0) {
+            fallback();
+            return;
+        }
+        const QString sessionPath = res.value(QStringLiteral("session_handle")).toString();
+        if (sessionPath.isEmpty()) {
+            fallback();
+            return;
+        }
+        m_screenCastSessionPath = sessionPath;
+
+        const QString selToken = QStringLiteral("omalexy_sel_%1").arg(seq);
+        const QString selPath = QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2").arg(senderToken, selToken);
+        watchPortalRequest(selPath, [this, seq, senderToken, sessionPath, fallback](uint scCode, const QVariantMap &) {
+            if (seq != m_screenStreamSeq || !m_pipewireStreamActive || scCode != 0) {
+                fallback();
+                return;
+            }
+
+            const QString startToken = QStringLiteral("omalexy_st_%1").arg(seq);
+            const QString startPath = QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2").arg(senderToken, startToken);
+            watchPortalRequest(startPath, [this, seq, sessionPath, fallback](uint stCode, const QVariantMap &stRes) {
+                if (seq != m_screenStreamSeq || !m_pipewireStreamActive || stCode != 0) {
+                    fallback();
+                    return;
+                }
+                const QString newToken = stRes.value(QStringLiteral("restore_token")).toString();
+                if (!newToken.isEmpty() && !m_configDir.isEmpty()) {
+                    QDir().mkpath(m_configDir);
+                    QSaveFile tf(m_configDir + QStringLiteral("/screencast_token"));
+                    if (tf.open(QIODevice::WriteOnly)) {
+                        tf.write(newToken.toUtf8());
+                        tf.commit();
+                    }
+                }
+
+                quint32 nodeId = 0;
+                int srcW = 0;
+                int srcH = 0;
+                const QVariant streamsVar = stRes.value(QStringLiteral("streams"));
+                if (streamsVar.canConvert<QDBusArgument>()) {
+                    const QDBusArgument arg = streamsVar.value<QDBusArgument>();
+                    arg.beginArray();
+                    if (!arg.atEnd()) {
+                        arg.beginStructure();
+                        QVariantMap props;
+                        arg >> nodeId >> props;
+                        arg.endStructure();
+                        if (props.contains(QStringLiteral("size"))) {
+                            const QDBusArgument szArg = props.value(QStringLiteral("size")).value<QDBusArgument>();
+                            szArg.beginStructure();
+                            szArg >> srcW >> srcH;
+                            szArg.endStructure();
+                        }
+                    }
+                    arg.endArray();
+                }
+
+                if (nodeId == 0) {
+                    fallback();
+                    return;
+                }
+
+                QDBusMessage openMsg = QDBusMessage::createMethodCall(
+                    QStringLiteral("org.freedesktop.portal.Desktop"),
+                    QStringLiteral("/org/freedesktop/portal/desktop"),
+                    QStringLiteral("org.freedesktop.portal.ScreenCast"),
+                    QStringLiteral("OpenPipeWireRemote"));
+                openMsg << QDBusObjectPath(sessionPath) << QVariantMap();
+                QDBusReply<QDBusUnixFileDescriptor> fdReply = QDBusConnection::sessionBus().call(openMsg, QDBus::Block, 1500);
+                if (!fdReply.isValid() || !fdReply.value().isValid()) {
+                    fallback();
+                    return;
+                }
+                launchPipeWireMjpegPipeline(seq, fdReply.value().fileDescriptor(), nodeId, srcW, srcH);
+            });
+
+            QDBusMessage startMsg = QDBusMessage::createMethodCall(
+                QStringLiteral("org.freedesktop.portal.Desktop"),
+                QStringLiteral("/org/freedesktop/portal/desktop"),
+                QStringLiteral("org.freedesktop.portal.ScreenCast"),
+                QStringLiteral("Start"));
+            startMsg << QDBusObjectPath(sessionPath) << QString()
+                     << QVariantMap{{QStringLiteral("handle_token"), startToken}};
+            QDBusConnection::sessionBus().asyncCall(startMsg);
+        });
+
+        QVariantMap selOpts{
+            {QStringLiteral("handle_token"), selToken},
+            {QStringLiteral("types"), static_cast<uint>(1)},
+            {QStringLiteral("multiple"), false},
+            {QStringLiteral("persist_mode"), static_cast<uint>(2)},
+        };
+        QFile tf(m_configDir + QStringLiteral("/screencast_token"));
+        if (tf.open(QIODevice::ReadOnly)) {
+            const QString tok = QString::fromUtf8(tf.readAll()).trimmed();
+            if (!tok.isEmpty())
+                selOpts.insert(QStringLiteral("restore_token"), tok);
+        }
+        QDBusMessage selMsg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.portal.Desktop"),
+            QStringLiteral("/org/freedesktop/portal/desktop"),
+            QStringLiteral("org.freedesktop.portal.ScreenCast"),
+            QStringLiteral("SelectSources"));
+        selMsg << QDBusObjectPath(sessionPath) << selOpts;
+        QDBusConnection::sessionBus().asyncCall(selMsg);
+    });
+
+    QDBusMessage createMsg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.portal.Desktop"),
+        QStringLiteral("/org/freedesktop/portal/desktop"),
+        QStringLiteral("org.freedesktop.portal.ScreenCast"),
+        QStringLiteral("CreateSession"));
+    createMsg << QVariantMap{
+        {QStringLiteral("handle_token"), createReqToken},
+        {QStringLiteral("session_handle_token"), sessToken},
+    };
+    bus.asyncCall(createMsg);
+}
+
+void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nodeId, int srcWidth, int srcHeight) {
+    if (seq != m_screenStreamSeq || !m_pipewireStreamActive)
+        return;
+
+    int monW = srcWidth;
+    int monH = srcHeight;
+    if (monW <= 0 || monH <= 0) {
+        const QVariantList mons = listMonitors();
+        for (const QVariant &v : mons) {
+            const QVariantMap m = v.toMap();
+            if ((!m_screenMonitor.isEmpty() && m.value(QStringLiteral("name")).toString() == m_screenMonitor)
+                || (m_screenMonitor.isEmpty() && m.value(QStringLiteral("focused")).toBool())) {
+                monW = m.value(QStringLiteral("width")).toInt();
+                monH = m.value(QStringLiteral("height")).toInt();
+                break;
+            }
+        }
+    }
+    if (monW <= 0 || monH <= 0) {
+        monW = 1920;
+        monH = 1080;
+    }
+
+    const int outW = qMax(320, (qRound(monW * m_screenScale) / 2) * 2);
+    const int outH = qMax(200, (qRound(monH * m_screenScale) / 2) * 2);
+    const int mjpegQ = qBound(2, 31 - (m_screenQuality * 29) / 100, 31);
+    const int childFd = ::dup(fd);
+    if (childFd < 0) {
+        startGrimScreenLoop();
+        return;
+    }
+
+    m_mjpegStreamBuf.clear();
+    auto *proc = new QProcess(this);
+    m_pipewireScreenProc = proc;
+    proc->setChildProcessModifier([childFd]() {
+        ::fcntl(childFd, F_SETFD, 0);
+    });
+
+    const QString cmd = QStringLiteral(
+        "\"$1\" -q pipewiresrc fd=%1 path=%2 do-timestamp=true "
+        "! videorate ! video/x-raw,framerate=%3/1 "
+        "! videoscale ! video/x-raw,width=%4,height=%5 "
+        "! videoconvert ! video/x-raw,format=BGRx ! fdsink fd=1 "
+        "| \"$2\" -loglevel error -f rawvideo -pix_fmt bgr0 -s %4x%5 -r %3 -i - "
+        "-c:v mjpeg -q:v %6 -f image2pipe -")
+        .arg(childFd)
+        .arg(nodeId)
+        .arg(m_screenFps)
+        .arg(outW)
+        .arg(outH)
+        .arg(mjpegQ);
+
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
+        if (m_pipewireScreenProc != proc || !m_screenFrameCallback)
+            return;
+        m_mjpegStreamBuf.append(proc->readAllStandardOutput());
+        const QByteArray frame = extractLatestJpegFrame(&m_mjpegStreamBuf);
+        if (!frame.isEmpty())
+            m_screenFrameCallback(frame, m_screenMonitor);
+    });
+
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc, seq](int, QProcess::ExitStatus) {
+                if (m_pipewireScreenProc == proc)
+                    m_pipewireScreenProc = nullptr;
+                proc->deleteLater();
+                if (seq == m_screenStreamSeq && m_pipewireStreamActive)
+                    startGrimScreenLoop();
+            });
+
+    proc->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), cmd, QStringLiteral("omalexy-pw"), m_gstPath, m_ffmpegPath});
+    ::close(childFd);
+}
+
 void DesktopBridge::stopLiveScreen() {
-    const bool wasActive = m_screenTimer.isActive();
+    ++m_screenStreamSeq;
+    const bool wasActive = m_screenTimer.isActive() || m_pipewireStreamActive;
     m_screenTimer.stop();
+    m_pipewireStreamActive = false;
+    m_mjpegStreamBuf.clear();
     stopOwnedProcess(m_screenProc, this, false, 0);
+    stopOwnedProcess(m_pipewireScreenProc, this, true, 400);
+    if (!m_screenCastSessionPath.isEmpty()) {
+        QDBusMessage closeMsg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.portal.Desktop"),
+            m_screenCastSessionPath,
+            QStringLiteral("org.freedesktop.portal.Session"),
+            QStringLiteral("Close"));
+        QDBusConnection::sessionBus().asyncCall(closeMsg);
+        m_screenCastSessionPath.clear();
+    }
     m_screenCaptureBusy = false;
     m_screenFrameCallback = nullptr;
     if (wasActive)
         emit liveScreenChanged();
+}
+
+bool DesktopBridge::startVirtualWebcam() {
+    if (m_webcamProc)
+        return true;
+    refreshTools();
+    if (m_gstPath.isEmpty()) {
+        emit statusMessage(tr("gst-launch-1.0 is required for PipeWire virtual webcam"), true);
+        return false;
+    }
+
+    auto *proc = new QProcess(this);
+    m_webcamProc = proc;
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc](int, QProcess::ExitStatus) {
+                if (m_webcamProc == proc) {
+                    m_webcamProc = nullptr;
+                    emit webcamChanged();
+                }
+                proc->deleteLater();
+            });
+    const QStringList args = {
+        QStringLiteral("-q"),
+        QStringLiteral("fdsrc"),
+        QStringLiteral("!"), QStringLiteral("rawvideoparse"),
+        QStringLiteral("use-sink-caps=false"),
+        QStringLiteral("width=640"), QStringLiteral("height=480"),
+        QStringLiteral("format=rgb"), QStringLiteral("framerate=15/1"),
+        QStringLiteral("!"), QStringLiteral("videoconvert"),
+        QStringLiteral("!"), QStringLiteral("pipewiresink"),
+        QStringLiteral("sync=false"),
+        QStringLiteral("stream-properties=properties,media.class=Video/Source,media.role=Camera,node.name=omalexy_webcam,node.description=Omalexy-Webcam"),
+    };
+    proc->start(m_gstPath, args);
+    if (!proc->waitForStarted(1500)) {
+        m_webcamProc = nullptr;
+        proc->deleteLater();
+        emit statusMessage(tr("Failed to start PipeWire virtual webcam"), true);
+        return false;
+    }
+    emit webcamChanged();
+    emit statusMessage(tr("Virtual webcam 'Omalexy-Webcam' active in PipeWire (no USB needed)"), false);
+    return true;
+}
+
+void DesktopBridge::stopVirtualWebcam() {
+    if (!m_webcamProc)
+        return;
+    stopOwnedProcess(m_webcamProc, this, false, 0);
+    emit webcamChanged();
+}
+
+void DesktopBridge::feedVirtualWebcamFrame(const QByteArray &jpegBytes) {
+    if (!m_webcamProc || m_webcamProc->state() != QProcess::Running)
+        return;
+    if (m_webcamProc->bytesToWrite() > 640 * 480 * 3 * 2)
+        return;
+
+    QImage img = QImage::fromData(jpegBytes, "JPEG");
+    if (img.isNull())
+        return;
+    QImage canvas(640, 480, QImage::Format_RGB888);
+    canvas.fill(Qt::black);
+    const QImage scaled = img.scaled(640, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                             .convertToFormat(QImage::Format_RGB888);
+    const int ox = (640 - scaled.width()) / 2;
+    const int oy = (480 - scaled.height()) / 2;
+    for (int y = 0; y < scaled.height(); ++y) {
+        std::memcpy(canvas.scanLine(oy + y) + ox * 3,
+                    scaled.constScanLine(y),
+                    static_cast<size_t>(scaled.width() * 3));
+    }
+    m_webcamProc->write(reinterpret_cast<const char *>(canvas.constBits()),
+                        static_cast<qint64>(640) * 480 * 3);
+}
+
+bool DesktopBridge::startWifiPhoneMic(int sampleRate, int channels) {
+    if (m_wifiMicProc)
+        return true;
+    refreshTools();
+    if (m_pwCatPath.isEmpty()) {
+        emit statusMessage(tr("pw-cat is required for PipeWire Wi-Fi microphone"), true);
+        return false;
+    }
+
+    const int rate = qBound(16000, sampleRate, 48000);
+    const int ch = qBound(1, channels, 2);
+    auto *proc = new QProcess(this);
+    m_wifiMicProc = proc;
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc](int, QProcess::ExitStatus) {
+                if (m_wifiMicProc == proc) {
+                    m_wifiMicProc = nullptr;
+                    emit wifiMicChanged();
+                }
+                proc->deleteLater();
+            });
+
+    const QStringList args = {
+        QStringLiteral("-p"),
+        QStringLiteral("-a"),
+        QStringLiteral("--rate"), QString::number(rate),
+        QStringLiteral("--channels"), QString::number(ch),
+        QStringLiteral("--format"), QStringLiteral("s16"),
+        QStringLiteral("--latency"), QStringLiteral("20ms"),
+        QStringLiteral("--target"), QStringLiteral("0"),
+        QStringLiteral("-P"),
+        QStringLiteral("{ media.class = Audio/Source node.name = omalexy_phone_mic node.description = \"Omalexy Phone Mic\" }"),
+        QStringLiteral("-"),
+    };
+    proc->start(m_pwCatPath, args);
+    if (!proc->waitForStarted(1500)) {
+        m_wifiMicProc = nullptr;
+        proc->deleteLater();
+        emit statusMessage(tr("Failed to start PipeWire Wi-Fi microphone"), true);
+        return false;
+    }
+    emit wifiMicChanged();
+    emit statusMessage(tr("PipeWire mic 'Omalexy Phone Mic' active over Wi-Fi"), false);
+    return true;
+}
+
+void DesktopBridge::stopWifiPhoneMic() {
+    if (!m_wifiMicProc)
+        return;
+    stopOwnedProcess(m_wifiMicProc, this, false, 0);
+    emit wifiMicChanged();
+}
+
+void DesktopBridge::feedWifiPhoneMicPcm(const QByteArray &pcmBytes) {
+    if (!m_wifiMicProc || m_wifiMicProc->state() != QProcess::Running || pcmBytes.isEmpty())
+        return;
+    if (m_wifiMicProc->bytesToWrite() > 96000)
+        return;
+    m_wifiMicProc->write(pcmBytes);
+}
+
+bool DesktopBridge::startLaptopAudioForward(std::function<void(const QByteArray &pcmBytes)> onPcm) {
+    if (m_wifiSpeakerProc)
+        return true;
+    refreshTools();
+    if (m_pwCatPath.isEmpty()) {
+        emit statusMessage(tr("pw-cat is required for laptop audio streaming"), true);
+        return false;
+    }
+    m_audioForwardCallback = std::move(onPcm);
+    auto *proc = new QProcess(this);
+    m_wifiSpeakerProc = proc;
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
+        const QByteArray pcm = proc->readAllStandardOutput();
+        if (!pcm.isEmpty() && m_audioForwardCallback)
+            m_audioForwardCallback(pcm);
+    });
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc](int, QProcess::ExitStatus) {
+                if (m_wifiSpeakerProc == proc) {
+                    m_wifiSpeakerProc = nullptr;
+                    m_audioForwardCallback = nullptr;
+                    emit wifiSpeakerChanged();
+                }
+                proc->deleteLater();
+            });
+
+    const QStringList args = {
+        QStringLiteral("-r"),
+        QStringLiteral("-a"),
+        QStringLiteral("--rate"), QString::number(48000),
+        QStringLiteral("--channels"), QString::number(2),
+        QStringLiteral("--format"), QStringLiteral("s16"),
+        QStringLiteral("--latency"), QStringLiteral("20ms"),
+        QStringLiteral("-P"),
+        QStringLiteral("{ stream.capture.sink = true node.name = omalexy_audio_tap }"),
+        QStringLiteral("-"),
+    };
+    proc->start(m_pwCatPath, args);
+    if (!proc->waitForStarted(1500)) {
+        m_wifiSpeakerProc = nullptr;
+        m_audioForwardCallback = nullptr;
+        proc->deleteLater();
+        return false;
+    }
+    emit wifiSpeakerChanged();
+    return true;
+}
+
+void DesktopBridge::stopLaptopAudioForward() {
+    if (!m_wifiSpeakerProc)
+        return;
+    m_audioForwardCallback = nullptr;
+    stopOwnedProcess(m_wifiSpeakerProc, this, false, 0);
+    emit wifiSpeakerChanged();
+}
+
+bool DesktopBridge::startSidecar(int width, int height, double scale) {
+    if (m_sidecarActive)
+        return true;
+    const QString hyprctl = QStandardPaths::findExecutable(QStringLiteral("hyprctl"));
+    if (hyprctl.isEmpty()) {
+        emit statusMessage(tr("Hyprland is required for Sidecar display"), true);
+        return false;
+    }
+    const int w = qBound(800, width, 3840);
+    const int h = qBound(600, height, 2400);
+    const double s = qBound(0.5, scale, 3.0);
+    const QString outputName = QStringLiteral("OmalexySidecar");
+
+    QProcess p1;
+    p1.start(hyprctl, {QStringLiteral("output"), QStringLiteral("create"), QStringLiteral("headless"), outputName});
+    if (!p1.waitForFinished(1200) || p1.exitCode() != 0) {
+        emit statusMessage(tr("Failed to create Hyprland Sidecar virtual display"), true);
+        return false;
+    }
+
+    QProcess p2;
+    p2.start(hyprctl, {QStringLiteral("keyword"), QStringLiteral("monitor"),
+                       QStringLiteral("%1,%2x%3@60,auto,%4").arg(outputName).arg(w).arg(h).arg(s, 0, 'f', 2)});
+    p2.waitForFinished(800);
+
+    m_sidecarActive = true;
+    m_sidecarOutput = outputName;
+    emit sidecarChanged();
+    emit statusMessage(tr("Sidecar display '%1' created (%2x%3)").arg(outputName).arg(w).arg(h), false);
+    return true;
+}
+
+void DesktopBridge::stopSidecar() {
+    if (!m_sidecarActive && m_sidecarOutput.isEmpty())
+        return;
+    const QString out = m_sidecarOutput.isEmpty() ? QStringLiteral("OmalexySidecar") : m_sidecarOutput;
+    if (const QString hyprctl = QStandardPaths::findExecutable(QStringLiteral("hyprctl")); !hyprctl.isEmpty()) {
+        QProcess p;
+        p.start(hyprctl, {QStringLiteral("output"), QStringLiteral("remove"), out});
+        p.waitForFinished(1000);
+    }
+    m_sidecarActive = false;
+    m_sidecarOutput.clear();
+    emit sidecarChanged();
 }
 
 void DesktopBridge::captureNextScreenFrame() {
@@ -1729,6 +2765,7 @@ void DesktopBridge::captureNextScreenFrame() {
 
     m_screenCaptureBusy = true;
     QStringList args;
+    args << "-c";
     if (!m_screenMonitor.isEmpty())
         args << "-o" << m_screenMonitor;
     args << "-s" << QString::number(m_screenScale, 'f', 2)
@@ -2126,7 +3163,7 @@ void DesktopBridge::loadCustomCommands() {
         m_customCommands = {
             QVariantMap{{"id", "term"}, {"label", tr("Open Terminal")}, {"command", "uwsm app -- xdg-terminal-exec"}},
             QVariantMap{{"id", "night"}, {"label", tr("Toggle Night Light")}, {"command", "omarchy-toggle-nightlight"}},
-            QVariantMap{{"id", "files"}, {"label", tr("Open Downloads")}, {"command", "xdg-open ~/Downloads/Omarlexy"}},
+            QVariantMap{{"id", "files"}, {"label", tr("Open Downloads")}, {"command", "xdg-open ~/Downloads/Omalexy"}},
         };
         saveCustomCommands();
     }
@@ -2272,7 +3309,7 @@ void DesktopBridge::installApkViaAdb(const QString &apkPath) {
         emit statusMessage(tr("APK not built yet: %1").arg(apkPath), true);
         return;
     }
-    runAdb({"install", "-r", apkPath}, tr("Installed Omarlexy on connected Android device via ADB"));
+    runAdb({"install", "-r", apkPath}, tr("Installed Omalexy on connected Android device via ADB"));
 }
 
 void DesktopBridge::launchScrcpyScreen(bool turnScreenOff, bool stayAwake) {
@@ -2282,7 +3319,7 @@ void DesktopBridge::launchScrcpyScreen(bool turnScreenOff, bool stayAwake) {
         return;
     }
     stopScrcpy();
-    QStringList args = {"--window-title", "Omarlexy · Phone Screen"};
+    QStringList args = {"--window-title", "Omalexy · Phone Screen"};
     if (turnScreenOff)
         args << "--turn-screen-off";
     if (stayAwake)
@@ -2316,7 +3353,7 @@ void DesktopBridge::launchScrcpyCamera(const QString &facing) {
     QStringList args = {
         "--video-source=camera",
         QStringLiteral("--camera-facing=%1").arg(facing == QLatin1String("front") ? "front" : "back"),
-        "--window-title", "Omarlexy · Phone Camera"
+        "--window-title", "Omalexy · Phone Camera"
     };
     m_scrcpyProcess = new QProcess(this);
     if (!m_adbPath.isEmpty()) {

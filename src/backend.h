@@ -14,7 +14,9 @@
 #include "midi_bridge.h"
 #include "network_server.h"
 #include "pam_auth.h"
+#include "phone_fuse.h"
 #include "qr_provider.h"
+#include "voice_agent.h"
 #include "wayland_input.h"
 
 class QWindow;
@@ -46,8 +48,14 @@ class Backend : public QObject {
 
     Q_PROPERTY(QString phonePath READ phonePath NOTIFY phoneFilesChanged)
     Q_PROPERTY(QVariantList phoneEntries READ phoneEntries NOTIFY phoneFilesChanged)
+    Q_PROPERTY(bool phoneFilesLocked READ phoneFilesLocked NOTIFY phoneFilesChanged)
+    Q_PROPERTY(QString phoneFileUnlockError READ phoneFileUnlockError NOTIFY phoneFilesChanged)
+    Q_PROPERTY(bool phoneMounted READ phoneMounted NOTIFY phoneMountChanged)
+    Q_PROPERTY(QString phoneMountPath READ phoneMountPath NOTIFY phoneMountChanged)
 
     Q_PROPERTY(QVariantList phoneNotifications READ phoneNotifications NOTIFY notificationsChanged)
+    Q_PROPERTY(bool desktopNotificationPopups READ desktopNotificationPopups WRITE setDesktopNotificationPopups NOTIFY notificationPolicyChanged)
+    Q_PROPERTY(QVariantList phoneEvents READ phoneEvents NOTIFY eventsChanged)
     Q_PROPERTY(QVariantList smsThreads READ smsThreads NOTIFY smsChanged)
     Q_PROPERTY(QVariantList smsMessages READ smsMessages NOTIFY smsChanged)
     Q_PROPERTY(QString activeSmsThreadId READ activeSmsThreadId NOTIFY smsChanged)
@@ -72,7 +80,40 @@ class Backend : public QObject {
     Q_PROPERTY(QString adbStatus READ adbStatus NOTIFY adbChanged)
     Q_PROPERTY(QVariantList adbDevices READ adbDevices NOTIFY adbChanged)
     Q_PROPERTY(bool phoneCameraStreaming READ phoneCameraStreaming NOTIFY cameraChanged)
+    Q_PROPERTY(QString phoneCameraFacing READ phoneCameraFacing NOTIFY cameraChanged)
+    Q_PROPERTY(bool phoneCameraLocked READ phoneCameraLocked NOTIFY cameraChanged)
+    Q_PROPERTY(bool phoneCameraHasPassword READ phoneCameraHasPassword NOTIFY cameraChanged)
+    Q_PROPERTY(QString phoneCameraUnlockError READ phoneCameraUnlockError NOTIFY cameraChanged)
+    Q_PROPERTY(bool webcamAvailable READ webcamAvailable NOTIFY toolsChanged)
+    Q_PROPERTY(bool webcamActive READ webcamActive NOTIFY webcamChanged)
+    Q_PROPERTY(bool wifiMicAvailable READ wifiMicAvailable NOTIFY toolsChanged)
+    Q_PROPERTY(bool wifiMicActive READ wifiMicActive NOTIFY wifiMicChanged)
+    Q_PROPERTY(bool sidecarActive READ sidecarActive NOTIFY sidecarChanged)
     Q_PROPERTY(int cameraFrameCounter READ cameraFrameCounter NOTIFY cameraChanged)
+
+    Q_PROPERTY(bool watchConnected READ watchConnected NOTIFY watchChanged)
+    Q_PROPERTY(QString watchName READ watchName NOTIFY watchChanged)
+    Q_PROPERTY(QString watchIp READ watchIp NOTIFY watchChanged)
+    Q_PROPERTY(int watchBattery READ watchBattery NOTIFY watchChanged)
+    Q_PROPERTY(bool watchCharging READ watchCharging NOTIFY watchChanged)
+    Q_PROPERTY(QString watchWifi READ watchWifi NOTIFY watchChanged)
+    Q_PROPERTY(bool watchBridgeEnabled READ watchBridgeEnabled NOTIFY watchChanged)
+    Q_PROPERTY(bool watchInputUnlocked READ watchInputUnlocked NOTIFY watchChanged)
+    Q_PROPERTY(bool watchScreenStreaming READ watchScreenStreaming NOTIFY watchScreenChanged)
+    Q_PROPERTY(int watchScreenCounter READ watchScreenCounter NOTIFY watchScreenChanged)
+    Q_PROPERTY(QString watchScreenError READ watchScreenError NOTIFY watchScreenChanged)
+    Q_PROPERTY(QString watchBtKeyboard READ watchBtKeyboard NOTIFY watchChanged)
+    Q_PROPERTY(QString watchBtMouse READ watchBtMouse NOTIFY watchChanged)
+    Q_PROPERTY(QString watchLastKey READ watchLastKey NOTIFY watchChanged)
+    Q_PROPERTY(bool voiceEnrolled READ voiceEnrolled NOTIFY voiceChanged)
+    Q_PROPERTY(int voiceSampleCount READ voiceSampleCount NOTIFY voiceChanged)
+    Q_PROPERTY(bool voiceMatchEnabled READ voiceMatchEnabled WRITE setVoiceMatchEnabled NOTIFY voiceChanged)
+    Q_PROPERTY(bool voiceBusy READ voiceBusy NOTIFY voiceChanged)
+    Q_PROPERTY(QString voiceLastTranscript READ voiceLastTranscript NOTIFY voiceChanged)
+    Q_PROPERTY(QString voiceLastReply READ voiceLastReply NOTIFY voiceChanged)
+    Q_PROPERTY(double voiceLastScore READ voiceLastScore NOTIFY voiceChanged)
+    Q_PROPERTY(QString voicePendingApproval READ voicePendingApproval NOTIFY voiceChanged)
+    Q_PROPERTY(QString voiceTtsStyle READ voiceTtsStyle WRITE setVoiceTtsStyle NOTIFY voiceChanged)
 
     Q_PROPERTY(bool midiAvailable READ midiAvailable NOTIFY midiChanged)
     Q_PROPERTY(QString midiPortName READ midiPortName NOTIFY midiChanged)
@@ -109,6 +150,7 @@ public:
 
     QrProvider *createQrProvider();
     CameraProvider *createCameraProvider();
+    CameraProvider *createWatchScreenProvider();
 
     void setWindow(QWindow *window) { m_window = window; }
     void setThemePalette(const QVariantMap &palette);
@@ -139,8 +181,15 @@ public:
 
     QString phonePath() const { return m_phonePath; }
     QVariantList phoneEntries() const { return m_phoneEntries; }
+    bool phoneFilesLocked() const { return m_phoneFilesLocked; }
+    QString phoneFileUnlockError() const { return m_phoneFileUnlockError; }
+    bool phoneMounted() const { return m_phoneFuse && m_phoneFuse->isMounted(); }
+    QString phoneMountPath() const { return m_phoneFuse ? m_phoneFuse->mountPoint() : PhoneFuse::defaultMountPoint(); }
 
     QVariantList phoneNotifications() const { return m_phoneNotifications; }
+    bool desktopNotificationPopups() const { return m_bridge->desktopNotificationPopups(); }
+    void setDesktopNotificationPopups(bool enabled);
+    QVariantList phoneEvents() const { return m_phoneEvents; }
     QVariantList smsThreads() const { return m_smsThreads; }
     QVariantList smsMessages() const { return m_smsMessages; }
     QString activeSmsThreadId() const { return m_activeSmsThreadId; }
@@ -165,7 +214,42 @@ public:
     QString adbStatus() const { return m_bridge->adbStatus(); }
     QVariantList adbDevices() const { return m_bridge->adbDevices(); }
     bool phoneCameraStreaming() const { return m_phoneCameraStreaming; }
+    QString phoneCameraFacing() const { return m_phoneCameraFacing; }
+    bool phoneCameraLocked() const { return m_phoneCameraLocked; }
+    bool phoneCameraHasPassword() const { return m_phoneCameraHasPassword; }
+    QString phoneCameraUnlockError() const { return m_phoneCameraUnlockError; }
+    bool webcamAvailable() const { return m_bridge->webcamAvailable(); }
+    bool webcamActive() const { return m_bridge->webcamActive(); }
+    bool wifiMicAvailable() const { return m_bridge->wifiMicAvailable(); }
+    bool wifiMicActive() const { return m_bridge->wifiMicActive(); }
+    bool sidecarActive() const { return m_bridge->sidecarActive(); }
     int cameraFrameCounter() const { return m_cameraFrameCounter; }
+    bool watchConnected() const { return m_server->isWatchConnected(); }
+    QString watchName() const { return m_server->watchDeviceName(); }
+    QString watchIp() const { return m_server->watchDeviceIp(); }
+    int watchBattery() const { return m_watchBattery; }
+    bool watchCharging() const { return m_watchCharging; }
+    QString watchWifi() const { return m_watchWifi; }
+    bool watchBridgeEnabled() const { return m_server->watchBridgeEnabled(); }
+    bool watchInputUnlocked() const { return m_server->isWatchInputUnlocked(); }
+    bool watchScreenStreaming() const { return m_watchScreenStreaming; }
+    int watchScreenCounter() const { return m_watchScreenCounter; }
+    QString watchScreenError() const { return m_watchScreenError; }
+    QString watchBtKeyboard() const { return m_watchBtKeyboard; }
+    QString watchBtMouse() const { return m_watchBtMouse; }
+    QString watchLastKey() const { return m_watchLastKey; }
+    bool voiceEnrolled() const { return m_voiceAgent && m_voiceAgent->isEnrolled(); }
+    int voiceSampleCount() const { return m_voiceAgent ? m_voiceAgent->enrolledSamples() : 0; }
+    bool voiceMatchEnabled() const { return m_voiceAgent && m_voiceAgent->voiceMatchEnabled(); }
+    void setVoiceMatchEnabled(bool enabled);
+    bool voiceBusy() const { return m_voiceBusy; }
+    QString voiceLastTranscript() const { return m_voiceLastTranscript; }
+    QString voiceLastReply() const { return m_voiceLastReply; }
+    double voiceLastScore() const { return m_voiceLastScore; }
+    QString voicePendingApproval() const { return m_voicePendingApproval; }
+    QString voiceTtsStyle() const { return m_voiceAgent ? m_voiceAgent->ttsVoice() : QStringLiteral("ava"); }
+    void setVoiceTtsStyle(const QString &style);
+    QVariantMap continuitySnapshot() const;
 
     bool midiAvailable() const { return m_midi ? m_midi->isAvailable() : false; }
     QString midiPortName() const { return m_midi ? m_midi->portName() : QString(); }
@@ -208,10 +292,24 @@ public:
 
     Q_INVOKABLE void browsePhonePath(const QString &path);
     Q_INVOKABLE void browsePhoneParent();
+    Q_INVOKABLE void unlockPhoneFiles(const QString &password);
+    Q_INVOKABLE void lockPhoneFiles();
     Q_INVOKABLE void downloadPhoneFile(const QString &remotePath);
+    Q_INVOKABLE void mountPhoneFiles();
+    Q_INVOKABLE void unmountPhoneFiles();
+    Q_INVOKABLE void openPhoneInFiles();
+    Q_INVOKABLE void toggleWifiMic();
+    Q_INVOKABLE void toggleSidecar();
+    Q_INVOKABLE void toggleDndSync();
+    Q_INVOKABLE void openHandoffUrl();
+    Q_INVOKABLE void sendLaptopTabHandoff(const QString &url, const QString &title);
 
     Q_INVOKABLE void replyNotification(const QString &key, const QString &text);
     Q_INVOKABLE void dismissNotification(const QString &key);
+    Q_INVOKABLE void clearAllNotifications();
+    Q_INVOKABLE void toggleMuteNotificationApp(const QString &appName);
+    Q_INVOKABLE bool isNotificationAppMuted(const QString &appName) const;
+    Q_INVOKABLE void refreshPhoneEvents();
     Q_INVOKABLE void refreshSmsThreads();
     Q_INVOKABLE void openSmsThread(const QString &threadId);
     Q_INVOKABLE void sendSms(const QString &address, const QString &body);
@@ -226,6 +324,26 @@ public:
     Q_INVOKABLE void stopScrcpy();
     Q_INVOKABLE void stopLiveScreen();
     Q_INVOKABLE void togglePhoneCameraStream(const QString &facing);
+    Q_INVOKABLE void toggleVirtualWebcam(const QString &facing);
+    Q_INVOKABLE void unlockPhoneCamera(const QString &password, const QString &facing);
+    Q_INVOKABLE void lockPhoneCamera();
+    Q_INVOKABLE void promptPhoneCameraApproval(const QString &facing);
+
+    Q_INVOKABLE void disconnectWatch();
+    Q_INVOKABLE void unlockWatchInput(const QString &password);
+    Q_INVOKABLE void toggleWatchScreenStream();
+    Q_INVOKABLE void stopWatchScreenStream();
+    Q_INVOKABLE void sendWatchTap(double normX, double normY);
+    Q_INVOKABLE void sendWatchSwipe(double startX, double startY, double endX, double endY);
+    Q_INVOKABLE void sendWatchAction(const QString &action);
+    Q_INVOKABLE void sendWatchText(const QString &text);
+    Q_INVOKABLE void toggleWatchBridge();
+    Q_INVOKABLE void ringWatch(bool active = true);
+    Q_INVOKABLE void triggerWatchVoice(bool enrollOnly = false);
+    Q_INVOKABLE void clearVoiceprint();
+    Q_INVOKABLE void approvePendingVoiceTask();
+    Q_INVOKABLE void cancelPendingVoiceTask();
+    Q_INVOKABLE void speakOnWatch(const QString &text);
 
     Q_INVOKABLE void lockRemoteAccess();
     Q_INVOKABLE void addCustomCommand(const QString &label, const QString &command);
@@ -240,7 +358,10 @@ signals:
     void latestClipboardChanged();
     void transferChanged();
     void phoneFilesChanged();
+    void phoneMountChanged();
     void notificationsChanged();
+    void notificationPolicyChanged();
+    void eventsChanged();
     void smsChanged();
     void contactsChanged();
     void callChanged();
@@ -248,8 +369,15 @@ signals:
     void toolsChanged();
     void scrcpyRunningChanged();
     void liveScreenChanged();
+    void webcamChanged();
+    void wifiMicChanged();
+    void sidecarChanged();
+    void continuityChanged();
     void adbChanged();
     void cameraChanged();
+    void watchChanged();
+    void watchScreenChanged();
+    void voiceChanged();
     void midiChanged();
     void mediaChanged();
     void remotePolicyChanged();
@@ -263,11 +391,14 @@ private:
     void init(const Options &opts);
     void refreshQrPayloads();
     void pushLog(const QString &msg, bool isError);
+    bool tryFastVoiceIntent(const QString &prompt);
+    void executeVoiceAgyPrompt(const QString &prompt);
     static QString defaultApkPath();
 
     QWindow *m_window = nullptr;
     QrProvider *m_qrProvider = nullptr;
     CameraProvider *m_cameraProvider = nullptr;
+    CameraProvider *m_watchScreenProvider = nullptr;
     std::unique_ptr<FilePicker> m_ownedPicker;
     FilePicker *m_picker = nullptr;
 
@@ -276,7 +407,16 @@ private:
     std::unique_ptr<WaylandInput> m_input;
     std::unique_ptr<MidiBridge> m_midi;
     std::unique_ptr<CallBridge> m_callBridge;
+    std::unique_ptr<VoiceAgent> m_voiceAgent;
     std::unique_ptr<NetworkServer> m_server;
+    std::unique_ptr<PhoneFuse> m_phoneFuse;
+
+    bool m_autoMountPhoneFiles = true;
+    bool m_startServerEnabled = false;
+    QString m_latestOtpCode;
+    QString m_latestOtpSender;
+    QString m_handoffUrl;
+    QString m_handoffTitle;
 
     int m_qrVersion = 1;
     int m_phoneBattery = -1;
@@ -290,8 +430,11 @@ private:
 
     QString m_phonePath = QStringLiteral("/sdcard");
     QVariantList m_phoneEntries;
+    bool m_phoneFilesLocked = false;
+    QString m_phoneFileUnlockError;
 
     QVariantList m_phoneNotifications;
+    QVariantList m_phoneEvents;
     QVariantList m_smsThreads;
     QVariantList m_smsMessages;
     QString m_activeSmsThreadId;
@@ -304,7 +447,27 @@ private:
     qint64 m_callStartedAtMs = 0;
 
     bool m_phoneCameraStreaming = false;
+    QString m_phoneCameraFacing = QStringLiteral("back");
+    bool m_phoneCameraLocked = false;
+    bool m_phoneCameraHasPassword = false;
+    QString m_phoneCameraUnlockError;
     int m_cameraFrameCounter = 0;
+
+    int m_watchBattery = -1;
+    bool m_watchCharging = false;
+    QString m_watchWifi;
+    QString m_watchBtKeyboard;
+    QString m_watchBtMouse;
+    QString m_watchLastKey;
+    bool m_watchScreenStreaming = false;
+    int m_watchScreenCounter = 0;
+    QString m_watchScreenError;
+    bool m_voiceBusy = false;
+    QString m_voiceLastTranscript;
+    QString m_voiceLastReply;
+    double m_voiceLastScore = 0.0;
+    QString m_voicePendingApproval;
+    quint64 m_voiceSeq = 0;
 
     QString m_statusText;
     bool m_statusIsError = false;

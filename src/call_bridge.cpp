@@ -503,7 +503,7 @@ void CallBridge::tryStartScoLoopbacks() {
                 rxProc->deleteLater();
             });
     rxProc->start(m_pwLoopbackPath, {
-        QStringLiteral("-n"), QStringLiteral("omarlexy.call.rx"),
+        QStringLiteral("-n"), QStringLiteral("omalexy.call.rx"),
         QStringLiteral("-c"), QStringLiteral("1"),
         QStringLiteral("-m"), QStringLiteral("[ MONO ]"),
         QStringLiteral("-l"), QStringLiteral("20"),
@@ -525,7 +525,7 @@ void CallBridge::tryStartScoLoopbacks() {
                 txProc->deleteLater();
             });
     txProc->start(m_pwLoopbackPath, {
-        QStringLiteral("-n"), QStringLiteral("omarlexy.call.tx"),
+        QStringLiteral("-n"), QStringLiteral("omalexy.call.tx"),
         QStringLiteral("-c"), QStringLiteral("1"),
         QStringLiteral("-m"), QStringLiteral("[ MONO ]"),
         QStringLiteral("-l"), QStringLiteral("20"),
@@ -649,7 +649,7 @@ int CallBridge::findTxStreamNodeId() const {
         const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
                                       .value(QStringLiteral("props")).toObject();
         const QString name = props.value(QStringLiteral("node.name")).toString();
-        if (name == QLatin1String("input.omarlexy.call.tx"))
+        if (name == QLatin1String("input.omalexy.call.tx"))
             return obj.value(QStringLiteral("id")).toInt(-1);
         if (props.value(QStringLiteral("device.api")).toString() == QLatin1String("bluez5")
             && props.value(QStringLiteral("factory.name")).toString() == QLatin1String("api.bluez5.sco.sink")) {

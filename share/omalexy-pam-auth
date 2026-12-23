@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+
+# Invoked by pam_exec.so for sudo/polkit approval via Omalexy phone biometrics.
+user="${PAM_USER:-}"
+service="${PAM_SERVICE:-sudo}"
+
+if [ -z "$user" ] || [ "$user" = "root" ]; then
+    exit 1
+fi
+
+if [ ! -S /tmp/omalexy-instance ]; then
+    exit 1
+fi
+
+uid="$(id -u "$user" 2>/dev/null || true)"
+home_dir="$(getent passwd "$user" | cut -d: -f6)"
+if [ -z "$uid" ] || [ -z "$home_dir" ]; then
+    exit 1
+fi
+
+omalexy_bin=""
+for candidate in "$home_dir/.local/bin/omalexy" "/usr/local/bin/omalexy" "/usr/bin/omalexy"; do
+    if [ -x "$candidate" ]; then
+        omalexy_bin="$candidate"
+        break
+    fi
+done
+
+if [ -z "$omalexy_bin" ]; then
+    exit 1
+fi
+
+runtime_dir="/run/user/$uid"
+status_json="$(runuser -u "$user" -- env XDG_RUNTIME_DIR="$runtime_dir" "$omalexy_bin" --status-json 2>/dev/null || true)"
+case "$status_json" in
+    *'"connected":true'*) ;;
+    *) exit 1 ;;
+esac
+
+exec runuser -u "$user" -- env XDG_RUNTIME_DIR="$runtime_dir" "$omalexy_bin" --approve-auth "$service" >/dev/null 2>&1

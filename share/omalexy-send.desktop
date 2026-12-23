@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Send to Phone (Omalexy)
+Comment=Send files wirelessly to your paired phone
+Exec=omalexy --send-file %f
+Icon=omalexy
+Terminal=false
+NoDisplay=false
+Categories=Utility;Network;
+MimeType=application/octet-stream;image/*;video/*;audio/*;text/plain;application/pdf;

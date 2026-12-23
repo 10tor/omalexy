@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "Omarlexy"
-include(":app")
+rootProject.name = "Omalexy"
+include(":app", ":watch")

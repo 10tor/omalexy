@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Omalexy
+Comment=Wireless multi-device & Omarchy companion bridge
+Comment[da]=Trådløs enheds- og Omarchy-forbindelse
+Exec=omalexy %f
+Icon=omalexy
+Terminal=false
+Categories=Utility;Network;
+StartupWMClass=omalexy

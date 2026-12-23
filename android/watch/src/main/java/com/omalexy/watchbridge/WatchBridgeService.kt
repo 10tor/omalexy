@@ -1,0 +1,1151 @@
+package com.omalexy.watchbridge
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.ImageReader
+import android.media.MediaRecorder
+import android.media.ToneGenerator
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.speech.tts.TextToSpeech
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.util.Base64
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+class WatchBridgeService : Service() {
+
+    companion object {
+        @Volatile
+        var instance: WatchBridgeService? = null
+
+        private const val CHANNEL_ID = "omalexy_watch_bridge"
+        private const val NOTIF_ID = 2001
+        private const val PREFS_NAME = "omalexy_watch_prefs"
+
+        const val ACTION_CONNECT = "com.omalexy.watchbridge.CONNECT"
+        const val ACTION_DISCOVER = "com.omalexy.watchbridge.DISCOVER"
+        const val ACTION_DISCONNECT = "com.omalexy.watchbridge.DISCONNECT"
+        const val ACTION_RECONNECT_BT = "com.omalexy.watchbridge.RECONNECT_BT"
+        const val EXTRA_IP = "ip"
+        const val EXTRA_PORT = "port"
+        const val EXTRA_CODE = "code"
+        const val EXTRA_FP = "fp"
+    }
+
+    private val txExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val connectSeq = AtomicLong(0L)
+
+    @Volatile private var socket: SSLSocket? = null
+    @Volatile private var outStream: DataOutputStream? = null
+    @Volatile private var userDisconnected = false
+    @Volatile private var reconnectScheduled = false
+    private var reconnectBackoffMs = 2000L
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var provisioning: ProvisioningManager? = null
+    private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady = false
+    @Volatile private var pendingPasswordUnlock: String = ""
+
+    @Volatile private var voiceRecording = false
+    private var voiceThread: Thread? = null
+    private val speechSeq = AtomicLong(0L)
+    @Volatile private var activeAudioTrack: AudioTrack? = null
+
+    @Volatile private var projResultCode = 0
+    @Volatile private var projResultData: Intent? = null
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var screenThread: HandlerThread? = null
+    private var lastFrameSentMs = 0L
+    private var streamFps = 10
+    private var streamQuality = 55
+    private var pendingStreamStart = false
+
+    private var cachedBtKeyboard = ""
+    private var cachedBtMouse = ""
+    private val mouseLock = Any()
+    private var pendingMouseDx = 0.0
+    private var pendingMouseDy = 0.0
+    private var mouseFlushPending = false
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (WatchState.connected) {
+                sendPacket(buildTelemetry())
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        createNotificationChannel()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID,
+                    buildNotification("Starting Watch Bridge..."),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIF_ID, buildNotification("Starting Watch Bridge..."))
+            }
+        } catch (e: Exception) {
+            WatchState.statusText = "Foreground error: ${e.message}"
+        }
+
+        acquireLocks()
+        ContextCompat.registerReceiver(
+            this,
+            batteryReceiver,
+            IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+            ContextCompat.RECEIVER_EXPORTED
+        )
+        registerWifiCallback()
+        refreshBtDevices()
+        initTts()
+        initProvisioning()
+        mainHandler.postDelayed({ reconnectHidDevices() }, 1200L)
+        mainHandler.postDelayed({ autoReconnectOrDiscover() }, 400L)
+    }
+
+    override fun onDestroy() {
+        instance = null
+        voiceRecording = false
+        provisioning?.stop()
+        provisioning = null
+        try { tts?.shutdown() } catch (_: Exception) {}
+        tts = null
+        stopScreenCapture()
+        try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            networkCallback?.let { cm.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {}
+        releaseLocks()
+        closeSocket()
+        txExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_CONNECT -> {
+                userDisconnected = false
+                val ip = intent.getStringExtra(EXTRA_IP).orEmpty()
+                val port = intent.getIntExtra(EXTRA_PORT, 45921)
+                val code = intent.getStringExtra(EXTRA_CODE).orEmpty()
+                val fp = intent.getStringExtra(EXTRA_FP).orEmpty()
+                if (ip.isNotEmpty()) {
+                    connectToLaptop(ip, port, code, fp)
+                }
+            }
+            ACTION_DISCOVER -> discoverLaptops()
+            ACTION_DISCONNECT -> {
+                userDisconnected = true
+                closeSocket()
+                WatchState.connected = false
+                WatchState.statusText = "Disconnected"
+                WatchState.notifyChanged()
+                updateNotification("Disconnected")
+            }
+            ACTION_RECONNECT_BT -> reconnectHidDevices()
+            else -> {
+                if (!WatchState.connected && !userDisconnected) {
+                    autoReconnectOrDiscover()
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireLocks() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "omalexy:watch_bridge_cpu").apply {
+                acquire()
+            }
+        } catch (_: Exception) {}
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "omalexy:watch_bridge_wifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseLocks() {
+        try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+    }
+
+    private fun registerWifiCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!WatchState.connected && !userDisconnected) {
+                        mainHandler.postDelayed({ autoReconnectOrDiscover() }, 350L)
+                    }
+                }
+            }
+            networkCallback = cb
+            cm.registerNetworkCallback(req, cb)
+        } catch (_: Exception) {}
+    }
+
+    private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun deviceId(): String {
+        val p = prefs()
+        var id = p.getString("device_id", null)
+        if (id.isNullOrBlank()) {
+            id = "watch-" + UUID.randomUUID().toString()
+            p.edit().putString("device_id", id).apply()
+        }
+        return id
+    }
+
+    private fun autoReconnectOrDiscover() {
+        if (WatchState.connected || userDisconnected) return
+        val p = prefs()
+        val ip = p.getString("ip", "").orEmpty()
+        val port = p.getInt("port", 45921)
+        val fp = p.getString("fp", "").orEmpty()
+        val token = p.getString("device_token", "").orEmpty()
+        if (ip.isNotEmpty() && token.isNotEmpty()) {
+            connectToLaptop(ip, port, "", fp)
+        } else {
+            discoverLaptops()
+        }
+    }
+
+    fun discoverLaptops() {
+        Thread {
+            var sock: DatagramSocket? = null
+            try {
+                sock = DatagramSocket()
+                sock.broadcast = true
+                sock.soTimeout = 1400
+                val probe = "OMALEXY_DISCOVER".toByteArray(Charsets.UTF_8)
+                val targets = mutableSetOf<InetAddress>()
+                try { targets.add(InetAddress.getByName("255.255.255.255")) } catch (_: Exception) {}
+                try {
+                    val ifaces = NetworkInterface.getNetworkInterfaces()
+                    while (ifaces.hasMoreElements()) {
+                        val iface = ifaces.nextElement()
+                        if (!iface.isUp || iface.isLoopback) continue
+                        for (ia in iface.interfaceAddresses) {
+                            val addr = ia.address
+                            val bcast = ia.broadcast
+                            if (addr is Inet4Address && bcast != null) {
+                                targets.add(bcast)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+                for (t in targets) {
+                    try { sock.send(DatagramPacket(probe, probe.size, t, 45920)) } catch (_: Exception) {}
+                }
+                val buf = ByteArray(2048)
+                val pkt = DatagramPacket(buf, buf.size)
+                val deadline = System.currentTimeMillis() + 1800L
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        sock.receive(pkt)
+                        val obj = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
+                        if (obj.optString("service") == "omalexy") {
+                            WatchState.discoveredHost = obj.optString("host", "Omarchy")
+                            WatchState.discoveredIp = obj.optString("ip", pkt.address.hostAddress ?: "")
+                            WatchState.discoveredPort = obj.optInt("tlsPort", 45921)
+                            WatchState.discoveredFp = obj.optString("fingerprint", "")
+                            WatchState.statusText = "Found ${WatchState.discoveredHost} (${WatchState.discoveredIp})"
+                            WatchState.notifyChanged()
+                            break
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { sock?.close() } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
+    fun connectToLaptop(ip: String, port: Int, pairingCode: String, expectedFp: String) {
+        val seq = connectSeq.incrementAndGet()
+        WatchState.statusText = "Connecting to $ip:$port..."
+        WatchState.notifyChanged()
+
+        Thread {
+            try {
+                closeSocket()
+                val tm = object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                        val cert = chain?.firstOrNull() ?: throw CertificateException("No server cert")
+                        if (expectedFp.isNotEmpty()) {
+                            val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+                            val hex = digest.joinToString(":") { "%02X".format(it) }
+                            if (!hex.equals(expectedFp, ignoreCase = true)) {
+                                throw CertificateException("Fingerprint mismatch")
+                            }
+                        }
+                    }
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                }
+                val sslCtx = SSLContext.getInstance("TLS")
+                sslCtx.init(null, arrayOf<TrustManager>(tm), null)
+                val ssl = sslCtx.socketFactory.createSocket() as SSLSocket
+                ssl.connect(InetSocketAddress(ip, port), 5000)
+                ssl.tcpNoDelay = true
+                ssl.soTimeout = 0
+                ssl.startHandshake()
+
+                if (seq != connectSeq.get()) {
+                    ssl.close()
+                    return@Thread
+                }
+
+                socket = ssl
+                outStream = DataOutputStream(ssl.outputStream)
+                val input = DataInputStream(ssl.inputStream)
+
+                val p = prefs()
+                val savedDeviceToken = p.getString("device_token", "").orEmpty()
+                val savedAuthToken = p.getString("auth_token", "").orEmpty()
+                val pairReq = JSONObject()
+                    .put("type", "pair.request")
+                    .put("role", "watch")
+                    .put("deviceId", deviceId())
+                    .put("deviceName", "${Build.MODEL} Watch")
+                    .put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
+                if (pairingCode.isNotEmpty()) pairReq.put("code", pairingCode)
+                if (savedDeviceToken.isNotEmpty()) pairReq.put("deviceToken", savedDeviceToken)
+                if (savedAuthToken.isNotEmpty()) pairReq.put("authToken", savedAuthToken)
+                sendPacketDirect(pairReq)
+
+                while (seq == connectSeq.get() && !ssl.isClosed) {
+                    val len = input.readInt()
+                    if (len <= 0 || len > 16 * 1024 * 1024) break
+                    val payload = ByteArray(len)
+                    input.readFully(payload)
+                    val obj = JSONObject(String(payload, Charsets.UTF_8))
+                    handlePacket(ip, port, expectedFp, obj)
+                }
+            } catch (e: Exception) {
+                if (seq == connectSeq.get()) {
+                    WatchState.connected = false
+                    WatchState.unlocked = false
+                    WatchState.statusText = "Link offline: ${e.message}"
+                    WatchState.notifyChanged()
+                    stopScreenCapture()
+                    updateNotification("Reconnecting...")
+                    scheduleReconnect()
+                }
+            }
+        }.start()
+    }
+
+    private fun scheduleReconnect() {
+        if (userDisconnected || reconnectScheduled) return
+        reconnectScheduled = true
+        val delay = reconnectBackoffMs
+        reconnectBackoffMs = (reconnectBackoffMs * 2).coerceAtMost(15000L)
+        mainHandler.postDelayed({
+            reconnectScheduled = false
+            autoReconnectOrDiscover()
+        }, delay)
+    }
+
+    private fun closeSocket() {
+        try { socket?.close() } catch (_: Exception) {}
+        socket = null
+        outStream = null
+    }
+
+    fun sendPacket(obj: JSONObject) {
+        txExecutor.execute { sendPacketDirect(obj) }
+    }
+
+    private fun sendPacketDirect(obj: JSONObject) {
+        val out = outStream ?: return
+        try {
+            val bytes = obj.toString().toByteArray(Charsets.UTF_8)
+            synchronized(out) {
+                out.writeInt(bytes.size)
+                out.write(bytes)
+                out.flush()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun sendRawKey(evdev: Int, pressed: Boolean, label: String) {
+        WatchState.lastKey = "$label (${if (pressed) "down" else "up"})"
+        sendPacket(
+            JSONObject()
+                .put("type", "input.raw_key")
+                .put("evdev", evdev)
+                .put("pressed", pressed)
+        )
+    }
+
+    fun queueMouseMove(dx: Double, dy: Double) {
+        var schedule = false
+        synchronized(mouseLock) {
+            pendingMouseDx += dx
+            pendingMouseDy += dy
+            if (!mouseFlushPending) {
+                mouseFlushPending = true
+                schedule = true
+            }
+        }
+        if (schedule) {
+            txExecutor.execute {
+                val sendDx: Double
+                val sendDy: Double
+                synchronized(mouseLock) {
+                    sendDx = pendingMouseDx
+                    sendDy = pendingMouseDy
+                    pendingMouseDx = 0.0
+                    pendingMouseDy = 0.0
+                    mouseFlushPending = false
+                }
+                if (kotlin.math.abs(sendDx) > 0.05 || kotlin.math.abs(sendDy) > 0.05) {
+                    sendPacketDirect(
+                        JSONObject()
+                            .put("type", "input.mouse_move")
+                            .put("dx", sendDx)
+                            .put("dy", sendDy)
+                    )
+                }
+            }
+        }
+    }
+
+    fun setBridgeEnabled(enabled: Boolean, notifyServer: Boolean) {
+        WatchState.bridgeEnabled = enabled
+        WatchState.notifyChanged()
+        chimeFeedback(if (enabled) 1 else 2)
+        if (notifyServer && WatchState.connected) {
+            sendPacket(buildTelemetry())
+        }
+    }
+
+    fun setProjectionResult(resultCode: Int, data: Intent?) {
+        projResultCode = resultCode
+        projResultData = data
+        WatchState.projectionReady = (resultCode == Activity.RESULT_OK && data != null)
+        WatchState.notifyChanged()
+        if (pendingStreamStart && WatchState.projectionReady) {
+            pendingStreamStart = false
+            startScreenCapture(streamFps, streamQuality)
+        }
+    }
+
+    private fun handlePacket(ip: String, port: Int, fp: String, obj: JSONObject) {
+        when (obj.optString("type")) {
+            "pair.result" -> {
+                if (obj.optBoolean("ok")) {
+                    val token = obj.optString("deviceToken")
+                    val host = obj.optString("host", "Omarchy")
+                    val restored = obj.optBoolean("unlocked", false)
+                    val authTok = obj.optString("authToken", "")
+                    prefs().edit()
+                        .putString("ip", ip)
+                        .putInt("port", port)
+                        .putString("fp", fp)
+                        .putString("device_token", token)
+                        .apply()
+                    if (restored && authTok.isNotEmpty()) {
+                        prefs().edit().putString("auth_token", authTok).apply()
+                    }
+                    reconnectBackoffMs = 2000L
+                    WatchState.connected = true
+                    WatchState.unlocked = restored
+                    WatchState.hostName = host
+                    WatchState.hostIp = ip
+                    WatchState.watchIp = provisioning?.localIpAddress().orEmpty()
+                    WatchState.statusText = if (restored) "Bridge live ($host)" else "Paired ($host) — authorize input on laptop"
+                    WatchState.notifyChanged()
+                    updateNotification(WatchState.statusText)
+                    chimeFeedback(1)
+                    refreshBtDevices()
+                    sendPacket(buildTelemetry())
+                    val pw = pendingPasswordUnlock
+                    if (!restored && pw.isNotEmpty()) {
+                        pendingPasswordUnlock = ""
+                        sendPacket(JSONObject().put("type", "auth.login").put("password", pw))
+                    }
+                } else {
+                    WatchState.connected = false
+                    WatchState.statusText = obj.optString("error", "Pair rejected")
+                    WatchState.notifyChanged()
+                }
+            }
+            "auth.result" -> {
+                if (obj.optBoolean("ok")) {
+                    val authTok = obj.optString("authToken", "")
+                    if (authTok.isNotEmpty()) {
+                        prefs().edit().putString("auth_token", authTok).apply()
+                    }
+                    WatchState.unlocked = true
+                    WatchState.statusText = "Bridge live (${WatchState.hostName})"
+                    WatchState.notifyChanged()
+                    updateNotification(WatchState.statusText)
+                    chimeFeedback(1)
+                }
+            }
+            "auth.required" -> {
+                WatchState.unlocked = false
+                WatchState.statusText = "Input locked — authorize on laptop"
+                WatchState.notifyChanged()
+            }
+            "watch.screen_stream" -> {
+                val active = obj.optBoolean("active", false)
+                val fps = obj.optInt("fps", 10).coerceIn(1, 20)
+                val quality = obj.optInt("quality", 55).coerceIn(25, 85)
+                if (active) {
+                    startScreenCapture(fps, quality)
+                } else {
+                    pendingStreamStart = false
+                    stopScreenCapture()
+                }
+            }
+            "watch.tap" -> {
+                WatchAccessibilityService.instance?.performTap(
+                    obj.optDouble("normX", 0.5),
+                    obj.optDouble("normY", 0.5)
+                )
+            }
+            "watch.swipe" -> {
+                WatchAccessibilityService.instance?.performSwipe(
+                    obj.optDouble("startX", 0.5),
+                    obj.optDouble("startY", 0.8),
+                    obj.optDouble("endX", 0.5),
+                    obj.optDouble("endY", 0.2),
+                    obj.optInt("durationMs", 220)
+                )
+            }
+            "watch.action" -> {
+                WatchAccessibilityService.instance?.performNavAction(obj.optString("action"))
+            }
+            "watch.text" -> {
+                WatchAccessibilityService.instance?.injectText(obj.optString("text"))
+            }
+            "watch.bridge_set" -> {
+                setBridgeEnabled(obj.optBoolean("enabled", true), notifyServer = true)
+            }
+            "watch.ring" -> {
+                chimeFeedback(3)
+            }
+            "watch.speak" -> {
+                val txt = obj.optString("text").trim()
+                if (txt.isNotEmpty() && !voiceRecording) {
+                    speakText(txt)
+                }
+            }
+            "watch.speak_audio" -> {
+                val b64 = obj.optString("wavBase64")
+                val txt = obj.optString("text").trim()
+                if (txt.isNotEmpty()) {
+                    WatchState.statusText = txt
+                    WatchState.notifyChanged()
+                }
+                if (b64.isNotEmpty() && !voiceRecording) {
+                    val wav = Base64.decode(b64, Base64.DEFAULT)
+                    playWavBytes(wav)
+                }
+            }
+            "watch.voice_record" -> {
+                val active = obj.optBoolean("active", true)
+                val enrollOnly = obj.optBoolean("enrollOnly", false)
+                if (active) {
+                    if (!voiceRecording) startVoiceRecord(enrollOnly)
+                } else {
+                    voiceRecording = false
+                }
+            }
+        }
+    }
+
+    private fun startScreenCapture(fps: Int, quality: Int) {
+        streamFps = fps
+        streamQuality = quality
+        if (projResultCode != Activity.RESULT_OK || projResultData == null) {
+            pendingStreamStart = true
+            WatchState.statusText = "Requesting screen capture permission..."
+            WatchState.notifyChanged()
+            try {
+                val i = Intent(this, WatchBridgeActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(WatchBridgeActivity.EXTRA_REQUEST_PROJECTION, true)
+                }
+                startActivity(i)
+            } catch (e: Exception) {
+                sendPacket(
+                    JSONObject()
+                        .put("type", "watch.screen_status")
+                        .put("active", false)
+                        .put("error", "Screen capture permission required: ${e.message}")
+                )
+            }
+            return
+        }
+
+        stopScreenCapture()
+        try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val proj = mpm.getMediaProjection(projResultCode, projResultData!!) ?: run {
+                sendPacket(JSONObject().put("type", "watch.screen_status").put("active", false).put("error", "Projection unavailable"))
+                return
+            }
+            mediaProjection = proj
+
+            val dm = resources.displayMetrics
+            val maxSide = 640
+            val scale = minOf(1f, maxSide.toFloat() / maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1))
+            val w = (dm.widthPixels * scale).toInt().coerceAtLeast(160)
+            val h = (dm.heightPixels * scale).toInt().coerceAtLeast(160)
+
+            val thread = HandlerThread("omalexy_watch_screen").apply { start() }
+            screenThread = thread
+            val handler = Handler(thread.looper)
+
+            val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            imageReader = reader
+            reader.setOnImageAvailableListener({ ir ->
+                val img = try { ir.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+                try {
+                    val now = System.currentTimeMillis()
+                    val minInterval = (1000L / streamFps.coerceAtLeast(1))
+                    if (now - lastFrameSentMs < minInterval) return@setOnImageAvailableListener
+                    lastFrameSentMs = now
+
+                    val plane = img.planes[0]
+                    val buffer = plane.buffer
+                    val pixelStride = plane.pixelStride
+                    val rowStride = plane.rowStride
+                    val rowPadding = rowStride - pixelStride * w
+                    val bmp = Bitmap.createBitmap(
+                        w + rowPadding / pixelStride,
+                        h,
+                        Bitmap.Config.ARGB_8888
+                    )
+                    bmp.copyPixelsFromBuffer(buffer)
+                    val cropped = if (rowPadding > 0) Bitmap.createBitmap(bmp, 0, 0, w, h) else bmp
+                    val out = ByteArrayOutputStream()
+                    cropped.compress(Bitmap.CompressFormat.JPEG, streamQuality, out)
+                    if (cropped !== bmp) cropped.recycle()
+                    bmp.recycle()
+
+                    val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                    sendPacket(
+                        JSONObject()
+                            .put("type", "watch.screen_frame")
+                            .put("jpegBase64", b64)
+                            .put("width", w)
+                            .put("height", h)
+                    )
+                } catch (_: Exception) {
+                } finally {
+                    img.close()
+                }
+            }, handler)
+
+            virtualDisplay = proj.createVirtualDisplay(
+                "OmalexyWatchScreen",
+                w, h, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface, null, handler
+            )
+            WatchState.screenStreaming = true
+            WatchState.notifyChanged()
+            sendPacket(JSONObject().put("type", "watch.screen_status").put("active", true))
+        } catch (e: Exception) {
+            stopScreenCapture()
+            sendPacket(
+                JSONObject()
+                    .put("type", "watch.screen_status")
+                    .put("active", false)
+                    .put("error", e.message ?: "Capture failed")
+            )
+        }
+    }
+
+    private fun stopScreenCapture() {
+        WatchState.screenStreaming = false
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { imageReader?.close() } catch (_: Exception) {}
+        imageReader = null
+        try { mediaProjection?.stop() } catch (_: Exception) {}
+        mediaProjection = null
+        try { screenThread?.quitSafely() } catch (_: Exception) {}
+        screenThread = null
+        WatchState.notifyChanged()
+        if (WatchState.connected) {
+            sendPacket(JSONObject().put("type", "watch.screen_status").put("active", false))
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun reconnectHidDevices() {
+        try {
+            val bm = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+            val adapter: BluetoothAdapter = bm.adapter ?: return
+            adapter.getProfileProxy(this, object : BluetoothProfile.ServiceListener {
+                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                    try {
+                        val connectMethod = proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
+                        for (dev in adapter.bondedDevices) {
+                            val name = dev.name.orEmpty()
+                            val isHid = name.contains("Zebronics", true) ||
+                                name.contains("Toad", true) ||
+                                name.contains("Mouse", true) ||
+                                name.contains("Keyboard", true)
+                            if (isHid && proxy.getConnectionState(dev) != BluetoothProfile.STATE_CONNECTED) {
+                                connectMethod.invoke(proxy, dev)
+                            }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        adapter.closeProfileProxy(profile, proxy)
+                        mainHandler.postDelayed({ refreshBtDevices() }, 1500L)
+                    }
+                }
+                override fun onServiceDisconnected(profile: Int) {}
+            }, 4)
+        } catch (_: Exception) {
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun refreshBtDevices() {
+        try {
+            val bm = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+            val adapter: BluetoothAdapter = bm.adapter ?: return
+            // HID Host profile = 4 on Android
+            adapter.getProfileProxy(this, object : BluetoothProfile.ServiceListener {
+                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                    val devs = proxy.connectedDevices
+                    val kbd = devs.firstOrNull { d ->
+                        d.name.orEmpty().contains("Zebronics", ignoreCase = true) ||
+                            d.name.orEmpty().contains("Keyboard", ignoreCase = true)
+                    }
+                    val mse = devs.firstOrNull { d ->
+                        d.name.orEmpty().contains("Mouse", ignoreCase = true) ||
+                            d.name.orEmpty().contains("Toad", ignoreCase = true)
+                    }
+                    cachedBtKeyboard = kbd?.name.orEmpty()
+                    cachedBtMouse = mse?.name.orEmpty()
+                    adapter.closeProfileProxy(profile, proxy)
+                    if (WatchState.connected) sendPacket(buildTelemetry())
+                }
+                override fun onServiceDisconnected(profile: Int) {}
+            }, 4)
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildTelemetry(): JSONObject {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val charging = bm.isCharging
+        var ssid = ""
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            ssid = wm.connectionInfo?.ssid?.trim('"').orEmpty()
+            if (ssid == "<unknown ssid>") ssid = ""
+        } catch (_: Exception) {}
+        return JSONObject()
+            .put("type", "watch.telemetry")
+            .put("battery", pct)
+            .put("charging", charging)
+            .put("wifi", ssid)
+            .put("bridgeEnabled", WatchState.bridgeEnabled)
+            .put("btKeyboard", cachedBtKeyboard)
+            .put("btMouse", cachedBtMouse)
+            .put("lastKey", WatchState.lastKey)
+    }
+
+    private fun chimeFeedback(count: Int) {
+        try {
+            val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            if (vib != null && vib.hasVibrator()) {
+                val pattern = LongArray(count * 2) { idx -> if (idx % 2 == 0) 0L else 65L }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib.vibrate(VibrationEffect.createWaveform(pattern, -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vib.vibrate(pattern, -1)
+                }
+            }
+        } catch (_: Exception) {}
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 45)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 80)
+            mainHandler.postDelayed({ try { tg.release() } catch (_: Exception) {} }, 250L)
+        } catch (_: Exception) {}
+    }
+
+    private fun initTts() {
+        try {
+            tts = TextToSpeech(this) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.language = Locale.US
+                    tts?.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    ttsReady = true
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun speakText(text: String) {
+        WatchState.statusText = text
+        WatchState.notifyChanged()
+        if (!ttsReady) {
+            chimeFeedback(2)
+            return
+        }
+        try {
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "omalexy_watch_tts")
+        } catch (_: Exception) {
+            chimeFeedback(2)
+        }
+    }
+
+    private fun stopSpeaking() {
+        speechSeq.incrementAndGet()
+        try { tts?.stop() } catch (_: Exception) {}
+        val tr = activeAudioTrack
+        activeAudioTrack = null
+        if (tr != null) {
+            try { tr.pause() } catch (_: Exception) {}
+            try { tr.flush() } catch (_: Exception) {}
+            try { tr.stop() } catch (_: Exception) {}
+        }
+    }
+
+    private fun playWavBytes(wav: ByteArray) {
+        if (wav.size <= 44) return
+        stopSpeaking()
+        val mySeq = speechSeq.get()
+        Thread {
+            var track: AudioTrack? = null
+            try {
+                // Parse WAV header for sampleRate, channels, data offset
+                var sampleRate = 22050
+                var channels = 1
+                var dataOffset = 44
+                var dataSize = wav.size - 44
+                var pos = 12
+                while (pos + 8 <= wav.size) {
+                    val id = String(wav, pos, 4, Charsets.US_ASCII)
+                    val sz = (wav[pos + 4].toInt() and 0xff) or
+                        ((wav[pos + 5].toInt() and 0xff) shl 8) or
+                        ((wav[pos + 6].toInt() and 0xff) shl 16) or
+                        ((wav[pos + 7].toInt() and 0xff) shl 24)
+                    pos += 8
+                    if (id == "fmt " && sz >= 16 && pos + 16 <= wav.size) {
+                        channels = (wav[pos + 2].toInt() and 0xff) or ((wav[pos + 3].toInt() and 0xff) shl 8)
+                        sampleRate = (wav[pos + 4].toInt() and 0xff) or
+                            ((wav[pos + 5].toInt() and 0xff) shl 8) or
+                            ((wav[pos + 6].toInt() and 0xff) shl 16) or
+                            ((wav[pos + 7].toInt() and 0xff) shl 24)
+                    } else if (id == "data") {
+                        dataOffset = pos
+                        dataSize = sz.coerceAtMost(wav.size - pos)
+                        break
+                    }
+                    pos += sz + (sz and 1)
+                }
+                val chMask = if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(chMask)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                if (speechSeq.get() != mySeq || voiceRecording) return@Thread
+                activeAudioTrack = track
+                track.play()
+                track.write(wav, dataOffset, dataSize)
+                try { track.stop() } catch (_: Exception) {}
+            } catch (_: Exception) {
+                chimeFeedback(2)
+            } finally {
+                if (activeAudioTrack === track) activeAudioTrack = null
+                try { track?.release() } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
+    private fun initProvisioning() {
+        provisioning = ProvisioningManager(
+            context = this,
+            onProvisionRequest = { ssid, _, ip, code, pw ->
+                userDisconnected = false
+                if (pw.isNotEmpty()) pendingPasswordUnlock = pw
+                val delayMs = if (ssid.isNotEmpty()) 4500L else 100L
+                mainHandler.postDelayed({
+                    val targetIp = ip.ifEmpty { WatchState.discoveredIp }.ifEmpty { prefs().getString("ip", "").orEmpty() }
+                    if (targetIp.isNotEmpty()) {
+                        val fp = if (targetIp == WatchState.discoveredIp) WatchState.discoveredFp else ""
+                        connectToLaptop(targetIp, 45921, code, fp)
+                    } else {
+                        discoverLaptops()
+                    }
+                }, delayMs)
+            },
+            onDiscoverRequest = { discoverLaptops() }
+        ).also { mgr ->
+            mgr.start()
+            WatchState.watchIp = mgr.localIpAddress()
+        }
+    }
+
+    fun toggleVoiceRecord(enrollOnly: Boolean = false) {
+        if (voiceRecording) {
+            voiceRecording = false
+            return
+        }
+        startVoiceRecord(enrollOnly)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startVoiceRecord(enrollOnly: Boolean = false) {
+        if (voiceRecording) return
+        if (!WatchState.connected) {
+            speakText("Connect to laptop first")
+            return
+        }
+        stopSpeaking()
+        voiceRecording = true
+        WatchState.recordingVoice = true
+        WatchState.statusText = if (enrollOnly) "Listening (enroll voice)..." else "Listening for AI request..."
+        WatchState.notifyChanged()
+        chimeFeedback(1)
+
+        voiceThread = Thread {
+            try { Thread.sleep(110L) } catch (_: Exception) {}
+            val sampleRate = 16000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
+            var recorder: AudioRecord? = null
+            val pcmOut = ByteArrayOutputStream()
+            try {
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    throw IllegalStateException("Mic unavailable")
+                }
+                recorder.startRecording()
+                val buf = ByteArray(1600) // 50 ms at 16 kHz 16-bit mono
+                val startMs = System.currentTimeMillis()
+                var speechStarted = false
+                var lastLoudMs = startMs
+                while (voiceRecording) {
+                    val elapsed = System.currentTimeMillis() - startMs
+                    if (elapsed > 15000L) break
+                    val n = recorder.read(buf, 0, buf.size)
+                    if (n > 0) {
+                        pcmOut.write(buf, 0, n)
+                        var maxAmp = 0
+                        var i = 0
+                        while (i + 1 < n) {
+                            val s = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xff))
+                            val absS = kotlin.math.abs(s)
+                            if (absS > maxAmp) maxAmp = absS
+                            i += 2
+                        }
+                        val now = System.currentTimeMillis()
+                        if (maxAmp > 520) {
+                            speechStarted = true
+                            lastLoudMs = now
+                        } else if (speechStarted && elapsed > 1000L && (now - lastLoudMs) > 850L) {
+                            break
+                        }
+                    }
+                }
+                val pcmBytes = pcmOut.toByteArray()
+                val minBytes = (sampleRate * 2 * 65) / 100
+                if (speechStarted && pcmBytes.size >= minBytes) {
+                    val wav = wrapWavPcm16(pcmBytes, sampleRate)
+                    val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
+                    sendPacket(
+                        JSONObject()
+                            .put("type", "watch.voice_prompt")
+                            .put("wavBase64", b64)
+                            .put("enrollOnly", enrollOnly)
+                    )
+                    WatchState.statusText = if (enrollOnly) "Sent voice sample" else "Sent voice to AI..."
+                } else {
+                    WatchState.statusText = "Cancelled short press"
+                }
+            } catch (e: Exception) {
+                WatchState.statusText = "Mic error: ${e.message}"
+            } finally {
+                voiceRecording = false
+                WatchState.recordingVoice = false
+                WatchState.notifyChanged()
+                chimeFeedback(1)
+                try { recorder?.stop() } catch (_: Exception) {}
+                try { recorder?.release() } catch (_: Exception) {}
+            }
+        }.also { it.start() }
+    }
+
+    private fun wrapWavPcm16(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val totalDataLen = pcm.size + 36
+        val byteRate = sampleRate * 2
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+        header[4] = (totalDataLen and 0xff).toByte(); header[5] = ((totalDataLen shr 8) and 0xff).toByte()
+        header[6] = ((totalDataLen shr 16) and 0xff).toByte(); header[7] = ((totalDataLen shr 24) and 0xff).toByte()
+        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+        header[16] = 16; header[20] = 1; header[22] = 1
+        header[24] = (sampleRate and 0xff).toByte(); header[25] = ((sampleRate shr 8) and 0xff).toByte()
+        header[26] = ((sampleRate shr 16) and 0xff).toByte(); header[27] = ((sampleRate shr 24) and 0xff).toByte()
+        header[28] = (byteRate and 0xff).toByte(); header[29] = ((byteRate shr 8) and 0xff).toByte()
+        header[30] = ((byteRate shr 16) and 0xff).toByte(); header[31] = ((byteRate shr 24) and 0xff).toByte()
+        header[32] = 2; header[34] = 16
+        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+        header[40] = (pcm.size and 0xff).toByte(); header[41] = ((pcm.size shr 8) and 0xff).toByte()
+        header[42] = ((pcm.size shr 16) and 0xff).toByte(); header[43] = ((pcm.size shr 24) and 0xff).toByte()
+        val out = ByteArray(44 + pcm.size)
+        System.arraycopy(header, 0, out, 0, 44)
+        System.arraycopy(pcm, 0, out, 44, pcm.size)
+        return out
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Omalexy Watch Bridge", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val pi = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, WatchBridgeActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Omalexy Watch Bridge")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, buildNotification(text))
+    }
+}

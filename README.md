@@ -1,11 +1,11 @@
-# Omarlexy
+# Omalexy
 
 Wireless multi-device & cross-platform bridge between Android phones/tablets, web browsers (iOS, macOS, Windows, Linux), and an Omarchy Linux laptop over local Wi-Fi.
 
 ## Features
 
 - **QR & LAN Auto-Discovery**: Scan the pairing QR or discover the laptop over UDP broadcast (`45920`). All control, terminal, screen, and file traffic runs over TLS (`45921`) with SHA-256 certificate pinning.
-- **APK Self-Hosting & Cross-Platform Web Companion**: Scan the Web & APK QR (`http://<laptop-ip>:45922/`) from any device to download `Omarlexy.apk` (with HTTP `HEAD` and `Range` support) or open the browser-based **Web Companion** for iOS, macOS, Windows, and Linux (clipboard sync, file upload, URL sharing, ring laptop, and media controls).
+- **APK Self-Hosting & Cross-Platform Web Companion**: Scan the Web & APK QR (`http://<laptop-ip>:45922/`) from any device to download `Omalexy.apk` (with HTTP `HEAD` and `Range` support) or open the browser-based **Web Companion** for iOS, macOS, Windows, and Linux (clipboard sync, file upload, URL sharing, ring laptop, and media controls).
 - **Android Material You & Live Theme Sync**: Choose between **Android Dynamic (Material You)**, **Match Laptop (Omarchy)** live theme sync, or built-in dark presets.
 - **Live Laptop Screen & Touch-to-Click**: Stream your laptop Wayland screen live to your phone with selectable FPS/quality and monitor picker, and tap or drag directly on the live screen to move/click the cursor.
 - **Remote Omarchy Menu Access**: Browse Omarchy's menu tree, switch Omarchy themes, toggle Night Light / Stay Awake / DND, or toggle the on-screen Omarchy Menu directly from your phone.
@@ -37,6 +37,28 @@ Wireless multi-device & cross-platform bridge between Android phones/tablets, we
 ```bash
 ./bin/test
 cmake --install build --prefix ~/.local
+```
+
+## Setup on Another Omarchy Laptop (`.omalexy`)
+
+Generate a self-contained `.omalexy` dotfile script (bundles source, Omarchy bar & lock plugins, systemd unit, TTS worker, browser handoff, and `Omalexy.apk` when built):
+
+```bash
+./bin/build-dotfile ~/.omalexy
+```
+
+Copy `~/.omalexy` to another Omarchy Linux laptop and run it:
+
+```bash
+chmod +x ~/.omalexy && ~/.omalexy
+```
+
+Or from a fresh clone of this repository:
+
+```bash
+git clone https://github.com/10tor/omalexy.git ~/Work/omalexy
+cd ~/Work/omalexy
+./bin/build-dotfile --no-apk ~/.omalexy && ~/.omalexy
 ```
 
 Optional Arch packages for screen mirroring (`scrcpy`):

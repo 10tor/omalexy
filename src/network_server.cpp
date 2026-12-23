@@ -8,9 +8,12 @@
 #include <QJsonDocument>
 #include <QNetworkInterface>
 #include <QPointer>
+#include <QProcess>
 #include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSslConfiguration>
+#include <QStandardPaths>
 #include <QThread>
 #include <QUrl>
 #include <QUrlQuery>
@@ -51,6 +54,80 @@ QString uniqueTargetPath(const QString &dirPath, const QString &fileName) {
         ++counter;
     }
     return candidate;
+}
+
+QString findHerdrExecutable() {
+    return QStandardPaths::findExecutable(QStringLiteral("herdr"));
+}
+
+bool isValidHerdrSessionName(const QString &name) {
+    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9._-]{1,64}$"));
+    return re.match(name).hasMatch();
+}
+
+struct HerdrSessionInfo {
+    QString name;
+    QString status;
+    QString directory;
+};
+
+QList<HerdrSessionInfo> queryHerdrSessions(const QString &herdrExe) {
+    QList<HerdrSessionInfo> out;
+    if (herdrExe.isEmpty())
+        return out;
+
+    QProcess proc;
+    proc.start(herdrExe, {QStringLiteral("session"), QStringLiteral("list")});
+    if (proc.waitForFinished(1500) && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+        const QString raw = QString::fromUtf8(proc.readAllStandardOutput());
+        const QStringList lines = raw.split('\n', Qt::SkipEmptyParts);
+        static const QRegularExpression wsRe(QStringLiteral("\\s+"));
+        for (int i = 0; i < lines.size(); ++i) {
+            const QString line = lines.at(i).trimmed();
+            if (line.isEmpty())
+                continue;
+            const QStringList cols = line.split(wsRe, Qt::SkipEmptyParts);
+            if (cols.size() < 2)
+                continue;
+            if (i == 0 && cols.at(0) == QLatin1String("name") && cols.at(1) == QLatin1String("status"))
+                continue;
+            HerdrSessionInfo info;
+            info.name = cols.at(0);
+            info.status = cols.at(1);
+            if (cols.size() >= 3)
+                info.directory = cols.at(2);
+            if (isValidHerdrSessionName(info.name))
+                out.append(info);
+        }
+    }
+
+    if (out.isEmpty()) {
+        out.append(HerdrSessionInfo{QStringLiteral("default"), QStringLiteral("stopped"), QString()});
+    } else {
+        std::stable_sort(out.begin(), out.end(), [](const HerdrSessionInfo &a, const HerdrSessionInfo &b) {
+            const bool aRun = a.status == QLatin1String("running");
+            const bool bRun = b.status == QLatin1String("running");
+            return aRun && !bRun;
+        });
+    }
+    return out;
+}
+
+QJsonObject buildHerdrSessionsResponse(const QString &herdrExe) {
+    QJsonArray arr;
+    const QList<HerdrSessionInfo> list = queryHerdrSessions(herdrExe);
+    for (const HerdrSessionInfo &s : list) {
+        arr.append(QJsonObject{
+            {"name", s.name},
+            {"status", s.status},
+            {"directory", s.directory},
+        });
+    }
+    return QJsonObject{
+        {"type", "herdr.sessions_resp"},
+        {"available", !herdrExe.isEmpty()},
+        {"sessions", arr},
+    };
 }
 
 } // namespace
@@ -264,6 +341,7 @@ void NetworkServer::stop() {
         delete t;
     }
     m_incomingTransfers.clear();
+    failAllPendingFsRpcs(QStringLiteral("Server stopped"));
     writePhoneUnlockStateFile();
 }
 
@@ -281,7 +359,7 @@ bool NetworkServer::apkExists() const {
 
 QString NetworkServer::pairQrUri() const {
     QUrl url;
-    url.setScheme("omarlexy");
+    url.setScheme("omalexy");
     url.setHost("pair");
     QUrlQuery q;
     q.addQueryItem("ip", m_localIp);
@@ -313,6 +391,21 @@ QString NetworkServer::connectedDeviceModel() const {
 QString NetworkServer::connectedDeviceIp() const {
     return (m_activeClient && m_activeClient->socket)
         ? m_activeClient->socket->peerAddress().toString()
+        : QString();
+}
+
+bool NetworkServer::isWatchInputUnlocked() const {
+    return m_watchClient && m_pamAuth && !m_watchClient->authToken.isEmpty()
+        && m_pamAuth->validateToken(m_watchClient->authToken);
+}
+
+QString NetworkServer::watchDeviceName() const {
+    return m_watchClient ? m_watchClient->deviceName : QString();
+}
+
+QString NetworkServer::watchDeviceIp() const {
+    return (m_watchClient && m_watchClient->socket)
+        ? m_watchClient->socket->peerAddress().toString()
         : QString();
 }
 
@@ -353,6 +446,12 @@ void NetworkServer::disconnectPhone() {
     m_activeClient->socket->disconnectFromHost();
 }
 
+void NetworkServer::disconnectWatch() {
+    if (!m_watchClient || !m_watchClient->socket)
+        return;
+    m_watchClient->socket->disconnectFromHost();
+}
+
 void NetworkServer::unpairDevice(const QString &deviceId) {
     for (int i = 0; i < m_pairedDevices.size(); ++i) {
         if (m_pairedDevices[i].toMap().value("deviceId").toString() == deviceId) {
@@ -366,6 +465,8 @@ void NetworkServer::unpairDevice(const QString &deviceId) {
         m_pamAuth->revokeDevice(deviceId);
     if (m_activeClient && m_activeClient->deviceId == deviceId)
         disconnectPhone();
+    if (m_watchClient && m_watchClient->deviceId == deviceId)
+        disconnectWatch();
 }
 
 void NetworkServer::loadPairedDevices() {
@@ -436,10 +537,10 @@ void NetworkServer::onDiscoveryDatagram() {
         quint16 senderPort = 0;
         m_udpSocket.readDatagram(data.data(), data.size(), &sender, &senderPort);
 
-        if (data.trimmed().startsWith("OMARLEXY_DISCOVER")) {
+        if (data.trimmed().startsWith("OMALEXY_DISCOVER")) {
             m_localIp = detectBestLanIp();
             const QJsonObject reply{
-                {"type", "omarlexy.beacon"},
+                {"type", "omalexy.beacon"},
                 {"host", m_hostname},
                 {"ip", m_localIp},
                 {"tlsPort", static_cast<int>(tlsPort())},
@@ -501,6 +602,7 @@ void NetworkServer::onClientDisconnected(QSslSocket *socket) {
     if (client) {
         cleanupClientPtys(client);
         const bool wasActive = (m_activeClient == client);
+        const bool wasWatch = (m_watchClient == client);
         if (wasActive) {
             m_activeClient = nullptr;
             m_phoneBattery = -1;
@@ -510,20 +612,43 @@ void NetworkServer::onClientDisconnected(QSslSocket *socket) {
             m_callCaller.clear();
             m_callMuted = false;
             m_callStartedAtMs = 0;
+            m_phoneWatchingScreen = false;
+            updateWatchScreenStream();
             if (m_bridge) {
                 m_bridge->stopLiveScreen();
+                m_bridge->stopVirtualWebcam();
+                m_bridge->stopWifiPhoneMic();
+                m_bridge->stopLaptopAudioForward();
+                m_bridge->stopSidecar();
                 m_bridge->stopCallRing();
                 m_bridge->resumeMediaAfterCall();
             }
             if (m_callBridge)
                 m_callBridge->stopCallAudioBridge();
+            failAllPendingFsRpcs(QStringLiteral("Device disconnected"));
             writePhoneUnlockStateFile();
+        }
+        if (wasWatch) {
+            m_watchClient = nullptr;
+            m_watchBattery = -1;
+            m_watchCharging = false;
+            m_watchWifi.clear();
+            m_laptopWatchingScreen = false;
+            m_phoneWatchingScreen = false;
+            if (m_input)
+                m_input->releaseAllKeys();
         }
         const QString name = client->deviceName;
         delete client;
         if (wasActive) {
             emit connectionChanged();
             emit activityLogged(tr("%1 disconnected").arg(name.isEmpty() ? tr("Phone") : name), false);
+        }
+        if (wasWatch) {
+            emit watchConnectionChanged();
+            emit watchScreenStatusChanged(false, QString());
+            pushWatchStatusToPhone();
+            emit activityLogged(tr("Watch disconnected: %1").arg(name.isEmpty() ? tr("Watch") : name), false);
         }
     }
     socket->deleteLater();
@@ -561,6 +686,7 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         const QString deviceId = obj.value("deviceId").toString();
         const QString deviceName = obj.value("deviceName").toString("Android Device");
         const QString model = obj.value("model").toString("Android");
+        const QString role = obj.value("role").toString();
         const QString code = obj.value("code").toString();
         const QString token = obj.value("deviceToken").toString();
 
@@ -581,28 +707,56 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         if (codeOk)
             regeneratePairingCode();
 
-        if (m_activeClient && m_activeClient != client && m_activeClient->socket)
-            m_activeClient->socket->disconnectFromHost();
+        const bool isWatchRole = (role == QLatin1String("watch"));
+        if (isWatchRole) {
+            if (m_watchClient && m_watchClient != client && m_watchClient->socket)
+                m_watchClient->socket->disconnectFromHost();
+        } else {
+            if (m_activeClient && m_activeClient != client && m_activeClient->socket)
+                m_activeClient->socket->disconnectFromHost();
+        }
 
         client->paired = true;
+        client->isWatch = isWatchRole;
         client->biometricReady = obj.value("biometricEnrolled").toBool(false);
         client->deviceId = deviceId;
         client->deviceName = deviceName;
         client->deviceModel = model;
-        m_activeClient = client;
+        if (isWatchRole)
+            m_watchClient = client;
+        else
+            m_activeClient = client;
 
-        sendJson(client->socket, QJsonObject{
+        const QString savedAuth = obj.value("authToken").toString();
+        const bool restoredUnlock = m_pamAuth && !savedAuth.isEmpty() && m_pamAuth->validateToken(savedAuth);
+        if (restoredUnlock)
+            client->authToken = savedAuth;
+
+        QJsonObject pairResp{
             {"type", "pair.result"},
             {"ok", true},
+            {"role", isWatchRole ? QStringLiteral("watch") : QStringLiteral("phone")},
             {"deviceToken", issuedToken},
             {"host", m_hostname},
             {"user", m_pamAuth ? m_pamAuth->username() : qEnvironmentVariable("USER")},
             {"laptopLocked", m_bridge ? m_bridge->isScreenLocked() : false},
             {"btAddress", m_callBridge ? m_callBridge->bluetoothAdapterAddress() : QString()},
-        });
-        sendThemePalette(client->socket);
-        writePhoneUnlockStateFile();
-        emit connectionChanged();
+            {"unlocked", restoredUnlock},
+            {"watchConnected", m_watchClient != nullptr},
+        };
+        if (restoredUnlock)
+            pairResp.insert("authToken", savedAuth);
+        sendJson(client->socket, pairResp);
+        if (!isWatchRole) {
+            sendThemePalette(client->socket);
+            writePhoneUnlockStateFile();
+            emit connectionChanged();
+            if (m_watchClient)
+                pushWatchStatusToPhone();
+        } else {
+            emit watchConnectionChanged();
+            pushWatchStatusToPhone();
+        }
         emit activityLogged(tr("Connected to %1 (%2)").arg(deviceName, model), false);
         return;
     }
@@ -638,6 +792,8 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
                         {"laptopLocked", m_bridge ? m_bridge->isScreenLocked() : false},
                     });
                     sendThemePalette(c->socket);
+                    if (c->isWatch)
+                        emit watchConnectionChanged();
                     emit activityLogged(tr("Unlocked remote laptop access for %1").arg(c->deviceName), false);
                 } else {
                     sendJson(c->socket, QJsonObject{
@@ -686,6 +842,84 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         if (m_bridge)
             m_bridge->setClipboardText(text);
         emit phoneClipboardReceived(text);
+        return;
+    }
+
+    if (type == QLatin1String("clipboard.image")) {
+        const QByteArray pngBytes = QByteArray::fromBase64(obj.value("dataBase64").toString().toLatin1());
+        const QString hash = obj.value("hash").toString();
+        if (!pngBytes.isEmpty()) {
+            if (m_bridge)
+                m_bridge->setClipboardImage(pngBytes, hash);
+            emit phoneClipboardImageReceived(pngBytes, hash);
+        }
+        return;
+    }
+
+    if (type == QLatin1String("otp.push")) {
+        const QString code = obj.value("code").toString().trimmed();
+        const QString sender = obj.value("sender").toString().trimmed();
+        const QString appName = obj.value("app").toString().trimmed();
+        if (!code.isEmpty()) {
+            if (m_bridge)
+                m_bridge->showOtpNotification(code, sender, appName, true);
+            emit phoneOtpReceived(obj.toVariantMap());
+        }
+        return;
+    }
+
+    if (type == QLatin1String("dnd.sync")) {
+        const bool enabled = obj.value("enabled").toBool(false);
+        if (m_bridge)
+            m_bridge->setDesktopDnd(enabled);
+        emit phoneDndReceived(enabled);
+        return;
+    }
+
+    if (type == QLatin1String("audio.mic_frame")) {
+        const QByteArray pcm = QByteArray::fromBase64(obj.value("dataBase64").toString().toLatin1());
+        const int sampleRate = obj.value("sampleRate").toInt(48000);
+        const int channels = obj.value("channels").toInt(1);
+        if (!pcm.isEmpty()) {
+            if (m_bridge && m_bridge->wifiMicActive())
+                m_bridge->feedWifiPhoneMicPcm(pcm);
+            emit phoneMicFrameReceived(pcm, sampleRate, channels);
+        }
+        return;
+    }
+
+    if (type == QLatin1String("audio.mic_state")) {
+        const bool active = obj.value("active").toBool(false);
+        const QString err = obj.value("error").toString();
+        if (!active && m_bridge)
+            m_bridge->stopWifiPhoneMic();
+        emit phoneMicStateChanged(active, err);
+        return;
+    }
+
+    if (type == QLatin1String("handoff.url")) {
+        const QString url = obj.value("url").toString().trimmed();
+        const QString title = obj.value("title").toString().trimmed();
+        if (!url.isEmpty())
+            emit phoneHandoffReceived(url, title);
+        return;
+    }
+
+    if (type == QLatin1String("auth.challenge_resp")) {
+        const QString nonce = obj.value("nonce").toString();
+        const bool ok = obj.value("ok").toBool(false);
+        const QString purpose = obj.value("purpose").toString(m_pendingAuthPurpose);
+        const QString command = obj.value("command").toString(m_pendingAuthCommand);
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const bool validNonce = !m_pendingAuthNonce.isEmpty()
+            && nonce == m_pendingAuthNonce
+            && nowMs <= m_pendingAuthExpiresAtMs;
+        if (validNonce)
+            m_pendingAuthNonce.clear();
+        const bool verified = ok && validNonce;
+        const QString err = verified ? QString() : (validNonce ? obj.value("error").toString(QStringLiteral("Biometric denied"))
+                                                               : QStringLiteral("Challenge expired or invalid"));
+        emit phoneBiometricChallengeVerified(purpose, command, verified, err);
         return;
     }
 
@@ -819,10 +1053,37 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         return;
     }
 
+    if (type == QLatin1String("fs.stat_resp") || type == QLatin1String("fs.read_resp")
+        || type == QLatin1String("fs.write_resp") || type == QLatin1String("fs.op_resp")) {
+        completeFsRpcIfMatched(obj);
+        return;
+    }
+
     if (type == QLatin1String("fs.list_resp")) {
+        if (completeFsRpcIfMatched(obj))
+            return;
         const QString path = obj.value("path").toString();
         const QVariantList entries = obj.value("entries").toArray().toVariantList();
+        emit phoneFilesLockChanged(false, QString());
         emit phoneDirReceived(path, entries);
+        return;
+    }
+
+    if (type == QLatin1String("fs.locked")) {
+        QJsonObject lockedObj = obj;
+        lockedObj.insert(QStringLiteral("ok"), false);
+        lockedObj.insert(QStringLiteral("locked"), true);
+        if (completeFsRpcIfMatched(lockedObj))
+            return;
+        emit phoneFilesLockChanged(true, obj.value("error").toString());
+        return;
+    }
+
+    if (type == QLatin1String("fs.unlock_resp")) {
+        if (obj.value("ok").toBool())
+            emit phoneFilesLockChanged(false, QString());
+        else
+            emit phoneFilesLockChanged(true, obj.value("error").toString(tr("Incorrect phone file password")));
         return;
     }
 
@@ -844,10 +1105,29 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         return;
     }
 
+    if (type == QLatin1String("events.list_resp")) {
+        emit phoneEventsReceived(obj.value("events").toArray().toVariantList());
+        return;
+    }
+
     if (type == QLatin1String("camera.frame")) {
         const QByteArray jpeg = QByteArray::fromBase64(obj.value("jpegBase64").toString().toLatin1());
         if (!jpeg.isEmpty())
             emit phoneCameraFrameReceived(jpeg);
+        return;
+    }
+
+    if (type == QLatin1String("camera.locked")) {
+        emit phoneCameraLockChanged(true, obj.value("hasPassword").toBool(false), obj.value("error").toString());
+        return;
+    }
+
+    if (type == QLatin1String("camera.unlock_resp")) {
+        if (obj.value("ok").toBool())
+            emit phoneCameraLockChanged(false, false, QString());
+        else
+            emit phoneCameraLockChanged(true, obj.value("hasPassword").toBool(false),
+                                        obj.value("error").toString(tr("Webcam verification failed")));
         return;
     }
 
@@ -905,10 +1185,66 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         return;
     }
 
+    if (type == QLatin1String("watch.telemetry") && client->isWatch) {
+        m_watchBattery = obj.value("battery").toInt(m_watchBattery);
+        m_watchCharging = obj.value("charging").toBool(m_watchCharging);
+        if (obj.contains("wifi"))
+            m_watchWifi = obj.value("wifi").toString();
+        if (obj.contains("bridgeEnabled")) {
+            const bool nextBridge = obj.value("bridgeEnabled").toBool(true);
+            if (!nextBridge && m_watchBridgeEnabled && m_input)
+                m_input->releaseAllKeys();
+            m_watchBridgeEnabled = nextBridge;
+        }
+        emit watchTelemetryUpdated(obj.toVariantMap());
+        pushWatchStatusToPhone();
+        return;
+    }
+
+    if (type == QLatin1String("watch.screen_frame") && client->isWatch) {
+        const QString b64 = obj.value("jpegBase64").toString();
+        const QByteArray jpeg = QByteArray::fromBase64(b64.toLatin1());
+        if (!jpeg.isEmpty()) {
+            if (m_laptopWatchingScreen)
+                emit watchScreenFrameReceived(jpeg);
+            if (m_phoneWatchingScreen && m_activeClient && m_activeClient->socket) {
+                sendJson(m_activeClient->socket, QJsonObject{
+                    {"type", "watch.screen_frame"},
+                    {"jpegBase64", b64},
+                    {"width", obj.value("width").toInt(360)},
+                    {"height", obj.value("height").toInt(640)},
+                });
+            }
+        }
+        return;
+    }
+
+    if (type == QLatin1String("watch.screen_status") && client->isWatch) {
+        const bool active = obj.value("active").toBool(false);
+        const QString err = obj.value("error").toString();
+        emit watchScreenStatusChanged(active, err);
+        if (m_activeClient && m_activeClient->socket) {
+            sendJson(m_activeClient->socket, QJsonObject{
+                {"type", "watch.screen_status"},
+                {"active", active},
+                {"error", err},
+            });
+        }
+        return;
+    }
+
+    if (type == QLatin1String("watch.voice_prompt") && client->isWatch) {
+        const QByteArray wav = QByteArray::fromBase64(obj.value("wavBase64").toString().toLatin1());
+        const bool enrollOnly = obj.value("enrollOnly").toBool(false);
+        if (!wav.isEmpty())
+            emit watchVoicePromptReceived(wav, enrollOnly);
+        return;
+    }
+
     // Everything below is privileged laptop control and requires valid PAM session token.
     if (type.startsWith("pty.") || type.startsWith("input.") || type.startsWith("system.")
         || type.startsWith("screen.") || type.startsWith("omarchy.") || type.startsWith("media.")
-        || type.startsWith("midi.")) {
+        || type.startsWith("midi.") || type.startsWith("watch.")) {
         const QString token = obj.value("authToken").toString(client->authToken);
         if (!m_pamAuth || !m_pamAuth->validateToken(token)) {
             sendJson(client->socket, QJsonObject{
@@ -922,10 +1258,39 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
 }
 
 void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &type, const QJsonObject &obj) {
+    if (type == QLatin1String("herdr.sessions_req")) {
+        sendJson(client->socket, buildHerdrSessionsResponse(findHerdrExecutable()));
+        return;
+    }
+
     if (type == QLatin1String("pty.open")) {
         const QString sid = obj.value("sessionId").toString(QStringLiteral("default"));
         const int cols = obj.value("cols").toInt(80);
         const int rows = obj.value("rows").toInt(24);
+        const QString requestedMode = obj.value("mode").toString(QStringLiteral("shell"));
+        const QString requestedHerdrSession = obj.value("herdrSession").toString().trimmed();
+
+        const QString herdrExe = findHerdrExecutable();
+        const bool herdrAvailable = !herdrExe.isEmpty();
+        const bool useHerdr = herdrAvailable && (requestedMode == QLatin1String("herdr") || requestedMode == QLatin1String("auto"));
+
+        QString usedMode = QStringLiteral("shell");
+        QString usedHerdrSession;
+        QString program;
+        QStringList args;
+        if (useHerdr) {
+            usedMode = QStringLiteral("herdr");
+            if (isValidHerdrSessionName(requestedHerdrSession)) {
+                usedHerdrSession = requestedHerdrSession;
+            } else {
+                const QList<HerdrSessionInfo> sessions = queryHerdrSessions(herdrExe);
+                usedHerdrSession = sessions.isEmpty() ? QStringLiteral("default") : sessions.first().name;
+            }
+            program = herdrExe;
+            if (usedHerdrSession != QLatin1String("default"))
+                args << QStringLiteral("--session") << usedHerdrSession;
+        }
+
         if (auto *existing = client->ptys.take(sid)) {
             existing->stop();
             existing->deleteLater();
@@ -955,9 +1320,17 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
             });
         });
 
-        if (pty->start(cols, rows)) {
+        if (pty->start(cols, rows, QString(), program, args)) {
             client->ptys.insert(sid, pty);
-            sendJson(client->socket, QJsonObject{{"type", "pty.opened"}, {"sessionId", sid}});
+            sendJson(client->socket, QJsonObject{
+                {"type", "pty.opened"},
+                {"sessionId", sid},
+                {"mode", usedMode},
+                {"herdrSession", usedHerdrSession},
+                {"herdrAvailable", herdrAvailable},
+            });
+            if (herdrAvailable)
+                sendJson(client->socket, buildHerdrSessionsResponse(herdrExe));
             emit activityLogged(tr("Opened remote terminal session for %1").arg(client->deviceName), false);
         } else {
             pty->deleteLater();
@@ -1014,6 +1387,59 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         m_input->sendKey(obj.value("key").toString(), mods);
         return;
     }
+    if (type == QLatin1String("input.raw_key") && m_input) {
+        const uint32_t evdev = static_cast<uint32_t>(obj.value("evdev").toInt(0));
+        const bool pressed = obj.value("pressed").toBool(false);
+        m_input->sendRawKey(evdev, pressed);
+        return;
+    }
+
+    if (type == QLatin1String("watch.screen_stream")) {
+        m_phoneWatchingScreen = obj.value("active").toBool(false);
+        updateWatchScreenStream(obj.value("fps").toInt(10), obj.value("quality").toInt(55));
+        return;
+    }
+    if (type == QLatin1String("watch.tap")) {
+        sendWatchTap(obj.value("normX").toDouble(0.5), obj.value("normY").toDouble(0.5));
+        return;
+    }
+    if (type == QLatin1String("watch.swipe")) {
+        sendWatchSwipe(obj.value("startX").toDouble(0.5), obj.value("startY").toDouble(0.8),
+                       obj.value("endX").toDouble(0.5), obj.value("endY").toDouble(0.2),
+                       obj.value("durationMs").toInt(220));
+        return;
+    }
+    if (type == QLatin1String("watch.action")) {
+        sendWatchAction(obj.value("action").toString());
+        return;
+    }
+    if (type == QLatin1String("watch.text")) {
+        sendWatchText(obj.value("text").toString());
+        return;
+    }
+    if (type == QLatin1String("watch.bridge_set")) {
+        setWatchBridgeEnabled(obj.value("enabled").toBool(true));
+        return;
+    }
+    if (type == QLatin1String("watch.ring")) {
+        ringWatch(obj.value("active").toBool(true));
+        return;
+    }
+    if (type == QLatin1String("watch.status_req")) {
+        pushWatchStatusToPhone();
+        return;
+    }
+    if (type == QLatin1String("watch.voice_prompt")) {
+        const QByteArray wav = QByteArray::fromBase64(obj.value("wavBase64").toString().toLatin1());
+        const bool enrollOnly = obj.value("enrollOnly").toBool(false);
+        if (!wav.isEmpty())
+            emit watchVoicePromptReceived(wav, enrollOnly);
+        return;
+    }
+    if (type == QLatin1String("watch.voice_record")) {
+        sendWatchVoiceRecord(obj.value("active").toBool(true), obj.value("enrollOnly").toBool(false));
+        return;
+    }
 
     if (type == QLatin1String("midi.event")) {
         if (!m_midi || !m_midi->isAvailable())
@@ -1047,7 +1473,7 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
             sendJson(client->socket, QJsonObject{
                 {"type", "screen.status"},
                 {"active", false},
-                {"error", "Live screen streaming is disabled in Omarlexy desktop settings"},
+                {"error", "Live screen streaming is disabled in Omalexy desktop settings"},
             });
             return;
         }
@@ -1319,6 +1745,25 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
                 {"error", err},
             });
         });
+    } else if (type == QLatin1String("system.sidecar")) {
+        const bool active = obj.value("active").toBool(false);
+        if (active) {
+            const int w = obj.value("width").toInt(1600);
+            const int h = obj.value("height").toInt(1000);
+            const double sc = obj.value("scale").toDouble(1.0);
+            const bool ok = m_bridge->startSidecar(w, h, sc);
+            sendJson(client->socket, QJsonObject{
+                {"type", "system.sidecar_resp"},
+                {"active", ok},
+                {"monitor", ok ? m_bridge->sidecarMonitor() : QString()},
+            });
+        } else {
+            m_bridge->stopSidecar();
+            sendJson(client->socket, QJsonObject{
+                {"type", "system.sidecar_resp"},
+                {"active", false},
+            });
+        }
     } else if (type == QLatin1String("system.commands_req")) {
         QJsonArray arr;
         for (const QVariant &v : m_bridge->customCommands())
@@ -1335,8 +1780,43 @@ void NetworkServer::sendClipboard(const QString &text) {
     sendJsonToActive(QJsonObject{{"type", "clipboard.push"}, {"text", text}});
 }
 
+void NetworkServer::sendClipboardImage(const QByteArray &pngBytes, const QString &hashHex) {
+    if (pngBytes.isEmpty())
+        return;
+    sendJsonToActive(QJsonObject{
+        {"type", "clipboard.image"},
+        {"mime", QStringLiteral("image/png")},
+        {"hash", hashHex},
+        {"dataBase64", QString::fromLatin1(pngBytes.toBase64())},
+    });
+}
+
+void NetworkServer::sendDndState(bool enabled) {
+    sendJsonToActive(QJsonObject{{"type", "dnd.sync"}, {"enabled", enabled}});
+}
+
+void NetworkServer::toggleWifiMic(bool active) {
+    sendJsonToActive(QJsonObject{
+        {"type", "audio.mic_control"},
+        {"active", active},
+        {"sampleRate", 48000},
+        {"channels", 1},
+    });
+}
+
 void NetworkServer::sendUrl(const QString &url) {
     sendJsonToActive(QJsonObject{{"type", "share.url"}, {"url", url}});
+}
+
+void NetworkServer::sendLaptopHandoff(const QString &url, const QString &title) {
+    const QString cleanUrl = url.trimmed();
+    if (!cleanUrl.startsWith(QLatin1String("http://")) && !cleanUrl.startsWith(QLatin1String("https://")))
+        return;
+    sendJsonToActive(QJsonObject{
+        {"type", "handoff.laptop_tab"},
+        {"url", cleanUrl},
+        {"title", title.trimmed().left(160)},
+    });
 }
 
 void NetworkServer::ringPhone(bool start) {
@@ -1419,6 +1899,92 @@ void NetworkServer::requestPhoneDir(const QString &path) {
     sendJsonToActive(QJsonObject{{"type", "fs.list"}, {"path", path}});
 }
 
+QJsonObject NetworkServer::requestFsRpc(const QJsonObject &req, int timeoutMs) {
+    const QString reqId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QJsonObject packet = req;
+    packet.insert(QStringLiteral("reqId"), reqId);
+
+    auto waiter = std::make_shared<PendingFsRpc>();
+    {
+        QMutexLocker lock(&m_fsRpcMutex);
+        m_pendingFsRpcs.insert(reqId, waiter);
+    }
+
+    auto dispatch = [this, reqId, packet]() {
+        if (!m_activeClient || !m_activeClient->socket || !m_activeClient->paired) {
+            QMutexLocker lock(&m_fsRpcMutex);
+            auto w = m_pendingFsRpcs.take(reqId);
+            if (w) {
+                QMutexLocker wl(&w->mutex);
+                w->response = QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Device disconnected")}};
+                w->done = true;
+                w->cond.wakeAll();
+            }
+            return;
+        }
+        sendJson(m_activeClient->socket, packet);
+    };
+
+    if (QThread::currentThread() == thread()) {
+        dispatch();
+    } else {
+        QMetaObject::invokeMethod(this, dispatch, Qt::QueuedConnection);
+    }
+
+    QMutexLocker wlock(&waiter->mutex);
+    if (!waiter->done)
+        waiter->cond.wait(&waiter->mutex, static_cast<unsigned long>(qMax(500, timeoutMs)));
+    if (!waiter->done) {
+        QMutexLocker lock(&m_fsRpcMutex);
+        m_pendingFsRpcs.remove(reqId);
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Request timeout")}};
+    }
+    return waiter->response;
+}
+
+bool NetworkServer::completeFsRpcIfMatched(const QJsonObject &obj) {
+    const QString reqId = obj.value(QStringLiteral("reqId")).toString();
+    if (reqId.isEmpty())
+        return false;
+    std::shared_ptr<PendingFsRpc> waiter;
+    {
+        QMutexLocker lock(&m_fsRpcMutex);
+        waiter = m_pendingFsRpcs.take(reqId);
+    }
+    if (!waiter)
+        return false;
+    QMutexLocker wlock(&waiter->mutex);
+    waiter->response = obj;
+    waiter->done = true;
+    waiter->cond.wakeAll();
+    return true;
+}
+
+void NetworkServer::failAllPendingFsRpcs(const QString &error) {
+    QList<std::shared_ptr<PendingFsRpc>> waiters;
+    {
+        QMutexLocker lock(&m_fsRpcMutex);
+        waiters = m_pendingFsRpcs.values();
+        m_pendingFsRpcs.clear();
+    }
+    for (const auto &w : waiters) {
+        if (!w)
+            continue;
+        QMutexLocker wlock(&w->mutex);
+        w->response = QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), error}};
+        w->done = true;
+        w->cond.wakeAll();
+    }
+}
+
+void NetworkServer::unlockPhoneFiles(const QString &password, const QString &path) {
+    sendJsonToActive(QJsonObject{{"type", "fs.unlock"}, {"password", password}, {"path", path}});
+}
+
+void NetworkServer::lockPhoneFiles() {
+    sendJsonToActive(QJsonObject{{"type", "fs.lock"}});
+}
+
 void NetworkServer::downloadPhoneFile(const QString &remotePath) {
     sendJsonToActive(QJsonObject{{"type", "fs.download"}, {"path", remotePath}});
 }
@@ -1443,8 +2009,20 @@ void NetworkServer::sendSms(const QString &address, const QString &body) {
     sendJsonToActive(QJsonObject{{"type", "sms.send"}, {"address", address}, {"body", body}});
 }
 
+void NetworkServer::requestEvents() {
+    sendJsonToActive(QJsonObject{{"type", "events.list"}});
+}
+
 void NetworkServer::togglePhoneCameraStream(bool start, const QString &facing) {
     sendJsonToActive(QJsonObject{{"type", "camera.stream"}, {"active", start}, {"facing", facing}});
+}
+
+void NetworkServer::unlockPhoneCamera(const QString &password, const QString &facing) {
+    sendJsonToActive(QJsonObject{{"type", "camera.unlock"}, {"password", password}, {"facing", facing}});
+}
+
+void NetworkServer::lockPhoneCamera() {
+    sendJsonToActive(QJsonObject{{"type", "camera.lock"}});
 }
 
 void NetworkServer::sendCallAction(const QString &action) {
@@ -1583,12 +2161,19 @@ void NetworkServer::sendBluetoothPairHint(const QString &adapterAddress, const Q
     });
 }
 
-bool NetworkServer::requestPhoneBiometricUnlock() {
+bool NetworkServer::requestPhoneBiometricUnlock(const QString &purpose, const QString &command) {
     if (!m_activeClient || !m_activeClient->socket || !m_activeClient->paired)
         return false;
+    m_pendingAuthNonce = generateDeviceToken().left(32);
+    m_pendingAuthPurpose = purpose.isEmpty() ? QStringLiteral("unlock") : purpose;
+    m_pendingAuthCommand = command;
+    m_pendingAuthExpiresAtMs = QDateTime::currentMSecsSinceEpoch() + 90000;
     sendJson(m_activeClient->socket, QJsonObject{
         {"type", "auth.biometric_prompt"},
         {"host", m_hostname},
+        {"nonce", m_pendingAuthNonce},
+        {"purpose", m_pendingAuthPurpose},
+        {"command", m_pendingAuthCommand},
     });
     m_activeClient->socket->flush();
     return true;
@@ -1597,7 +2182,7 @@ bool NetworkServer::requestPhoneBiometricUnlock() {
 void NetworkServer::writePhoneUnlockStateFile() {
     if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
         return;
-    const QString dirPath = QDir::homePath() + QStringLiteral("/.local/state/omarlexy");
+    const QString dirPath = QDir::homePath() + QStringLiteral("/.local/state/omalexy");
     QDir().mkpath(dirPath);
     const bool connected = m_activeClient != nullptr && m_activeClient->paired;
     const bool ready = connected && m_activeClient->biometricReady;
@@ -1676,7 +2261,7 @@ void NetworkServer::streamApkResponse(QTcpSocket *sock, bool headOnly, const QSt
     auto file = std::make_shared<QFile>(m_config.apkPath);
     if (!file->open(QIODevice::ReadOnly)) {
         writeHttpResponse(sock, "404 Not Found", "text/plain; charset=utf-8",
-                          "Omarlexy.apk has not been built yet.");
+                          "Omalexy.apk has not been built yet.");
         return;
     }
 
@@ -1715,7 +2300,7 @@ void NetworkServer::streamApkResponse(QTcpSocket *sock, bool headOnly, const QSt
     hdr += partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n";
     hdr += "Content-Type: application/vnd.android.package-archive\r\n";
     hdr += "Accept-Ranges: bytes\r\n";
-    hdr += "Content-Disposition: attachment; filename=\"Omarlexy.apk\"\r\n";
+    hdr += "Content-Disposition: attachment; filename=\"Omalexy.apk\"\r\n";
     hdr += "Content-Length: " + QByteArray::number(length) + "\r\n";
     if (partial) {
         hdr += "Content-Range: bytes " + QByteArray::number(start) + "-"
@@ -1811,7 +2396,7 @@ void NetworkServer::processHttpSocketData(HttpRequestState *state) {
 
         const QUrl parsedUrl(state->rawTarget);
         if (state->method == QLatin1String("POST") && parsedUrl.path() == QLatin1String("/api/upload")) {
-            const QString token = state->headers.value("x-omarlexy-token");
+            const QString token = state->headers.value("x-omalexy-token");
             if (!isWebTokenValid(token)) {
                 state->handled = true;
                 writeHttpResponse(state->socket, "401 Unauthorized", "application/json",
@@ -1880,18 +2465,18 @@ void NetworkServer::dispatchHttpRequest(HttpRequestState *state, const QByteArra
     if (method == QLatin1String("OPTIONS")) {
         writeHttpResponse(sock, "204 No Content", "text/plain", {},
                           "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n"
-                          "Access-Control-Allow-Headers: Content-Type, X-Omarlexy-Token\r\n");
+                          "Access-Control-Allow-Headers: Content-Type, X-Omalexy-Token\r\n");
         return;
     }
 
-    if (path == QLatin1String("/omarlexy.apk")) {
+    if (path == QLatin1String("/omalexy.apk")) {
         streamApkResponse(sock, method == QLatin1String("HEAD"), state->headers.value("range"));
         return;
     }
 
     if (path == QLatin1String("/api/info")) {
         const QJsonObject info{
-            {"name", "Omarlexy"},
+            {"name", "Omalexy"},
             {"host", m_hostname},
             {"ip", m_localIp},
             {"tlsPort", static_cast<int>(tlsPort())},
@@ -1927,7 +2512,7 @@ void NetworkServer::dispatchHttpRequest(HttpRequestState *state, const QByteArra
         return;
     }
 
-    const QString webTok = state->headers.value("x-omarlexy-token");
+    const QString webTok = state->headers.value("x-omalexy-token");
     if (path.startsWith("/api/")) {
         if (!isWebTokenValid(webTok)) {
             writeHttpResponse(sock, "401 Unauthorized", "application/json",
@@ -1983,14 +2568,14 @@ void NetworkServer::dispatchHttpRequest(HttpRequestState *state, const QByteArra
     }
 
     const QString apkBtn = apkExists()
-        ? QStringLiteral("<a class='btn primary' href='/omarlexy.apk' download='Omarlexy.apk'>Download Android APK</a>")
+        ? QStringLiteral("<a class='btn primary' href='/omalexy.apk' download='Omalexy.apk'>Download Android APK</a>")
         : QStringLiteral("<p class='muted'>Android APK is not built yet on laptop.</p>");
 
     const QByteArray html = QStringLiteral(R"HTML(<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Omarlexy · %1</title>
+<title>Omalexy · %1</title>
 <style>
 :root{--bg:#0d0e14;--card:#171923;--line:#2b2f42;--fg:#f4f4f6;--muted:#a1a7b8;--acc:#ffd60a;--accfg:#111}
 *{box-sizing:border-box}
@@ -2010,7 +2595,7 @@ code{background:#10121a;padding:2px 6px;border-radius:6px;font-size:12px}
 <body><div class="wrap">
   <div class="card">
     <div class="row" style="justify-content:space-between">
-      <h1>Omarlexy · %1</h1>
+      <h1>Omalexy · %1</h1>
       <span class="pill">%2:%3</span>
     </div>
     <p class="muted">Cross-platform bridge for Android, iOS, macOS, Windows &amp; Linux.</p>
@@ -2019,7 +2604,7 @@ code{background:#10121a;padding:2px 6px;border-radius:6px;font-size:12px}
 
   <div class="card" id="pairCard">
     <h2>Web Companion (iPhone / Desktop / Any Browser)</h2>
-    <p class="muted">Enter the 6-digit code shown on the Omarlexy laptop window to share files, clipboard, links, and media controls.</p>
+    <p class="muted">Enter the 6-digit code shown on the Omalexy laptop window to share files, clipboard, links, and media controls.</p>
     <input id="codeIn" inputmode="numeric" maxlength="6" placeholder="6-digit pairing code">
     <button class="btn primary" onclick="pair()">Connect Web Companion</button>
     <p class="muted" id="pairMsg" style="margin-top:8px"></p>
@@ -2038,7 +2623,7 @@ code{background:#10121a;padding:2px 6px;border-radius:6px;font-size:12px}
     </div>
     <h2>Send Files to Laptop</h2>
     <input type="file" id="filePick" multiple>
-    <button class="btn primary" onclick="uploadFiles()">Upload to Downloads/Omarlexy</button>
+    <button class="btn primary" onclick="uploadFiles()">Upload to Downloads/Omalexy</button>
     <p class="muted" id="uploadMsg" style="margin-top:8px"></p>
     <h2>Media Quick Controls</h2>
     <div class="row">
@@ -2050,9 +2635,9 @@ code{background:#10121a;padding:2px 6px;border-radius:6px;font-size:12px}
   </div>
 </div>
 <script>
-let token = localStorage.getItem('omarlexy_web_token') || '';
+let token = localStorage.getItem('omalexy_web_token') || '';
 async function api(p, opts={}) {
-  opts.headers = Object.assign({'X-Omarlexy-Token': token}, opts.headers||{});
+  opts.headers = Object.assign({'X-Omalexy-Token': token}, opts.headers||{});
   const r = await fetch(p, opts);
   return {ok: r.ok, status: r.status, data: await r.json().catch(()=>({}))};
 }
@@ -2066,7 +2651,7 @@ async function pair(){
     body: JSON.stringify({code, deviceName: navigator.platform || 'Web Browser'})});
   const d = await r.json().catch(()=>({}));
   if(r.ok && d.ok){
-    token = d.token; localStorage.setItem('omarlexy_web_token', token);
+    token = d.token; localStorage.setItem('omalexy_web_token', token);
     showTools(true); refreshState();
   } else {
     document.getElementById('pairMsg').textContent = d.error || 'Pairing failed';
@@ -2075,7 +2660,7 @@ async function pair(){
 async function refreshState(){
   if(!token) return;
   const r = await api('/api/state');
-  if(!r.ok){ localStorage.removeItem('omarlexy_web_token'); token=''; showTools(false); return; }
+  if(!r.ok){ localStorage.removeItem('omalexy_web_token'); token=''; showTools(false); return; }
   showTools(true);
   if(r.data.clipboard) document.getElementById('clipBox').value = r.data.clipboard;
   const m = r.data.media || {};
@@ -2101,7 +2686,7 @@ async function uploadFiles(){
   for(const f of files){
     msg.textContent = 'Uploading ' + f.name + '...';
     const r = await fetch('/api/upload?name=' + encodeURIComponent(f.name), {
-      method:'POST', headers:{'X-Omarlexy-Token': token}, body: f
+      method:'POST', headers:{'X-Omalexy-Token': token}, body: f
     });
     const d = await r.json().catch(()=>({}));
     msg.textContent = d.ok ? ('Saved ' + d.savedAs) : (d.error || 'Upload failed');
@@ -2113,4 +2698,157 @@ if(token) refreshState();
         .toUtf8();
 
     writeHttpResponse(sock, "200 OK", "text/html; charset=utf-8", html);
+}
+
+void NetworkServer::unlockWatchInputWithPassword(const QString &password) {
+    if (!m_watchClient || !m_watchClient->socket || !m_pamAuth)
+        return;
+    QPointer<QSslSocket> sockGuard(m_watchClient->socket);
+    m_pamAuth->verifyAndCreateSession(
+        m_watchClient->deviceId, m_watchClient->deviceName, password,
+        [this, sockGuard](bool ok, const QString &authToken, const QString &error) {
+            if (!sockGuard)
+                return;
+            ClientState *c = m_clients.value(sockGuard.data());
+            if (!c || c != m_watchClient)
+                return;
+            if (ok) {
+                c->authToken = authToken;
+                sendJson(c->socket, QJsonObject{
+                    {"type", "auth.result"},
+                    {"ok", true},
+                    {"authToken", authToken},
+                    {"user", m_pamAuth->username()},
+                });
+                emit watchConnectionChanged();
+                emit activityLogged(tr("Authorized watch input bridge for %1").arg(c->deviceName), false);
+            } else {
+                emit activityLogged(tr("Failed laptop password for watch %1: %2").arg(c->deviceName, error), true);
+            }
+        });
+}
+
+void NetworkServer::updateWatchScreenStream(int fps, int quality) {
+    if (!m_watchClient || !m_watchClient->socket)
+        return;
+    const bool needStream = m_laptopWatchingScreen || m_phoneWatchingScreen;
+    sendJson(m_watchClient->socket, QJsonObject{
+        {"type", "watch.screen_stream"},
+        {"active", needStream},
+        {"fps", qBound(1, fps, 20)},
+        {"quality", qBound(25, quality, 85)},
+    });
+}
+
+void NetworkServer::setLaptopWatchScreenStream(bool active, int fps, int quality) {
+    m_laptopWatchingScreen = active;
+    updateWatchScreenStream(fps, quality);
+}
+
+void NetworkServer::sendWatchTap(double normX, double normY) {
+    if (!m_watchClient || !m_watchClient->socket)
+        return;
+    sendJson(m_watchClient->socket, QJsonObject{
+        {"type", "watch.tap"},
+        {"normX", qBound(0.0, normX, 1.0)},
+        {"normY", qBound(0.0, normY, 1.0)},
+    });
+}
+
+void NetworkServer::sendWatchSwipe(double startX, double startY, double endX, double endY, int durationMs) {
+    if (!m_watchClient || !m_watchClient->socket)
+        return;
+    sendJson(m_watchClient->socket, QJsonObject{
+        {"type", "watch.swipe"},
+        {"startX", qBound(0.0, startX, 1.0)},
+        {"startY", qBound(0.0, startY, 1.0)},
+        {"endX", qBound(0.0, endX, 1.0)},
+        {"endY", qBound(0.0, endY, 1.0)},
+        {"durationMs", qBound(60, durationMs, 1500)},
+    });
+}
+
+void NetworkServer::sendWatchAction(const QString &action) {
+    if (!m_watchClient || !m_watchClient->socket || action.isEmpty())
+        return;
+    sendJson(m_watchClient->socket, QJsonObject{
+        {"type", "watch.action"},
+        {"action", action},
+    });
+}
+
+void NetworkServer::sendWatchText(const QString &text) {
+    if (!m_watchClient || !m_watchClient->socket || text.isEmpty())
+        return;
+    sendJson(m_watchClient->socket, QJsonObject{
+        {"type", "watch.text"},
+        {"text", text},
+    });
+}
+
+void NetworkServer::setWatchBridgeEnabled(bool enabled) {
+    m_watchBridgeEnabled = enabled;
+    if (!enabled && m_input)
+        m_input->releaseAllKeys();
+    if (m_watchClient && m_watchClient->socket) {
+        sendJson(m_watchClient->socket, QJsonObject{
+            {"type", "watch.bridge_set"},
+            {"enabled", enabled},
+        });
+    }
+    pushWatchStatusToPhone();
+    emit watchConnectionChanged();
+}
+
+void NetworkServer::ringWatch(bool active) {
+    if (!m_watchClient || !m_watchClient->socket)
+        return;
+    sendJson(m_watchClient->socket, QJsonObject{
+        {"type", "watch.ring"},
+        {"active", active},
+    });
+}
+
+void NetworkServer::sendWatchSpeak(const QString &text) {
+    if (!m_watchClient || !m_watchClient->socket || text.trimmed().isEmpty())
+        return;
+    sendJson(m_watchClient->socket, QJsonObject{
+        {"type", "watch.speak"},
+        {"text", text.trimmed()},
+    });
+}
+
+void NetworkServer::sendWatchSpeakAudio(const QByteArray &wavBytes, const QString &text) {
+    if (!m_watchClient || !m_watchClient->socket || wavBytes.isEmpty())
+        return;
+    sendJson(m_watchClient->socket, QJsonObject{
+        {"type", "watch.speak_audio"},
+        {"wavBase64", QString::fromLatin1(wavBytes.toBase64())},
+        {"text", text.trimmed()},
+    });
+}
+
+void NetworkServer::sendWatchVoiceRecord(bool active, bool enrollOnly) {
+    if (!m_watchClient || !m_watchClient->socket)
+        return;
+    sendJson(m_watchClient->socket, QJsonObject{
+        {"type", "watch.voice_record"},
+        {"active", active},
+        {"enrollOnly", enrollOnly},
+    });
+}
+
+void NetworkServer::pushWatchStatusToPhone() {
+    if (!m_activeClient || !m_activeClient->socket)
+        return;
+    sendJson(m_activeClient->socket, QJsonObject{
+        {"type", "watch.status"},
+        {"connected", m_watchClient != nullptr},
+        {"name", watchDeviceName()},
+        {"battery", m_watchBattery},
+        {"charging", m_watchCharging},
+        {"wifi", m_watchWifi},
+        {"bridgeEnabled", m_watchBridgeEnabled},
+        {"screenStreaming", watchScreenStreaming()},
+    });
 }

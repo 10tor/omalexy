@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Fast CLI for Omalexy AI/voice live control of the user's Brave/Chromium tabs."""
+
+import json
+import os
+import socket
+import sys
+
+SOCK_PATH = "/tmp/omalexy-browser-bridge.sock"
+
+
+def rpc(payload):
+    if not os.path.exists(SOCK_PATH):
+        print(json.dumps({"ok": False, "error": "Brave extension bridge not connected (reload/restart Brave to activate ~/.local/share/omalexy/browser-extension)"}))
+        sys.exit(1)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(14.0)
+        s.connect(SOCK_PATH)
+        s.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+        chunks = []
+        while True:
+            data = s.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\n" in data:
+                break
+    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    print(raw)
+    try:
+        res = json.loads(raw)
+        if not res.get("ok"):
+            sys.exit(1)
+    except Exception:
+        sys.exit(1)
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: omalexy-browser <tabs|open URL|dom|type HINT TEXT [--submit]|click HINT|wait-click HINT [ms]|play QUERY [URL_MATCH]>")
+        sys.exit(0)
+
+    url_match = ""
+    filtered = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--url-match" and i + 1 < len(args):
+            url_match = args[i + 1]
+            i += 2
+        else:
+            filtered.append(args[i])
+            i += 1
+    args = filtered
+    cmd = args[0]
+
+    if cmd == "tabs":
+        rpc({"cmd": "list_tabs"})
+    elif cmd == "open" and len(args) >= 2:
+        new_tab = "--new-tab" in args
+        url = [a for a in args[1:] if a != "--new-tab"][0]
+        rpc({"cmd": "open_url", "url": url, "newTab": new_tab, "wait": True})
+    elif cmd == "dom":
+        rpc({"cmd": "get_dom", "urlMatch": url_match})
+    elif cmd == "type" and len(args) >= 3:
+        submit = "--no-submit" not in args
+        clean = [a for a in args[1:] if a not in ("--submit", "--no-submit")]
+        selector = clean[0]
+        text = " ".join(clean[1:])
+        rpc({"cmd": "type", "selector": selector, "text": text, "submit": submit, "urlMatch": url_match})
+    elif cmd in ("click", "wait-click") and len(args) >= 2:
+        timeout = int(args[2]) if (cmd == "wait-click" and len(args) >= 3 and args[2].isdigit()) else 6000
+        rpc({"cmd": "wait_click" if cmd == "wait-click" else "click", "selector": args[1], "timeoutMs": timeout, "urlMatch": url_match})
+    elif cmd == "play" and len(args) >= 2:
+        query = " ".join(args[1:])
+        rpc({"cmd": "search_and_play", "query": query, "urlMatch": url_match})
+    else:
+        print(json.dumps({"ok": False, "error": "invalid arguments"}))
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

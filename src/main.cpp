@@ -1,7 +1,10 @@
-// omarlexy — wireless multi-device & Omarchy companion bridge.
+// omalexy — wireless multi-device & Omarchy companion bridge.
 
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeySequence>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -15,6 +18,8 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <cstdio>
+
 #include "backend.h"
 #include "theme.h"
 #include "translator.h"
@@ -22,13 +27,15 @@
 namespace {
 
 QString instanceServerName() {
-    return QStringLiteral("omarlexy-instance");
+    return QStringLiteral("omalexy-instance");
 }
 
 } // namespace
 
 int main(int argc, char *argv[]) {
     bool daemonMode = false;
+    bool printReply = false;
+    int ipcTimeoutMs = 1500;
     QString ipcAction;
     for (int i = 1; i < argc; ++i) {
         if (qstrcmp(argv[i], "--daemon") == 0)
@@ -55,15 +62,53 @@ int main(int argc, char *argv[]) {
             ipcAction = QStringLiteral("dial_call:") + QString::fromUtf8(argv[++i]);
         else if (qstrncmp(argv[i], "--dial-call=", 12) == 0)
             ipcAction = QStringLiteral("dial_call:") + QString::fromUtf8(argv[i] + 12);
-        else if (qstrcmp(argv[i], "--open-gui") == 0)
+        else if (qstrcmp(argv[i], "--status-json") == 0) {
+            ipcAction = QStringLiteral("status_json");
+            printReply = true;
+        } else if (qstrcmp(argv[i], "--mount-phone") == 0)
+            ipcAction = QStringLiteral("mount_phone");
+        else if (qstrcmp(argv[i], "--unmount-phone") == 0)
+            ipcAction = QStringLiteral("unmount_phone");
+        else if (qstrcmp(argv[i], "--open-phone-files") == 0)
+            ipcAction = QStringLiteral("open_phone_files");
+        else if (qstrcmp(argv[i], "--toggle-wifi-mic") == 0)
+            ipcAction = QStringLiteral("toggle_wifi_mic");
+        else if (qstrcmp(argv[i], "--toggle-webcam") == 0)
+            ipcAction = QStringLiteral("toggle_webcam");
+        else if (qstrcmp(argv[i], "--toggle-sidecar") == 0)
+            ipcAction = QStringLiteral("toggle_sidecar");
+        else if (qstrcmp(argv[i], "--toggle-dnd") == 0)
+            ipcAction = QStringLiteral("toggle_dnd");
+        else if (qstrcmp(argv[i], "--mirror-phone") == 0)
+            ipcAction = QStringLiteral("mirror_phone");
+        else if (qstrcmp(argv[i], "--open-handoff") == 0)
+            ipcAction = QStringLiteral("open_handoff");
+        else if (qstrcmp(argv[i], "--send-file") == 0 && i + 1 < argc)
+            ipcAction = QStringLiteral("send_file:") + QString::fromUtf8(argv[++i]);
+        else if (qstrcmp(argv[i], "--send-url") == 0 && i + 1 < argc)
+            ipcAction = QStringLiteral("send_url:") + QString::fromUtf8(argv[++i]);
+        else if (qstrcmp(argv[i], "--handoff-tab") == 0 && i + 1 < argc) {
+            const QString url = QString::fromUtf8(argv[++i]);
+            const QString title = (i + 1 < argc && argv[i + 1][0] != '-') ? QString::fromUtf8(argv[++i]) : QString();
+            const QByteArray json = QJsonDocument(QJsonObject{{"url", url}, {"title", title}})
+                                        .toJson(QJsonDocument::Compact);
+            ipcAction = QStringLiteral("handoff_tab:") + QString::fromUtf8(json);
+        } else if (qstrcmp(argv[i], "--approve-auth") == 0) {
+            const QString label = (i + 1 < argc && argv[i + 1][0] != '-') ? QString::fromUtf8(argv[++i]) : QStringLiteral("sudo");
+            ipcAction = QStringLiteral("approve_auth:") + label;
+            printReply = true;
+            ipcTimeoutMs = 32000;
+        } else if (qstrcmp(argv[i], "--open-gui") == 0)
             ipcAction = QStringLiteral("yield_or_raise");
+        else if (argv[i][0] != '-' && QFileInfo::exists(QString::fromUtf8(argv[i])))
+            ipcAction = QStringLiteral("send_file:") + QFileInfo(QString::fromUtf8(argv[i])).absoluteFilePath();
     }
 
     QGuiApplication app(argc, argv);
-    app.setApplicationName("omarlexy");
+    app.setApplicationName("omalexy");
     app.setApplicationVersion("0.1.0");
-    app.setDesktopFileName("omarlexy");
-    app.setWindowIcon(QIcon::fromTheme("omarlexy", QIcon(":/omarlexy.svg")));
+    app.setDesktopFileName("omalexy");
+    app.setWindowIcon(QIcon::fromTheme("omalexy", QIcon(":/omalexy.svg")));
 
     if (!ipcAction.isEmpty() && ipcAction != QLatin1String("yield_or_raise")) {
         QLocalSocket reqSock;
@@ -71,9 +116,17 @@ int main(int argc, char *argv[]) {
         if (reqSock.waitForConnected(400)) {
             reqSock.write(ipcAction.toUtf8() + '\n');
             reqSock.flush();
-            reqSock.waitForReadyRead(600);
+            if (reqSock.waitForReadyRead(ipcTimeoutMs)) {
+                const QByteArray reply = reqSock.readAll().trimmed();
+                if (printReply && !reply.isEmpty())
+                    std::fwrite(reply.constData(), 1, static_cast<size_t>(reply.size()), stdout), std::fputc('\n', stdout);
+                reqSock.disconnectFromServer();
+                if (ipcAction.startsWith(QLatin1String("approve_auth:")))
+                    return reply == "approved" ? 0 : 1;
+                return 0;
+            }
             reqSock.disconnectFromServer();
-            return 0;
+            return 1;
         }
         return 1;
     }
@@ -103,14 +156,14 @@ int main(int argc, char *argv[]) {
             probe.disconnectFromServer();
             if (const QString systemctl = QStandardPaths::findExecutable("systemctl"); !systemctl.isEmpty()) {
                 QProcess stopProc;
-                stopProc.start(systemctl, {"--user", "stop", "omarlexy.service"});
+                stopProc.start(systemctl, {"--user", "stop", "omalexy.service"});
                 stopProc.waitForFinished(1500);
             }
             QThread::msleep(120);
         } else if (!daemonMode) {
             if (const QString systemctl = QStandardPaths::findExecutable("systemctl"); !systemctl.isEmpty()) {
                 QProcess stopProc;
-                stopProc.start(systemctl, {"--user", "stop", "omarlexy.service"});
+                stopProc.start(systemctl, {"--user", "stop", "omalexy.service"});
                 stopProc.waitForFinished(1000);
             }
         }
@@ -142,69 +195,137 @@ int main(int argc, char *argv[]) {
 
     QLocalServer instanceServer;
     QQuickWindow *mainWindow = nullptr;
+    QList<QLocalSocket *> ipcSubscribers;
+
+    auto pushSnapshotToSubscribers = [&]() {
+        if (ipcSubscribers.isEmpty())
+            return;
+        const QByteArray line = QJsonDocument(QJsonObject::fromVariantMap(backend.continuitySnapshot()))
+                                    .toJson(QJsonDocument::Compact) + '\n';
+        for (QLocalSocket *sub : std::as_const(ipcSubscribers)) {
+            if (sub && sub->state() == QLocalSocket::ConnectedState) {
+                sub->write(line);
+                sub->flush();
+            }
+        }
+    };
+    QObject::connect(&backend, &Backend::continuityChanged, &app, pushSnapshotToSubscribers);
+    QObject::connect(&backend, &Backend::callChanged, &app, pushSnapshotToSubscribers);
+    QObject::connect(&backend, &Backend::telemetryChanged, &app, pushSnapshotToSubscribers);
 
     if (!lookMode) {
         QLocalServer::removeServer(instanceServerName());
         if (instanceServer.listen(instanceServerName())) {
             QObject::connect(&instanceServer, &QLocalServer::newConnection, &app, [&]() {
                 while (QLocalSocket *conn = instanceServer.nextPendingConnection()) {
-                    QObject::connect(conn, &QLocalSocket::readyRead, &app, [conn, daemonMode, &mainWindow, &backend, &app]() {
+                    QObject::connect(conn, &QLocalSocket::readyRead, &app, [conn, daemonMode, &mainWindow, &backend, &app, &ipcSubscribers]() {
                         const QByteArray cmd = conn->readAll().trimmed();
-                        if (cmd == "request_phone_unlock") {
-                            const bool ok = backend.server()->requestPhoneBiometricUnlock();
-                            conn->write(ok ? "sent\n" : "none\n");
+                        auto replyAndClose = [conn](const QByteArray &resp) {
+                            conn->write(resp);
                             conn->flush();
                             conn->disconnectFromServer();
+                        };
+                        if (cmd == "subscribe") {
+                            if (!ipcSubscribers.contains(conn))
+                                ipcSubscribers.append(conn);
+                            const QByteArray line = QJsonDocument(QJsonObject::fromVariantMap(backend.continuitySnapshot()))
+                                                        .toJson(QJsonDocument::Compact) + '\n';
+                            conn->write(line);
+                            conn->flush();
+                        } else if (cmd == "status_json") {
+                            replyAndClose(QJsonDocument(QJsonObject::fromVariantMap(backend.continuitySnapshot()))
+                                              .toJson(QJsonDocument::Compact) + '\n');
+                        } else if (cmd == "request_phone_unlock") {
+                            const bool ok = backend.server()->requestPhoneBiometricUnlock();
+                            replyAndClose(ok ? "sent\n" : "none\n");
+                        } else if (cmd.startsWith("approve_auth:")) {
+                            const QString label = QString::fromUtf8(cmd.mid(13));
+                            if (!backend.server()->requestPhoneBiometricUnlock(QStringLiteral("sudo"), label)) {
+                                replyAndClose("denied\n");
+                                return;
+                            }
+                            auto connGuard = QPointer<QLocalSocket>(conn);
+                            auto *metaConn = new QMetaObject::Connection();
+                            *metaConn = QObject::connect(
+                                backend.server(), &NetworkServer::phoneBiometricChallengeVerified, &app,
+                                [connGuard, metaConn](const QString &purpose, const QString &, bool ok, const QString &) {
+                                    if (purpose != QLatin1String("sudo"))
+                                        return;
+                                    QObject::disconnect(*metaConn);
+                                    delete metaConn;
+                                    if (connGuard) {
+                                        connGuard->write(ok ? "approved\n" : "denied\n");
+                                        connGuard->flush();
+                                        connGuard->disconnectFromServer();
+                                    }
+                                });
                         } else if (cmd == "ring_phone") {
                             backend.ringPhone(true);
-                            conn->write("ok\n");
-                            conn->flush();
-                            conn->disconnectFromServer();
+                            replyAndClose("ok\n");
                         } else if (cmd == "send_clipboard") {
                             backend.sendClipboardNow();
-                            conn->write("ok\n");
-                            conn->flush();
-                            conn->disconnectFromServer();
+                            replyAndClose("ok\n");
+                        } else if (cmd == "mount_phone") {
+                            backend.mountPhoneFiles();
+                            replyAndClose(backend.phoneMounted() ? "ok\n" : "err\n");
+                        } else if (cmd == "unmount_phone") {
+                            backend.unmountPhoneFiles();
+                            replyAndClose("ok\n");
+                        } else if (cmd == "open_phone_files") {
+                            backend.openPhoneInFiles();
+                            replyAndClose("ok\n");
+                        } else if (cmd == "toggle_wifi_mic") {
+                            backend.toggleWifiMic();
+                            replyAndClose("ok\n");
+                        } else if (cmd == "toggle_webcam") {
+                            backend.toggleVirtualWebcam(QString());
+                            replyAndClose("ok\n");
+                        } else if (cmd == "toggle_sidecar") {
+                            backend.toggleSidecar();
+                            replyAndClose("ok\n");
+                        } else if (cmd == "toggle_dnd") {
+                            backend.toggleDndSync();
+                            replyAndClose("ok\n");
+                        } else if (cmd == "mirror_phone") {
+                            backend.startMirror(false, true);
+                            replyAndClose("ok\n");
+                        } else if (cmd == "open_handoff") {
+                            backend.openHandoffUrl();
+                            replyAndClose("ok\n");
+                        } else if (cmd.startsWith("send_file:")) {
+                            backend.sendFilePaths({QString::fromUtf8(cmd.mid(10))});
+                            replyAndClose("ok\n");
+                        } else if (cmd.startsWith("send_url:")) {
+                            backend.sendUrlToPhone(QString::fromUtf8(cmd.mid(9)));
+                            replyAndClose("ok\n");
+                        } else if (cmd.startsWith("handoff_tab:")) {
+                            const QJsonObject ho = QJsonDocument::fromJson(cmd.mid(12)).object();
+                            backend.sendLaptopTabHandoff(ho.value("url").toString(), ho.value("title").toString());
+                            replyAndClose("ok\n");
                         } else if (cmd == "answer_call") {
                             backend.respondToCall(QStringLiteral("answer"));
-                            conn->write("ok\n");
-                            conn->flush();
-                            conn->disconnectFromServer();
+                            replyAndClose("ok\n");
                         } else if (cmd == "decline_call") {
                             backend.respondToCall(QStringLiteral("decline"));
-                            conn->write("ok\n");
-                            conn->flush();
-                            conn->disconnectFromServer();
+                            replyAndClose("ok\n");
                         } else if (cmd == "end_call") {
                             backend.respondToCall(QStringLiteral("end"));
-                            conn->write("ok\n");
-                            conn->flush();
-                            conn->disconnectFromServer();
+                            replyAndClose("ok\n");
                         } else if (cmd == "toggle_call_mute") {
                             backend.respondToCall(QStringLiteral("mute"));
-                            conn->write("ok\n");
-                            conn->flush();
-                            conn->disconnectFromServer();
+                            replyAndClose("ok\n");
                         } else if (cmd == "call_to_phone") {
                             backend.respondToCall(QStringLiteral("to_phone"));
-                            conn->write("ok\n");
-                            conn->flush();
-                            conn->disconnectFromServer();
+                            replyAndClose("ok\n");
                         } else if (cmd == "call_to_laptop") {
                             backend.respondToCall(QStringLiteral("to_laptop"));
-                            conn->write("ok\n");
-                            conn->flush();
-                            conn->disconnectFromServer();
+                            replyAndClose("ok\n");
                         } else if (cmd.startsWith("dial_call:")) {
                             backend.dialNumber(QString::fromUtf8(cmd.mid(10)));
-                            conn->write("ok\n");
-                            conn->flush();
-                            conn->disconnectFromServer();
+                            replyAndClose("ok\n");
                         } else if (cmd == "yield_or_raise") {
                             if (daemonMode) {
-                                conn->write("yielding\n");
-                                conn->flush();
-                                conn->disconnectFromServer();
+                                replyAndClose("yielding\n");
                                 backend.server()->stop();
                                 app.quit();
                             } else {
@@ -213,13 +334,14 @@ int main(int argc, char *argv[]) {
                                     mainWindow->raise();
                                     mainWindow->requestActivate();
                                 }
-                                conn->write("raised\n");
-                                conn->flush();
-                                conn->disconnectFromServer();
+                                replyAndClose("raised\n");
                             }
                         }
                     });
-                    QObject::connect(conn, &QLocalSocket::disconnected, conn, &QObject::deleteLater);
+                    QObject::connect(conn, &QLocalSocket::disconnected, conn, [conn, &ipcSubscribers]() {
+                        ipcSubscribers.removeAll(conn);
+                        conn->deleteLater();
+                    });
                 }
             });
         }
@@ -229,6 +351,7 @@ int main(int argc, char *argv[]) {
     if (!daemonMode) {
         engine.addImageProvider("qr", backend.createQrProvider());
         engine.addImageProvider("camera", backend.createCameraProvider());
+        engine.addImageProvider("watchscreen", backend.createWatchScreenProvider());
         QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
@@ -248,7 +371,7 @@ int main(int argc, char *argv[]) {
                 backend.server()->stop();
                 if (backend.backgroundServiceEnabled()) {
                     if (const QString systemctl = QStandardPaths::findExecutable("systemctl"); !systemctl.isEmpty())
-                        QProcess::startDetached(systemctl, {"--user", "start", "omarlexy.service"});
+                        QProcess::startDetached(systemctl, {"--user", "start", "omalexy.service"});
                 }
             });
         }

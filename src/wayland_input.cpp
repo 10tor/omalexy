@@ -5,13 +5,18 @@
 #include <QStandardPaths>
 #include <cstring>
 #include <linux/input-event-codes.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
 
 namespace {
 
 extern const struct wl_interface zwlr_virtual_pointer_v1_interface;
+extern const struct wl_interface zwp_virtual_keyboard_v1_interface;
 
 const struct wl_interface *kManagerCreateTypes[] = {nullptr, &zwlr_virtual_pointer_v1_interface};
+const struct wl_interface *kKbdManagerCreateTypes[] = {&wl_seat_interface, &zwp_virtual_keyboard_v1_interface};
 const struct wl_interface *kEmptyTypes[] = {nullptr, nullptr, nullptr, nullptr, nullptr};
 
 const struct wl_message kManagerRequests[] = {
@@ -37,6 +42,25 @@ const struct wl_message kPointerRequests[] = {
 
 const struct wl_interface zwlr_virtual_pointer_v1_interface = {
     "zwlr_virtual_pointer_v1", 2, 9, kPointerRequests, 0, nullptr,
+};
+
+const struct wl_message kKbdManagerRequests[] = {
+    {"create_virtual_keyboard", "on", kKbdManagerCreateTypes},
+};
+
+const struct wl_interface zwp_virtual_keyboard_manager_v1_interface = {
+    "zwp_virtual_keyboard_manager_v1", 1, 1, kKbdManagerRequests, 0, nullptr,
+};
+
+const struct wl_message kKeyboardRequests[] = {
+    {"keymap", "uhu", kEmptyTypes},
+    {"key", "uuu", kEmptyTypes},
+    {"modifiers", "uuuu", kEmptyTypes},
+    {"destroy", "1", kEmptyTypes},
+};
+
+const struct wl_interface zwp_virtual_keyboard_v1_interface = {
+    "zwp_virtual_keyboard_v1", 1, 4, kKeyboardRequests, 0, nullptr,
 };
 
 const struct wl_registry_listener kRegistryListener = {
@@ -130,6 +154,17 @@ QString mapWtypeKey(const QString &keyName) {
 WaylandInput::WaylandInput(QObject *parent) : QObject(parent) {}
 
 WaylandInput::~WaylandInput() {
+    releaseAllKeys();
+    if (m_keyboard)
+        wl_proxy_destroy(m_keyboard);
+    if (m_kbdManager)
+        wl_proxy_destroy(m_kbdManager);
+    if (m_xkbState)
+        xkb_state_unref(m_xkbState);
+    if (m_xkbKeymap)
+        xkb_keymap_unref(m_xkbKeymap);
+    if (m_xkbContext)
+        xkb_context_unref(m_xkbContext);
     if (m_pointer)
         wl_proxy_destroy(m_pointer);
     if (m_manager)
@@ -152,13 +187,16 @@ void WaylandInput::registryGlobal(void *data, struct wl_registry *registry,
         const uint32_t ver = qMin<uint32_t>(version, 2);
         self->m_manager = static_cast<struct wl_proxy *>(
             wl_registry_bind(registry, name, &zwlr_virtual_pointer_manager_v1_interface, ver));
+    } else if (std::strcmp(interface, "zwp_virtual_keyboard_manager_v1") == 0 && !self->m_kbdManager) {
+        self->m_kbdManager = static_cast<struct wl_proxy *>(
+            wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1));
     }
 }
 
 void WaylandInput::registryGlobalRemove(void *, struct wl_registry *, uint32_t) {}
 
 bool WaylandInput::ensureConnected() {
-    if (m_pointer)
+    if (m_pointer && m_keyboard)
         return true;
     if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
         return false;
@@ -179,16 +217,67 @@ bool WaylandInput::ensureConnected() {
         wl_display_roundtrip(m_display);
     }
 
-    if (!m_manager)
-        return false;
-
-    if (!m_pointer) {
+    if (m_manager && !m_pointer) {
         m_pointer = wl_proxy_marshal_flags(
             m_manager, 0, &zwlr_virtual_pointer_v1_interface,
             wl_proxy_get_version(m_manager), 0, m_seat, nullptr);
         wl_display_flush(m_display);
     }
+    ensureVirtualKeyboard();
     return m_pointer != nullptr;
+}
+
+bool WaylandInput::ensureVirtualKeyboard() {
+    if (m_keyboard && m_xkbState)
+        return true;
+    if (!m_display || !m_kbdManager || !m_seat)
+        return false;
+
+    if (!m_xkbContext)
+        m_xkbContext = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (m_xkbContext && !m_xkbKeymap)
+        m_xkbKeymap = xkb_keymap_new_from_names(m_xkbContext, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (m_xkbKeymap && !m_xkbState)
+        m_xkbState = xkb_state_new(m_xkbKeymap);
+    if (!m_xkbKeymap || !m_xkbState)
+        return false;
+
+    char *keymapStr = xkb_keymap_get_as_string(m_xkbKeymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+    if (!keymapStr)
+        return false;
+    const size_t len = std::strlen(keymapStr) + 1;
+    const int fd = memfd_create("omalexy-keymap", MFD_CLOEXEC);
+    if (fd < 0) {
+        std::free(keymapStr);
+        return false;
+    }
+    size_t written = 0;
+    while (written < len) {
+        const ssize_t n = ::write(fd, keymapStr + written, len - written);
+        if (n <= 0) {
+            ::close(fd);
+            std::free(keymapStr);
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    std::free(keymapStr);
+    ::lseek(fd, 0, SEEK_SET);
+
+    m_keyboard = wl_proxy_marshal_flags(
+        m_kbdManager, 0, &zwp_virtual_keyboard_v1_interface,
+        wl_proxy_get_version(m_kbdManager), 0, m_seat, nullptr);
+    if (!m_keyboard) {
+        ::close(fd);
+        return false;
+    }
+
+    // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 = 1
+    wl_proxy_marshal_flags(m_keyboard, 0, nullptr, wl_proxy_get_version(m_keyboard), 0,
+                           1U, fd, static_cast<uint32_t>(len));
+    ::close(fd);
+    wl_display_flush(m_display);
+    return true;
 }
 
 uint32_t WaylandInput::timestampMs() const {
@@ -301,4 +390,38 @@ void WaylandInput::sendKey(const QString &keyName, const QStringList &modifiers)
             args << "-m" << "logo";
     }
     QProcess::startDetached(wtype, args);
+}
+
+void WaylandInput::sendRawKey(uint32_t evdevKeycode, bool pressed) {
+    if (evdevKeycode == 0 || evdevKeycode > 767)
+        return;
+    ensureConnected();
+    if (!ensureVirtualKeyboard())
+        return;
+
+    if (pressed)
+        m_pressedKeys.insert(evdevKeycode);
+    else
+        m_pressedKeys.remove(evdevKeycode);
+
+    const uint32_t ver = wl_proxy_get_version(m_keyboard);
+    wl_proxy_marshal_flags(m_keyboard, 1, nullptr, ver, 0,
+                           timestampMs(), evdevKeycode, pressed ? 1U : 0U);
+
+    xkb_state_update_key(m_xkbState, evdevKeycode + 8, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+    const uint32_t depressed = xkb_state_serialize_mods(m_xkbState, XKB_STATE_MODS_DEPRESSED);
+    const uint32_t latched = xkb_state_serialize_mods(m_xkbState, XKB_STATE_MODS_LATCHED);
+    const uint32_t locked = xkb_state_serialize_mods(m_xkbState, XKB_STATE_MODS_LOCKED);
+    const uint32_t group = xkb_state_serialize_layout(m_xkbState, XKB_STATE_LAYOUT_EFFECTIVE);
+    wl_proxy_marshal_flags(m_keyboard, 2, nullptr, ver, 0,
+                           depressed, latched, locked, group);
+    wl_display_flush(m_display);
+}
+
+void WaylandInput::releaseAllKeys() {
+    if (m_pressedKeys.isEmpty() || !m_keyboard || !m_xkbState)
+        return;
+    const QList<uint32_t> held = m_pressedKeys.values();
+    for (uint32_t code : held)
+        sendRawKey(code, false);
 }

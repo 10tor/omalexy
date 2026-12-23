@@ -52,7 +52,7 @@ bool generateSelfSigned(QByteArray *certPem, QByteArray *keyPem) {
     if (!name)
         return false;
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                               reinterpret_cast<const unsigned char *>("Omarlexy"), -1, -1, 0);
+                               reinterpret_cast<const unsigned char *>("Omalexy"), -1, -1, 0);
     X509_set_subject_name(x509.get(), name);
     X509_set_issuer_name(x509.get(), name);
     X509_NAME_free(name);

@@ -4,17 +4,23 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QSaveFile>
 #include <QStandardPaths>
+#include <QUrl>
 #include <QWindow>
 
 namespace {
 
 Backend::Options defaultOptions() {
     Backend::Options opts;
-    opts.configDir = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + "/omarlexy";
-    opts.downloadDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/Omarlexy";
+    opts.configDir = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + "/omalexy";
+    opts.downloadDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/Omalexy";
     return opts;
 }
 
@@ -42,10 +48,10 @@ Backend::~Backend() = default;
 QString Backend::defaultApkPath() {
     const QString appDir = QCoreApplication::applicationDirPath();
     const QStringList candidates = {
-        appDir + "/Omarlexy.apk",
-        appDir + "/../share/omarlexy/Omarlexy.apk",
-        QDir::homePath() + "/Work/omarlexy/android/app/build/outputs/apk/debug/app-debug.apk",
-        QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/omarlexy/Omarlexy.apk",
+        appDir + "/Omalexy.apk",
+        appDir + "/../share/omalexy/Omalexy.apk",
+        QDir::homePath() + "/Work/omalexy/android/app/build/outputs/apk/debug/app-debug.apk",
+        QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/omalexy/Omalexy.apk",
     };
     for (const QString &p : candidates) {
         if (QFileInfo::exists(p))
@@ -67,6 +73,8 @@ void Backend::init(const Options &opts) {
     m_input = std::make_unique<WaylandInput>(this);
     m_midi = std::make_unique<MidiBridge>(this);
     m_callBridge = std::make_unique<CallBridge>(this);
+    m_voiceAgent = std::make_unique<VoiceAgent>(opts.configDir, this);
+    connect(m_voiceAgent.get(), &VoiceAgent::voiceprintChanged, this, &Backend::voiceChanged);
 
     NetworkServer::Config netCfg;
     netCfg.configDir = opts.configDir;
@@ -76,6 +84,22 @@ void Backend::init(const Options &opts) {
     netCfg.tlsPort = opts.tlsPort;
     netCfg.httpPort = opts.httpPort;
     m_server = std::make_unique<NetworkServer>(netCfg, m_pamAuth.get(), m_bridge.get(), m_input.get(), m_midi.get(), m_callBridge.get(), this);
+    m_startServerEnabled = opts.startServer;
+    m_phoneFuse = std::make_unique<PhoneFuse>(
+        [this](const QJsonObject &req, int timeoutMs) {
+            return m_server->requestFsRpc(req, timeoutMs);
+        },
+        this);
+    connect(m_phoneFuse.get(), &PhoneFuse::mountStateChanged, this, [this](bool) {
+        emit phoneMountChanged();
+        emit continuityChanged();
+    });
+    connect(m_phoneFuse.get(), &PhoneFuse::accessLocked, this, [this]() {
+        m_phoneFilesLocked = true;
+        m_phoneFileUnlockError = tr("Phone file password required");
+        emit phoneFilesChanged();
+    });
+    connect(m_phoneFuse.get(), &PhoneFuse::statusMessage, this, &Backend::pushLog);
 
     connect(m_picker, &FilePicker::filesPicked, this, &Backend::sendFilePaths);
     connect(m_picker, &FilePicker::failed, this, [this](const QString &msg) {
@@ -85,13 +109,32 @@ void Backend::init(const Options &opts) {
     connect(m_bridge.get(), &DesktopBridge::clipboardChangedByUser, this, [this](const QString &text) {
         m_latestClipboard = text;
         emit latestClipboardChanged();
+        emit continuityChanged();
         if (m_clipboardSyncEnabled && m_server->isPhoneConnected())
             m_server->sendClipboard(text);
+    });
+    connect(m_bridge.get(), &DesktopBridge::clipboardImageChangedByUser, this, [this](const QByteArray &png, const QString &hash) {
+        if (m_clipboardSyncEnabled && m_server->isPhoneConnected())
+            m_server->sendClipboardImage(png, hash);
+    });
+    connect(m_bridge.get(), &DesktopBridge::desktopDndChanged, this, [this](bool enabled) {
+        if (m_server->isPhoneConnected())
+            m_server->sendDndState(enabled);
+        emit continuityChanged();
+    });
+    connect(m_bridge.get(), &DesktopBridge::wifiMicChanged, this, [this]() {
+        emit wifiMicChanged();
+        emit continuityChanged();
+    });
+    connect(m_bridge.get(), &DesktopBridge::sidecarChanged, this, [this]() {
+        emit sidecarChanged();
+        emit continuityChanged();
     });
     connect(m_bridge.get(), &DesktopBridge::toolsChanged, this, &Backend::toolsChanged);
     connect(m_bridge.get(), &DesktopBridge::adbChanged, this, &Backend::adbChanged);
     connect(m_bridge.get(), &DesktopBridge::scrcpyRunningChanged, this, &Backend::scrcpyRunningChanged);
     connect(m_bridge.get(), &DesktopBridge::liveScreenChanged, this, &Backend::liveScreenChanged);
+    connect(m_bridge.get(), &DesktopBridge::webcamChanged, this, &Backend::webcamChanged);
     connect(m_bridge.get(), &DesktopBridge::customCommandsChanged, this, &Backend::customCommandsChanged);
     connect(m_bridge.get(), &DesktopBridge::mediaChanged, this, &Backend::mediaChanged);
     connect(m_bridge.get(), &DesktopBridge::statusMessage, this, &Backend::pushLog);
@@ -108,10 +151,34 @@ void Backend::init(const Options &opts) {
             m_phoneCharging = false;
             m_phoneWifi.clear();
             m_phoneCameraStreaming = false;
+            m_phoneCameraLocked = false;
+            m_phoneCameraHasPassword = false;
+            m_phoneCameraUnlockError.clear();
+            m_phoneFilesLocked = false;
+            m_phoneFileUnlockError.clear();
+            m_phoneEvents.clear();
+            m_latestOtpCode.clear();
+            m_latestOtpSender.clear();
+            m_handoffUrl.clear();
+            m_handoffTitle.clear();
+            m_bridge->stopVirtualWebcam();
+            m_bridge->stopWifiPhoneMic();
+            m_bridge->stopLaptopAudioForward();
+            m_bridge->stopSidecar();
+            if (m_phoneFuse && m_phoneFuse->isMounted())
+                m_phoneFuse->unmount();
             emit telemetryChanged();
+            emit phoneFilesChanged();
+            emit eventsChanged();
             emit cameraChanged();
+        } else if (m_autoMountPhoneFiles && m_startServerEnabled
+                   && qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")
+                   && PhoneFuse::isSupported() && m_phoneFuse && !m_phoneFuse->isMounted()) {
+            QString err;
+            m_phoneFuse->mount(PhoneFuse::defaultMountPoint(), m_server->connectedDeviceName(), true, &err);
         }
         emit connectionChanged();
+        emit continuityChanged();
     });
     connect(m_server.get(), &NetworkServer::pairingChanged, this, [this]() {
         refreshQrPayloads();
@@ -132,7 +199,32 @@ void Backend::init(const Options &opts) {
     connect(m_server.get(), &NetworkServer::phoneClipboardReceived, this, [this](const QString &text) {
         m_latestClipboard = text;
         emit latestClipboardChanged();
+        emit continuityChanged();
         pushLog(tr("Clipboard updated from connected device"), false);
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneClipboardImageReceived, this, [this](const QByteArray &, const QString &) {
+        pushLog(tr("Image copied from connected device"), false);
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneOtpReceived, this, [this](const QVariantMap &otp) {
+        m_latestOtpCode = otp.value(QStringLiteral("code")).toString();
+        m_latestOtpSender = otp.value(QStringLiteral("sender")).toString();
+        emit continuityChanged();
+        pushLog(tr("OTP %1 copied from %2").arg(m_latestOtpCode, m_latestOtpSender.isEmpty() ? tr("Phone") : m_latestOtpSender), false);
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneMicStateChanged, this, [this](bool active, const QString &err) {
+        if (!active && !err.isEmpty())
+            pushLog(err, true);
+        emit wifiMicChanged();
+        emit continuityChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneHandoffReceived, this, [this](const QString &url, const QString &title) {
+        m_handoffUrl = url;
+        m_handoffTitle = title;
+        emit continuityChanged();
     });
 
     connect(m_server.get(), &NetworkServer::phoneNotificationReceived, this, [this](const QVariantMap &n) {
@@ -163,7 +255,22 @@ void Backend::init(const Options &opts) {
     connect(m_server.get(), &NetworkServer::phoneDirReceived, this, [this](const QString &path, const QVariantList &entries) {
         m_phonePath = path;
         m_phoneEntries = entries;
+        m_phoneFilesLocked = false;
+        m_phoneFileUnlockError.clear();
         emit phoneFilesChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneFilesLockChanged, this, [this](bool locked, const QString &error) {
+        m_phoneFilesLocked = locked;
+        m_phoneFileUnlockError = error;
+        if (locked)
+            m_phoneEntries.clear();
+        emit phoneFilesChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneEventsReceived, this, [this](const QVariantList &events) {
+        m_phoneEvents = events;
+        emit eventsChanged();
     });
 
     connect(m_server.get(), &NetworkServer::phoneSmsThreadsReceived, this, [this](const QVariantList &threads) {
@@ -220,10 +327,160 @@ void Backend::init(const Options &opts) {
     });
 
     connect(m_server.get(), &NetworkServer::phoneCameraFrameReceived, this, [this](const QByteArray &jpeg) {
+        if (m_phoneCameraLocked) {
+            m_phoneCameraLocked = false;
+            m_phoneCameraUnlockError.clear();
+        }
         if (m_cameraProvider)
             m_cameraProvider->setFrame(jpeg);
+        if (m_bridge->webcamActive())
+            m_bridge->feedVirtualWebcamFrame(jpeg);
         ++m_cameraFrameCounter;
         emit cameraChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneCameraLockChanged, this, [this](bool locked, bool hasPassword, const QString &error) {
+        m_phoneCameraLocked = locked;
+        m_phoneCameraHasPassword = hasPassword;
+        m_phoneCameraUnlockError = error;
+        if (locked)
+            m_phoneCameraStreaming = false;
+        else
+            m_phoneCameraStreaming = true;
+        emit cameraChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::watchConnectionChanged, this, [this]() {
+        if (!m_server->isWatchConnected()) {
+            m_watchBattery = -1;
+            m_watchCharging = false;
+            m_watchWifi.clear();
+            m_watchBtKeyboard.clear();
+            m_watchBtMouse.clear();
+            m_watchLastKey.clear();
+            m_watchScreenStreaming = false;
+            m_watchScreenError.clear();
+            emit watchScreenChanged();
+        } else if (m_voiceAgent && qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")) {
+            m_voiceAgent->warmUp();
+        }
+        emit watchChanged();
+        emit continuityChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::watchTelemetryUpdated, this, [this](const QVariantMap &t) {
+        if (t.contains("battery"))
+            m_watchBattery = t.value("battery").toInt();
+        if (t.contains("charging"))
+            m_watchCharging = t.value("charging").toBool();
+        if (t.contains("wifi"))
+            m_watchWifi = t.value("wifi").toString();
+        if (t.contains("btKeyboard"))
+            m_watchBtKeyboard = t.value("btKeyboard").toString();
+        if (t.contains("btMouse"))
+            m_watchBtMouse = t.value("btMouse").toString();
+        if (t.contains("lastKey"))
+            m_watchLastKey = t.value("lastKey").toString();
+        emit watchChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::watchScreenFrameReceived, this, [this](const QByteArray &jpeg) {
+        if (m_watchScreenProvider)
+            m_watchScreenProvider->setFrame(jpeg);
+        m_watchScreenStreaming = true;
+        m_watchScreenError.clear();
+        ++m_watchScreenCounter;
+        emit watchScreenChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::watchScreenStatusChanged, this, [this](bool active, const QString &error) {
+        m_watchScreenStreaming = active;
+        m_watchScreenError = error;
+        emit watchScreenChanged();
+    });
+
+    connect(m_server.get(), &NetworkServer::watchVoicePromptReceived, this,
+            [this](const QByteArray &wavBytes, bool enrollOnly) {
+        if (!m_voiceAgent)
+            return;
+        const quint64 seq = ++m_voiceSeq;
+        if (enrollOnly) {
+            QString err;
+            if (m_voiceAgent->enrollSample(wavBytes, &err)) {
+                const int cnt = m_voiceAgent->enrolledSamples();
+                pushLog(tr("Enrolled watch voice sample #%1").arg(cnt), false);
+                speakOnWatch(tr("Voice sample %1 saved").arg(cnt));
+            } else {
+                pushLog(tr("Voice enrollment failed: %1").arg(err), true);
+                speakOnWatch(tr("Could not hear speech, try again"));
+            }
+            return;
+        }
+
+        const VoiceAgent::VoiceCheck chk = m_voiceAgent->verifyVoice(wavBytes);
+        m_voiceLastScore = chk.score;
+        emit voiceChanged();
+        if (chk.enrolled && m_voiceAgent->voiceMatchEnabled() && !chk.matched) {
+            pushLog(tr("Rejected watch voice (similarity %1 < %2)")
+                        .arg(QString::number(chk.score, 'f', 2), QString::number(chk.threshold, 'f', 2)),
+                    true);
+            speakOnWatch(tr("Voice not recognized"));
+            return;
+        }
+
+        m_voiceBusy = true;
+        emit voiceChanged();
+        m_voiceAgent->transcribeWav(wavBytes, [this, seq](bool ok, const QString &text, const QString &err) {
+            if (seq != m_voiceSeq)
+                return;
+            if (!ok || text.isEmpty()) {
+                m_voiceBusy = false;
+                emit voiceChanged();
+                pushLog(tr("Watch voice transcription failed: %1").arg(err), true);
+                speakOnWatch(tr("Sorry, I could not understand that"));
+                return;
+            }
+            m_voiceLastTranscript = text;
+            emit voiceChanged();
+            pushLog(tr("Watch voice request: %1").arg(text), false);
+
+            if (VoiceAgent::isSensitivePrompt(text)) {
+                m_voicePendingApproval = text;
+                m_voiceBusy = false;
+                emit voiceChanged();
+                if (m_server->isPhoneConnected() &&
+                    m_server->requestPhoneBiometricUnlock(QStringLiteral("voice_agent"), text)) {
+                    speakOnWatch(tr("Sensitive request. Approve with your phone fingerprint."));
+                } else {
+                    speakOnWatch(tr("Sensitive request waiting for laptop approval."));
+                }
+                return;
+            }
+            if (tryFastVoiceIntent(text)) {
+                m_voiceBusy = false;
+                emit voiceChanged();
+                return;
+            }
+            executeVoiceAgyPrompt(text);
+        });
+    });
+
+    connect(m_server.get(), &NetworkServer::phoneBiometricChallengeVerified, this,
+            [this](const QString &purpose, const QString &, bool ok, const QString &err) {
+        if (purpose != QLatin1String("voice_agent") || m_voicePendingApproval.isEmpty())
+            return;
+        const QString prompt = m_voicePendingApproval;
+        m_voicePendingApproval.clear();
+        if (ok) {
+            pushLog(tr("Phone fingerprint approved watch task: %1").arg(prompt), false);
+            m_voiceBusy = true;
+            emit voiceChanged();
+            executeVoiceAgyPrompt(prompt);
+        } else {
+            emit voiceChanged();
+            pushLog(tr("Watch task biometric denied: %1").arg(err), true);
+            speakOnWatch(tr("Sensitive request denied"));
+        }
     });
 
     connect(m_server.get(), &NetworkServer::fileTransferProgress, this, [this](const QString &label, double pct) {
@@ -234,6 +491,21 @@ void Backend::init(const Options &opts) {
 
     connect(m_server.get(), &NetworkServer::activityLogged, this, &Backend::pushLog);
 
+    auto writeContinuityFile = [this]() {
+        if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+            return;
+        const QString dirPath = QDir::homePath() + QStringLiteral("/.local/state/omalexy");
+        QDir().mkpath(dirPath);
+        QSaveFile f(dirPath + QStringLiteral("/continuity.json"));
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(QJsonDocument(QJsonObject::fromVariantMap(continuitySnapshot())).toJson(QJsonDocument::Compact));
+            f.commit();
+        }
+    };
+    connect(this, &Backend::continuityChanged, this, writeContinuityFile);
+    connect(this, &Backend::callChanged, this, writeContinuityFile);
+    connect(this, &Backend::telemetryChanged, this, writeContinuityFile);
+
     if (opts.startServer) {
         QString err;
         if (!m_server->start(&err)) {
@@ -243,6 +515,7 @@ void Backend::init(const Options &opts) {
         }
     }
     refreshQrPayloads();
+    writeContinuityFile();
 }
 
 void Backend::setThemePalette(const QVariantMap &palette) {
@@ -279,6 +552,11 @@ QrProvider *Backend::createQrProvider() {
 CameraProvider *Backend::createCameraProvider() {
     m_cameraProvider = new CameraProvider();
     return m_cameraProvider;
+}
+
+CameraProvider *Backend::createWatchScreenProvider() {
+    m_watchScreenProvider = new CameraProvider();
+    return m_watchScreenProvider;
 }
 
 void Backend::refreshQrPayloads() {
@@ -427,6 +705,127 @@ void Backend::downloadPhoneFile(const QString &remotePath) {
     m_server->downloadPhoneFile(remotePath);
 }
 
+void Backend::mountPhoneFiles() {
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect a device to mount phone storage"), true);
+        return;
+    }
+    if (!PhoneFuse::isSupported()) {
+        pushLog(tr("FUSE3 is unavailable on this system"), true);
+        return;
+    }
+    QString err;
+    if (!m_phoneFuse->mount(PhoneFuse::defaultMountPoint(), m_server->connectedDeviceName(), true, &err))
+        pushLog(err.isEmpty() ? tr("Failed to mount phone storage") : err, true);
+}
+
+void Backend::unmountPhoneFiles() {
+    if (m_phoneFuse)
+        m_phoneFuse->unmount();
+}
+
+void Backend::openPhoneInFiles() {
+    if (!m_phoneFuse || !m_phoneFuse->isMounted())
+        mountPhoneFiles();
+    const QString target = phoneMountPath();
+    if (const QString folio = QStandardPaths::findExecutable(QStringLiteral("folio")); !folio.isEmpty()) {
+        QProcess::startDetached(folio, {target});
+    } else {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(target));
+    }
+}
+
+void Backend::toggleWifiMic() {
+    if (m_bridge->wifiMicActive()) {
+        m_bridge->stopWifiPhoneMic();
+        if (m_server->isPhoneConnected())
+            m_server->toggleWifiMic(false);
+        return;
+    }
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect a device to use its microphone over Wi-Fi"), true);
+        return;
+    }
+    if (m_bridge->startWifiPhoneMic(48000, 1))
+        m_server->toggleWifiMic(true);
+}
+
+void Backend::toggleSidecar() {
+    if (m_bridge->sidecarActive()) {
+        m_bridge->stopSidecar();
+        return;
+    }
+    m_bridge->startSidecar(1600, 1000, 1.0);
+}
+
+void Backend::toggleDndSync() {
+    const bool next = !m_bridge->desktopDnd();
+    m_bridge->setDesktopDnd(next);
+}
+
+void Backend::openHandoffUrl() {
+    if (!m_handoffUrl.isEmpty())
+        m_bridge->openSafeUrl(m_handoffUrl);
+}
+
+void Backend::sendLaptopTabHandoff(const QString &url, const QString &title) {
+    m_server->sendLaptopHandoff(url, title);
+}
+
+QVariantMap Backend::continuitySnapshot() const {
+    return QVariantMap{
+        {QStringLiteral("connected"), phoneConnected()},
+        {QStringLiteral("deviceName"), deviceName()},
+        {QStringLiteral("deviceIp"), deviceIp()},
+        {QStringLiteral("battery"), m_phoneBattery},
+        {QStringLiteral("charging"), m_phoneCharging},
+        {QStringLiteral("wifi"), m_phoneWifi},
+        {QStringLiteral("phoneMounted"), phoneMounted()},
+        {QStringLiteral("phoneMountPath"), phoneMountPath()},
+        {QStringLiteral("wifiMicActive"), wifiMicActive()},
+        {QStringLiteral("webcamActive"), webcamActive()},
+        {QStringLiteral("sidecarActive"), sidecarActive()},
+        {QStringLiteral("dndEnabled"), m_bridge->desktopDnd()},
+        {QStringLiteral("latestOtpCode"), m_latestOtpCode},
+        {QStringLiteral("latestOtpSender"), m_latestOtpSender},
+        {QStringLiteral("handoffUrl"), m_handoffUrl},
+        {QStringLiteral("handoffTitle"), m_handoffTitle},
+        {QStringLiteral("latestClipboard"), m_latestClipboard},
+        {QStringLiteral("pairingCode"), pairingCode()},
+        {QStringLiteral("pairQrUri"), m_server->pairQrUri()},
+        {QStringLiteral("apkQrUrl"), m_server->apkQrUrl()},
+        {QStringLiteral("callState"), m_incomingCallState},
+        {QStringLiteral("callCaller"), m_callCaller},
+        {QStringLiteral("callMuted"), m_callMuted},
+        {QStringLiteral("callAudioActive"), callAudioActive()},
+        {QStringLiteral("hfpConnected"), hfpConnected()},
+        {QStringLiteral("recentNotifications"), m_phoneNotifications.mid(0, 6)},
+    };
+}
+
+void Backend::unlockPhoneFiles(const QString &password) {
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect a device to unlock files"), true);
+        return;
+    }
+    m_phoneFileUnlockError.clear();
+    emit phoneFilesChanged();
+    m_server->unlockPhoneFiles(password, m_phonePath);
+}
+
+void Backend::lockPhoneFiles() {
+    if (!m_server->isPhoneConnected())
+        return;
+    m_server->lockPhoneFiles();
+}
+
+void Backend::setDesktopNotificationPopups(bool enabled) {
+    if (m_bridge->desktopNotificationPopups() == enabled)
+        return;
+    m_bridge->setDesktopNotificationPopups(enabled);
+    emit notificationPolicyChanged();
+}
+
 void Backend::replyNotification(const QString &key, const QString &text) {
     if (key.isEmpty() || text.trimmed().isEmpty())
         return;
@@ -441,6 +840,34 @@ void Backend::dismissNotification(const QString &key) {
             return;
         }
     }
+}
+
+void Backend::clearAllNotifications() {
+    if (m_phoneNotifications.isEmpty())
+        return;
+    m_phoneNotifications.clear();
+    emit notificationsChanged();
+}
+
+void Backend::toggleMuteNotificationApp(const QString &appName) {
+    const bool muted = m_bridge->isAppNotificationMuted(appName);
+    m_bridge->setAppNotificationMuted(appName, !muted);
+    emit notificationPolicyChanged();
+    pushLog(!muted ? tr("Muted desktop popups from %1").arg(appName)
+                   : tr("Unmuted desktop popups from %1").arg(appName),
+            false);
+}
+
+bool Backend::isNotificationAppMuted(const QString &appName) const {
+    return m_bridge->isAppNotificationMuted(appName);
+}
+
+void Backend::refreshPhoneEvents() {
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect a device to sync events"), true);
+        return;
+    }
+    m_server->requestEvents();
 }
 
 void Backend::refreshSmsThreads() {
@@ -502,9 +929,73 @@ void Backend::togglePhoneCameraStream(const QString &facing) {
         pushLog(tr("Connect a device to stream its camera"), true);
         return;
     }
+    const QString useFacing = facing.isEmpty() ? m_phoneCameraFacing : facing;
+    if (m_phoneCameraStreaming && useFacing != m_phoneCameraFacing) {
+        m_phoneCameraFacing = useFacing;
+        m_server->togglePhoneCameraStream(true, useFacing);
+        emit cameraChanged();
+        return;
+    }
     m_phoneCameraStreaming = !m_phoneCameraStreaming;
-    m_server->togglePhoneCameraStream(m_phoneCameraStreaming, facing);
+    m_phoneCameraFacing = useFacing;
+    m_server->togglePhoneCameraStream(m_phoneCameraStreaming, useFacing);
+    if (!m_phoneCameraStreaming)
+        m_bridge->stopVirtualWebcam();
     emit cameraChanged();
+}
+
+void Backend::toggleVirtualWebcam(const QString &facing) {
+    if (m_bridge->webcamActive()) {
+        m_bridge->stopVirtualWebcam();
+        if (m_phoneCameraStreaming) {
+            m_phoneCameraStreaming = false;
+            m_server->togglePhoneCameraStream(false, m_phoneCameraFacing);
+            emit cameraChanged();
+        }
+        return;
+    }
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect a device to start phone webcam"), true);
+        return;
+    }
+    if (!m_bridge->startVirtualWebcam())
+        return;
+    const QString useFacing = facing.isEmpty() ? m_phoneCameraFacing : facing;
+    m_phoneCameraFacing = useFacing;
+    if (!m_phoneCameraStreaming) {
+        m_phoneCameraStreaming = true;
+        m_server->togglePhoneCameraStream(true, useFacing);
+        emit cameraChanged();
+    }
+}
+
+void Backend::unlockPhoneCamera(const QString &password, const QString &facing) {
+    if (!m_server->isPhoneConnected()) {
+        pushLog(tr("Connect a device to unlock webcam"), true);
+        return;
+    }
+    const QString useFacing = facing.isEmpty() ? m_phoneCameraFacing : facing;
+    m_phoneCameraFacing = useFacing;
+    m_phoneCameraUnlockError.clear();
+    emit cameraChanged();
+    m_server->unlockPhoneCamera(password, useFacing);
+}
+
+void Backend::lockPhoneCamera() {
+    if (!m_server->isPhoneConnected())
+        return;
+    m_bridge->stopVirtualWebcam();
+    m_phoneCameraStreaming = false;
+    m_server->lockPhoneCamera();
+    emit cameraChanged();
+}
+
+void Backend::promptPhoneCameraApproval(const QString &facing) {
+    if (!m_server->isPhoneConnected())
+        return;
+    const QString useFacing = facing.isEmpty() ? m_phoneCameraFacing : facing;
+    m_phoneCameraFacing = useFacing;
+    m_server->togglePhoneCameraStream(true, useFacing);
 }
 
 void Backend::lockRemoteAccess() {
@@ -519,4 +1010,307 @@ void Backend::addCustomCommand(const QString &label, const QString &command) {
 
 void Backend::removeCustomCommand(const QString &id) {
     m_bridge->removeCustomCommand(id);
+}
+
+void Backend::disconnectWatch() {
+    m_server->disconnectWatch();
+}
+
+void Backend::unlockWatchInput(const QString &password) {
+    if (!m_server->isWatchConnected() || password.isEmpty())
+        return;
+    m_server->unlockWatchInputWithPassword(password);
+}
+
+void Backend::toggleWatchScreenStream() {
+    if (!m_server->isWatchConnected()) {
+        pushLog(tr("Connect your watch bridge to view its display"), true);
+        return;
+    }
+    m_watchScreenStreaming = !m_watchScreenStreaming;
+    m_watchScreenError.clear();
+    m_server->setLaptopWatchScreenStream(m_watchScreenStreaming, 10, 55);
+    emit watchScreenChanged();
+}
+
+void Backend::stopWatchScreenStream() {
+    if (!m_watchScreenStreaming)
+        return;
+    m_watchScreenStreaming = false;
+    m_server->setLaptopWatchScreenStream(false);
+    emit watchScreenChanged();
+}
+
+void Backend::sendWatchTap(double normX, double normY) {
+    m_server->sendWatchTap(normX, normY);
+}
+
+void Backend::sendWatchSwipe(double startX, double startY, double endX, double endY) {
+    m_server->sendWatchSwipe(startX, startY, endX, endY, 220);
+}
+
+void Backend::sendWatchAction(const QString &action) {
+    m_server->sendWatchAction(action);
+}
+
+void Backend::sendWatchText(const QString &text) {
+    m_server->sendWatchText(text);
+}
+
+void Backend::toggleWatchBridge() {
+    m_server->setWatchBridgeEnabled(!m_server->watchBridgeEnabled());
+}
+
+void Backend::ringWatch(bool active) {
+    m_server->ringWatch(active);
+}
+
+void Backend::setVoiceMatchEnabled(bool enabled) {
+    if (m_voiceAgent)
+        m_voiceAgent->setVoiceMatchEnabled(enabled);
+}
+
+void Backend::setVoiceTtsStyle(const QString &style) {
+    if (m_voiceAgent)
+        m_voiceAgent->setTtsVoice(style);
+}
+
+bool Backend::tryFastVoiceIntent(const QString &prompt) {
+    if (!m_bridge)
+        return false;
+    const QString low = prompt.toLower().trimmed();
+    auto replyFast = [this](const QString &msg) {
+        m_voiceLastReply = msg;
+        emit voiceChanged();
+        pushLog(tr("Watch voice fast-reply: %1").arg(msg), false);
+        speakOnWatch(msg);
+        return true;
+    };
+
+    // Time / date queries
+    if ((low.contains("what time") || low.contains("current time")) && !low.contains("timer")) {
+        return replyFast(QStringLiteral("It is %1.").arg(QDateTime::currentDateTime().toString("h:mm AP")));
+    }
+    if (low.contains("what date") || low.contains("what day") || low.contains("today's date")) {
+        return replyFast(QStringLiteral("Today is %1.").arg(QDateTime::currentDateTime().toString("dddd, MMMM d")));
+    }
+
+    // Laptop / device / system status
+    if (low.contains("system status") || low.contains("device status") || low.contains("laptop status")
+        || low.contains("battery") || (low.contains("cpu") && low.contains("ram"))
+        || low.contains("how is my laptop")) {
+        const QVariantMap st = m_bridge->readSystemStats();
+        const int cpu = st.value("cpuPercent", -1).toInt();
+        const int mem = st.value("memPercent", -1).toInt();
+        const int bat = st.value("batteryPercent", -1).toInt();
+        const bool ac = st.value("acOnline", false).toBool();
+        const int temp = st.value("cpuTempC", -1).toInt();
+        QStringList parts;
+        if (cpu >= 0)
+            parts << QStringLiteral("CPU is at %1 percent").arg(cpu);
+        if (mem >= 0)
+            parts << QStringLiteral("memory at %1 percent").arg(mem);
+        if (bat >= 0)
+            parts << QStringLiteral("laptop battery is %1 percent%2").arg(bat).arg(ac ? QStringLiteral(" and charging") : QString());
+        if (temp > 0)
+            parts << QStringLiteral("%1 degrees").arg(temp);
+        if (m_watchBattery >= 0)
+            parts << QStringLiteral("watch battery is %1 percent").arg(m_watchBattery);
+        if (!parts.isEmpty())
+            return replyFast(parts.join(QStringLiteral(", ")) + QStringLiteral("."));
+    }
+
+    // Instant Hyprland workspaces, Brave URLs, apps, and live browser Search+Play
+    const VoiceAgent::FastDesktopCommand cmd = VoiceAgent::parseFastDesktopCommand(prompt);
+    switch (cmd.kind) {
+    case VoiceAgent::FastDesktopCommand::SwitchWorkspace:
+        m_bridge->switchWorkspace(cmd.workspaceId);
+        return replyFast(QStringLiteral("Switched to workspace %1.").arg(cmd.workspaceId));
+    case VoiceAgent::FastDesktopCommand::MoveWindowToWorkspace:
+        m_bridge->moveWindowToWorkspace(QString(), cmd.workspaceId);
+        return replyFast(QStringLiteral("Moved window to workspace %1.").arg(cmd.workspaceId));
+    case VoiceAgent::FastDesktopCommand::OpenUrl:
+        if (m_bridge->openUrlOnWorkspace(cmd.url, cmd.workspaceId)) {
+            const QString target = cmd.label.isEmpty() ? QStringLiteral("the website") : cmd.label;
+            return replyFast(cmd.workspaceId > 0
+                                 ? QStringLiteral("Opened %1 on workspace %2.").arg(target).arg(cmd.workspaceId)
+                                 : QStringLiteral("Opened %1.").arg(target));
+        }
+        break;
+    case VoiceAgent::FastDesktopCommand::LaunchApp:
+        if (m_bridge->launchAppByNameOnWorkspace(cmd.label, cmd.workspaceId)) {
+            return replyFast(cmd.workspaceId > 0
+                                 ? QStringLiteral("Opened %1 on workspace %2.").arg(cmd.label).arg(cmd.workspaceId)
+                                 : QStringLiteral("Opened %1.").arg(cmd.label));
+        }
+        break;
+    case VoiceAgent::FastDesktopCommand::BrowserPlay: {
+        m_voiceBusy = true;
+        emit voiceChanged();
+        const quint64 seq = m_voiceSeq;
+        m_bridge->controlBrowserPlay(
+            cmd.urlMatch, cmd.url, cmd.workspaceId, cmd.query,
+            [this, cmd, seq](bool ok, const QString &detail) {
+                if (seq != m_voiceSeq)
+                    return;
+                m_voiceBusy = false;
+                QString reply;
+                if (ok) {
+                    reply = cmd.workspaceId > 0
+                        ? QStringLiteral("Playing %1 on workspace %2.").arg(detail).arg(cmd.workspaceId)
+                        : QStringLiteral("Playing %1.").arg(detail);
+                } else if (detail == QLatin1String("extension_not_connected")) {
+                    reply = cmd.workspaceId > 0
+                        ? QStringLiteral("Opened %1 search for %2 on workspace %3. Restart or reload Brave once to activate auto-play.")
+                              .arg(cmd.label, cmd.query)
+                              .arg(cmd.workspaceId)
+                        : QStringLiteral("Opened %1 search for %2. Restart or reload Brave once to activate auto-play.")
+                              .arg(cmd.label, cmd.query);
+                } else {
+                    reply = QStringLiteral("Opened %1, though playback failed: %2").arg(cmd.label, detail);
+                }
+                m_voiceLastReply = reply;
+                emit voiceChanged();
+                pushLog(tr("Watch voice fast-reply: %1").arg(reply), !ok && detail != QLatin1String("extension_not_connected"));
+                speakOnWatch(reply);
+            });
+        return true;
+    }
+    case VoiceAgent::FastDesktopCommand::SetVolume:
+        m_bridge->setVolume(cmd.intValue);
+        return replyFast(QStringLiteral("Volume set to %1 percent.").arg(cmd.intValue));
+    case VoiceAgent::FastDesktopCommand::AdjustVolume:
+        m_bridge->adjustVolume(cmd.intValue);
+        return replyFast(cmd.intValue > 0 ? QStringLiteral("Turned volume up.") : QStringLiteral("Turned volume down."));
+    case VoiceAgent::FastDesktopCommand::SetBrightness:
+        m_bridge->setBrightness(cmd.intValue);
+        return replyFast(QStringLiteral("Brightness set to %1 percent.").arg(cmd.intValue));
+    case VoiceAgent::FastDesktopCommand::AdjustBrightness:
+        m_bridge->adjustBrightness(cmd.intValue);
+        return replyFast(cmd.intValue > 0 ? QStringLiteral("Increased brightness.") : QStringLiteral("Decreased brightness."));
+    case VoiceAgent::FastDesktopCommand::WindowAction:
+        m_bridge->windowAction(cmd.label);
+        return replyFast(QStringLiteral("Done."));
+    case VoiceAgent::FastDesktopCommand::LockScreen:
+        m_bridge->lockScreen();
+        return replyFast(QStringLiteral("Locked laptop screen."));
+    case VoiceAgent::FastDesktopCommand::None:
+        break;
+    }
+
+    // Quick media & system controls (only short direct commands)
+    if (low.size() <= 45) {
+        if (low.contains("pause music") || low.contains("pause media") || low == "pause" || low == "pause.") {
+            m_bridge->mediaAction(QStringLiteral("play-pause"));
+            return replyFast(QStringLiteral("Paused."));
+        }
+        if (low.contains("play music") || low.contains("play the music") || low.contains("resume music")
+            || low == "play" || low == "resume") {
+            m_bridge->mediaAction(QStringLiteral("play-pause"));
+            return replyFast(QStringLiteral("Playing."));
+        }
+        if (low.contains("next track") || low.contains("next song") || low.contains("skip song")) {
+            m_bridge->mediaAction(QStringLiteral("next"));
+            return replyFast(QStringLiteral("Skipped to the next track."));
+        }
+        if (low.contains("previous track") || low.contains("previous song")) {
+            m_bridge->mediaAction(QStringLiteral("previous"));
+            return replyFast(QStringLiteral("Back to the previous track."));
+        }
+        if (low.contains("mute laptop") || low == "mute" || low == "unmute") {
+            m_bridge->toggleMute();
+            return replyFast(QStringLiteral("Toggled mute."));
+        }
+        if (low.contains("night light")) {
+            m_bridge->quickToggle(QStringLiteral("nightlight"));
+            return replyFast(QStringLiteral("Toggled night light."));
+        }
+        if (low.contains("stay awake")) {
+            m_bridge->quickToggle(QStringLiteral("idle"));
+            return replyFast(QStringLiteral("Toggled stay awake."));
+        }
+        if (low.contains("do not disturb")) {
+            m_bridge->quickToggle(QStringLiteral("dnd"));
+            return replyFast(QStringLiteral("Toggled do not disturb."));
+        }
+    }
+    return false;
+}
+
+void Backend::triggerWatchVoice(bool enrollOnly) {
+    if (!m_server->isWatchConnected()) {
+        pushLog(tr("Connect your watch bridge first"), true);
+        return;
+    }
+    m_server->sendWatchVoiceRecord(true, enrollOnly);
+}
+
+void Backend::clearVoiceprint() {
+    if (m_voiceAgent)
+        m_voiceAgent->clearVoiceprint();
+    pushLog(tr("Cleared saved voiceprint"), false);
+}
+
+void Backend::approvePendingVoiceTask() {
+    if (m_voicePendingApproval.isEmpty())
+        return;
+    const QString prompt = m_voicePendingApproval;
+    m_voicePendingApproval.clear();
+    m_voiceBusy = true;
+    emit voiceChanged();
+    executeVoiceAgyPrompt(prompt);
+}
+
+void Backend::cancelPendingVoiceTask() {
+    if (m_voicePendingApproval.isEmpty())
+        return;
+    m_voicePendingApproval.clear();
+    emit voiceChanged();
+    speakOnWatch(tr("Cancelled"));
+}
+
+void Backend::speakOnWatch(const QString &text) {
+    if (!m_server->isWatchConnected() || text.trimmed().isEmpty())
+        return;
+    const quint64 seq = m_voiceSeq;
+    if (m_voiceAgent) {
+        m_voiceAgent->synthesizeSpeechWav(text, [this, text, seq](bool ok, const QByteArray &wav) {
+            if (seq != m_voiceSeq)
+                return;
+            if (ok && !wav.isEmpty())
+                m_server->sendWatchSpeakAudio(wav, text);
+            else
+                m_server->sendWatchSpeak(text);
+        });
+    } else {
+        m_server->sendWatchSpeak(text);
+    }
+}
+
+void Backend::executeVoiceAgyPrompt(const QString &prompt) {
+    if (!m_voiceAgent)
+        return;
+    const quint64 seq = m_voiceSeq;
+    const QString workDir = QDir(QDir::homePath() + "/Work").exists()
+        ? (QDir::homePath() + "/Work")
+        : QDir::homePath();
+    m_voiceAgent->runAgyPrompt(prompt, workDir, [this, seq](bool ok, const QString &reply, const QString &err) {
+        if (seq != m_voiceSeq)
+            return;
+        m_voiceBusy = false;
+        if (ok) {
+            m_voiceLastReply = reply;
+            emit voiceChanged();
+            pushLog(tr("Watch AI task completed"), false);
+            QString spoken = reply.simplified();
+            if (spoken.size() > 260)
+                spoken = spoken.left(257) + QStringLiteral("...");
+            speakOnWatch(spoken);
+        } else {
+            m_voiceLastReply = err;
+            emit voiceChanged();
+            pushLog(tr("Watch AI task failed: %1").arg(err), true);
+            speakOnWatch(tr("Task failed: %1").arg(err.left(120)));
+        }
+    });
 }

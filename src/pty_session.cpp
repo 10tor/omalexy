@@ -1,6 +1,7 @@
 #include "pty_session.h"
 
 #include <QDir>
+#include <QList>
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
@@ -16,7 +17,11 @@ PtySession::~PtySession() {
     stop();
 }
 
-bool PtySession::start(int cols, int rows, const QString &workingDir) {
+bool PtySession::start(int cols,
+                       int rows,
+                       const QString &workingDir,
+                       const QString &program,
+                       const QStringList &arguments) {
     if (isRunning())
         return true;
 
@@ -36,6 +41,27 @@ bool PtySession::start(int cols, int rows, const QString &workingDir) {
 
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
+        // Never inherit an outer Herdr pane context into a fresh remote PTY.
+        unsetenv("HERDR_ENV");
+        unsetenv("HERDR_WORKSPACE_ID");
+        unsetenv("HERDR_TAB_ID");
+        unsetenv("HERDR_PANE_ID");
+        unsetenv("HERDR_SESSION_ID");
+
+        if (!program.isEmpty()) {
+            QList<QByteArray> rawArgs;
+            rawArgs.reserve(arguments.size() + 1);
+            rawArgs.append(program.toUtf8());
+            for (const QString &arg : arguments)
+                rawArgs.append(arg.toUtf8());
+            QList<char *> argv;
+            argv.reserve(rawArgs.size() + 1);
+            for (QByteArray &item : rawArgs)
+                argv.append(item.data());
+            argv.append(nullptr);
+            execvp(argv.first(), argv.data());
+            _exit(127);
+        }
 
         QByteArray shell = qgetenv("SHELL");
         if (shell.isEmpty())
