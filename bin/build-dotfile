@@ -137,7 +137,7 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
     if command -v pacman >/dev/null 2>&1; then
         PKGS=(
             base-devel cmake pkgconf git
-            qt6-base qt6-declarative openssl qrencode
+            qt6-base qt6-declarative qt6-svg openssl qrencode
             wayland libxkbcommon pam alsa-lib fuse3
             scrcpy android-tools ffmpeg python
             wl-clipboard xdg-desktop-portal bluez-utils

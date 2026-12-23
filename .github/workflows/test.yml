@@ -27,7 +27,7 @@ jobs:
         run: |
           pacman -S --noconfirm --needed \
             base-devel cmake pkgconf dbus \
-            qt6-base qt6-declarative openssl qrencode \
+            qt6-base qt6-declarative qt6-svg openssl qrencode \
             wayland libxkbcommon pam alsa-lib fuse3
 
       - name: Set up a user and a locale like a desktop's
