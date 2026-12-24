@@ -157,8 +157,10 @@ class OmalexyNotificationListener : NotificationListenerService() {
             notif.category == Notification.CATEGORY_SERVICE ||
             notif.category == Notification.CATEGORY_SYSTEM
         val noisyPackage = sbn.packageName == "android" || sbn.packageName == "com.android.systemui"
-        if (noisyPackage || noisyCategory) return
-        if (isOngoing && notif.category != Notification.CATEGORY_CALL && notif.actions.isNullOrEmpty()) return
+        if (notif.category != Notification.CATEGORY_CALL) {
+            if (noisyPackage || noisyCategory) return
+            if (isOngoing && notif.actions.isNullOrEmpty()) return
+        }
 
         val appLabel = try {
             val pm = packageManager
@@ -226,8 +228,9 @@ class OmalexyNotificationListener : NotificationListenerService() {
             return
         }
 
-        // Filter remaining ongoing notifications (non-call notifications with actions).
-        if (isOngoing) return
+        // Filter remaining ongoing/system notifications that were allowed through above
+        // solely to reach action-based call detection.
+        if (isOngoing || noisyCategory || noisyPackage) return
 
         // Deduplicate rapid identical updates for the same notification key
         val sig = "$title\u0000$text"
