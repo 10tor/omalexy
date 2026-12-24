@@ -872,8 +872,9 @@ void VoiceAgent::transcribeWav(
                     }
                 }
 
-                if (*attempts < 150) {
-                    QTimer::singleShot(80, this, [pollFn]() { (*pollFn)(); });
+                if (*attempts < 60) {
+                    const int delayMs = (*attempts <= 10) ? 100 : ((*attempts <= 30) ? 200 : 400);
+                    QTimer::singleShot(delayMs, this, [pollFn]() { (*pollFn)(); });
                 } else {
                     delete attempts;
                     tmp->deleteLater();

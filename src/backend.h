@@ -417,6 +417,7 @@ private:
     QString m_latestOtpSender;
     QString m_handoffUrl;
     QString m_handoffTitle;
+    QByteArray m_lastContinuityJson;
 
     int m_qrVersion = 1;
     int m_phoneBattery = -1;

@@ -119,20 +119,38 @@ ApplicationWindow {
         return String(raw || "").replace(/[^0-9]/g, "")
     }
 
-    function contactNameFor(addr) {
-        const clean = String(addr || "").trim()
-        if (!clean) return ""
-        const digits = normalizeDigits(clean)
+    readonly property var _contactLookup: {
         const list = backend.phoneContacts || []
+        const exact = Object.create(null)
+        const tail7 = Object.create(null)
         for (let i = 0; i < list.length; ++i) {
             const c = list[i]
             const cNum = String(c.number || "").trim()
-            if (cNum === clean) return c.name || clean
+            const name = c.name || cNum
+            if (!cNum) continue
+            if (!(cNum in exact))
+                exact[cNum] = name
             const cDigits = normalizeDigits(cNum)
-            if (digits.length >= 7 && cDigits.length >= 7 &&
-                (cDigits.endsWith(digits.slice(-7)) || digits.endsWith(cDigits.slice(-7)))) {
-                return c.name || clean
+            if (cDigits.length >= 7) {
+                const key = cDigits.slice(-7)
+                if (!(key in tail7))
+                    tail7[key] = name
             }
+        }
+        return { exact: exact, tail7: tail7 }
+    }
+
+    function contactNameFor(addr) {
+        const clean = String(addr || "").trim()
+        if (!clean) return ""
+        const lookup = win._contactLookup
+        if (clean in lookup.exact)
+            return lookup.exact[clean]
+        const digits = normalizeDigits(clean)
+        if (digits.length >= 7) {
+            const key = digits.slice(-7)
+            if (key in lookup.tail7)
+                return lookup.tail7[key]
         }
         return clean
     }
@@ -1745,6 +1763,7 @@ ApplicationWindow {
                                         anchors.fill: parent
                                         anchors.margins: 4
                                         fillMode: Image.PreserveAspectFit
+                                        cache: false
                                         source: "image://camera/latest?" + backend.cameraFrameCounter
                                     }
                                 }
@@ -1857,6 +1876,7 @@ ApplicationWindow {
                                             anchors.fill: parent
                                             anchors.margins: 6
                                             fillMode: Image.PreserveAspectFit
+                                            cache: false
                                             source: "image://watchscreen/latest?" + backend.watchScreenCounter
                                         }
 
@@ -2442,17 +2462,25 @@ ApplicationWindow {
                                         ListView {
                                             anchors.fill: parent
                                             clip: true
-                                            model: backend.phoneContacts
+                                            model: {
+                                                const list = backend.phoneContacts || []
+                                                const q = contactSearchField.text.trim().toLowerCase()
+                                                if (q === "") return list
+                                                const out = []
+                                                for (let i = 0; i < list.length; ++i) {
+                                                    const item = list[i]
+                                                    if ((item.name || "").toLowerCase().indexOf(q) >= 0
+                                                        || (item.number || "").toLowerCase().indexOf(q) >= 0) {
+                                                        out.push(item)
+                                                    }
+                                                }
+                                                return out
+                                            }
                                             spacing: 0
                                             delegate: Column {
                                                 required property var modelData
-                                                readonly property string q: contactSearchField.text.trim().toLowerCase()
-                                                readonly property bool matches: q === ""
-                                                    || (modelData.name || "").toLowerCase().indexOf(q) >= 0
-                                                    || (modelData.number || "").toLowerCase().indexOf(q) >= 0
                                                 width: ListView.view.width
-                                                visible: matches
-                                                height: matches ? 55 : 0
+                                                height: 55
 
                                                 RowLayout {
                                                     width: parent.width
