@@ -33,6 +33,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,7 +76,7 @@ fun ControlScreen(
     onToggleTouchClick: () -> Unit,
     liveScreenActive: Boolean,
     liveScreenError: String,
-    liveScreenBitmap: Bitmap?,
+    liveScreenBitmapState: State<Bitmap?>,
     onToggleLiveScreen: () -> Unit,
     onScreenTap: (normX: Double, normY: Double, button: String, moveOnly: Boolean) -> Unit,
     onTouchpadMove: (Float, Float) -> Unit,
@@ -93,7 +94,7 @@ fun ControlScreen(
     watchBattery: Int = -1,
     watchBridgeEnabled: Boolean = true,
     watchScreenActive: Boolean = false,
-    watchScreenBitmap: Bitmap? = null,
+    watchScreenBitmapState: State<Bitmap?>? = null,
     watchScreenError: String = "",
     onToggleWatchScreen: () -> Unit = {},
     onWatchTap: (Double, Double) -> Unit = { _, _ -> },
@@ -107,6 +108,7 @@ fun ControlScreen(
 ) {
     val p = LocalOmalexyPalette.current
     val resolvedPalette = remember(p) { p.toResolvedPalette() }
+    val watchBitmap = watchScreenBitmapState?.value
     val qualityShortNames = listOf("Eco", "Med", "Sharp", "Ultra")
     val qualityFullNames = listOf("Data Saver (35%)", "Balanced (45%)", "Sharp (65%)", "Ultra (85%)")
     var showStreamSettingsSheet by remember { mutableStateOf(false) }
@@ -209,6 +211,7 @@ fun ControlScreen(
             var downX by remember { mutableStateOf(0f) }
             var downY by remember { mutableStateOf(0f) }
             var downMs by remember { mutableStateOf(0L) }
+            var lastMoveSendMs by remember { mutableStateOf(0L) }
 
             Box(
                 modifier = Modifier
@@ -233,10 +236,15 @@ fun ControlScreen(
                                     downX = ev.x
                                     downY = ev.y
                                     downMs = System.currentTimeMillis()
+                                    lastMoveSendMs = 0L
                                 }
                                 MotionEvent.ACTION_MOVE -> {
                                     if (abs(ev.x - downX) + abs(ev.y - downY) > 16f) {
-                                        onScreenTap(nx, ny, "left", true)
+                                        val now = android.os.SystemClock.uptimeMillis()
+                                        if (now - lastMoveSendMs >= 16L) {
+                                            lastMoveSendMs = now
+                                            onScreenTap(nx, ny, "left", true)
+                                        }
                                     }
                                 }
                                 MotionEvent.ACTION_UP -> {
@@ -251,14 +259,11 @@ fun ControlScreen(
                             true
                         },
                 ) {
-                    if (liveScreenBitmap != null) {
-                        Image(
-                            bitmap = liveScreenBitmap.asImageBitmap(),
-                            contentDescription = "Live Laptop Screen",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
+                    LiveScreenPreview(
+                        bitmapState = liveScreenBitmapState,
+                        contentDescription = "Live Laptop Screen",
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -513,28 +518,30 @@ fun ControlScreen(
                         }
 
                         // Fn & shortcut bar
-                        val fnKeys = listOf(
-                            "F1" to ("f1" to emptyList()),
-                            "F2" to ("f2" to emptyList()),
-                            "F3" to ("f3" to emptyList()),
-                            "F4" to ("f4" to emptyList()),
-                            "F5" to ("f5" to emptyList()),
-                            "F6" to ("f6" to emptyList()),
-                            "F7" to ("f7" to emptyList()),
-                            "F8" to ("f8" to emptyList()),
-                            "F9" to ("f9" to emptyList()),
-                            "F10" to ("f10" to emptyList()),
-                            "F11" to ("f11" to emptyList()),
-                            "F12" to ("f12" to emptyList()),
-                            "Home" to ("home" to emptyList()),
-                            "End" to ("end" to emptyList()),
-                            "PgUp" to ("pageup" to emptyList()),
-                            "PgDn" to ("pagedown" to emptyList()),
-                            "Del" to ("delete" to emptyList()),
-                            "PrtSc" to ("print" to emptyList()),
-                            "Super+Space" to ("space" to listOf("super")),
-                            "Alt+Tab" to ("tab" to listOf("alt")),
-                        )
+                        val fnKeys = remember {
+                            listOf(
+                                "F1" to ("f1" to emptyList()),
+                                "F2" to ("f2" to emptyList()),
+                                "F3" to ("f3" to emptyList()),
+                                "F4" to ("f4" to emptyList()),
+                                "F5" to ("f5" to emptyList()),
+                                "F6" to ("f6" to emptyList()),
+                                "F7" to ("f7" to emptyList()),
+                                "F8" to ("f8" to emptyList()),
+                                "F9" to ("f9" to emptyList()),
+                                "F10" to ("f10" to emptyList()),
+                                "F11" to ("f11" to emptyList()),
+                                "F12" to ("f12" to emptyList()),
+                                "Home" to ("home" to emptyList()),
+                                "End" to ("end" to emptyList()),
+                                "PgUp" to ("pageup" to emptyList()),
+                                "PgDn" to ("pagedown" to emptyList()),
+                                "Del" to ("delete" to emptyList()),
+                                "PrtSc" to ("print" to emptyList()),
+                                "Super+Space" to ("space" to listOf("super")),
+                                "Alt+Tab" to ("tab" to listOf("alt")),
+                            )
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -558,19 +565,21 @@ fun ControlScreen(
                         }
 
                         // Compact QWERTY rows
-                        val qwertyRows = listOf(
-                            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=").map { Triple(it, it, 1f) },
-                            listOf("Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P").map { Triple(it, it.lowercase(), 1f) },
-                            listOf("A", "S", "D", "F", "G", "H", "J", "K", "L", ";", "'").map { Triple(it, it.lowercase(), 1f) },
-                            listOf("Z", "X", "C", "V", "B", "N", "M", ",", ".", "/").map { Triple(it, it.lowercase(), 1f) } +
-                                listOf(Triple("⌫", "backspace", 1.4f)),
+                        val qwertyRows = remember {
                             listOf(
-                                Triple("C+C", "ctrl_c", 1.2f),
-                                Triple("C+V", "ctrl_v", 1.2f),
-                                Triple("Space", "space", 2.8f),
-                                Triple("↵", "enter", 1.4f),
-                            ),
-                        )
+                                listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=").map { Triple(it, it, 1f) },
+                                listOf("Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P").map { Triple(it, it.lowercase(), 1f) },
+                                listOf("A", "S", "D", "F", "G", "H", "J", "K", "L", ";", "'").map { Triple(it, it.lowercase(), 1f) },
+                                listOf("Z", "X", "C", "V", "B", "N", "M", ",", ".", "/").map { Triple(it, it.lowercase(), 1f) } +
+                                    listOf(Triple("⌫", "backspace", 1.4f)),
+                                listOf(
+                                    Triple("C+C", "ctrl_c", 1.2f),
+                                    Triple("C+V", "ctrl_v", 1.2f),
+                                    Triple("Space", "space", 2.8f),
+                                    Triple("↵", "enter", 1.4f),
+                                ),
+                            )
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             qwertyRows.forEach { row ->
                                 Row(
@@ -671,7 +680,7 @@ fun ControlScreen(
                         )
                     }
 
-                    if (watchScreenActive || watchScreenBitmap != null) {
+                    if (watchScreenActive || watchBitmap != null) {
                         var watchImgSize by remember { mutableStateOf(IntSize.Zero) }
                         var downX by remember { mutableStateOf(0.5) }
                         var downY by remember { mutableStateOf(0.5) }
@@ -684,9 +693,9 @@ fun ControlScreen(
                                 .border(1.dp, p.hairline, OmalexyShapes.md),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (watchScreenBitmap != null) {
+                            if (watchBitmap != null) {
                                 Image(
-                                    bitmap = watchScreenBitmap.asImageBitmap(),
+                                    bitmap = watchBitmap.asImageBitmap(),
                                     contentDescription = "Watch display",
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier
@@ -864,7 +873,7 @@ fun ControlLandscapeHudDialog(
     onToggleTouchClick: () -> Unit,
     overlayEnabled: Boolean,
     onToggleOverlay: () -> Unit,
-    liveScreenBitmap: Bitmap?,
+    liveScreenBitmapState: State<Bitmap?>,
     activeModifiers: Set<String>,
     onToggleModifier: (String) -> Unit,
     onScreenTap: (normX: Double, normY: Double, button: String, moveOnly: Boolean) -> Unit,
@@ -887,6 +896,9 @@ fun ControlLandscapeHudDialog(
     var prevX by remember { mutableStateOf(0f) }
     var prevY by remember { mutableStateOf(0f) }
     var downMs by remember { mutableStateOf(0L) }
+    var lastMoveSendMs by remember { mutableStateOf(0L) }
+    var pendingDx by remember { mutableStateOf(0f) }
+    var pendingDy by remember { mutableStateOf(0f) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -919,21 +931,34 @@ fun ControlLandscapeHudDialog(
                                 prevX = ev.x
                                 prevY = ev.y
                                 downMs = System.currentTimeMillis()
+                                lastMoveSendMs = 0L
+                                pendingDx = 0f
+                                pendingDy = 0f
                             }
                             MotionEvent.ACTION_MOVE -> {
+                                val now = android.os.SystemClock.uptimeMillis()
                                 if (padMode) {
-                                    val dx = (ev.x - prevX) * 1.4f
-                                    val dy = (ev.y - prevY) * 1.4f
+                                    pendingDx += (ev.x - prevX) * 1.4f
+                                    pendingDy += (ev.y - prevY) * 1.4f
                                     prevX = ev.x
                                     prevY = ev.y
-                                    if (abs(dx) > 0.4f || abs(dy) > 0.4f) {
-                                        onTouchpadMove(dx, dy)
+                                    if (now - lastMoveSendMs >= 16L && (abs(pendingDx) > 0.4f || abs(pendingDy) > 0.4f)) {
+                                        lastMoveSendMs = now
+                                        onTouchpadMove(pendingDx, pendingDy)
+                                        pendingDx = 0f
+                                        pendingDy = 0f
                                     }
-                                } else if (abs(ev.x - downX) + abs(ev.y - downY) > 16f) {
+                                } else if (abs(ev.x - downX) + abs(ev.y - downY) > 16f && now - lastMoveSendMs >= 16L) {
+                                    lastMoveSendMs = now
                                     onScreenTap(nx, ny, "left", true)
                                 }
                             }
                             MotionEvent.ACTION_UP -> {
+                                if (padMode && (abs(pendingDx) > 0.4f || abs(pendingDy) > 0.4f)) {
+                                    onTouchpadMove(pendingDx, pendingDy)
+                                    pendingDx = 0f
+                                    pendingDy = 0f
+                                }
                                 val elapsed = System.currentTimeMillis() - downMs
                                 val moved = abs(ev.x - downX) + abs(ev.y - downY)
                                 if (moved < 24f) {
@@ -947,20 +972,7 @@ fun ControlLandscapeHudDialog(
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                if (liveScreenBitmap != null) {
-                    Image(
-                        bitmap = liveScreenBitmap.asImageBitmap(),
-                        contentDescription = "Fullscreen Live Stream",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Text(
-                        text = "Waiting for live stream frame...",
-                        style = OmalexyTypographyTokens.captionMono,
-                        color = p.mute,
-                    )
-                }
+                FullscreenLiveScreen(liveScreenBitmapState)
             }
 
             // Top Floating Translucent HUD Pill Bar
@@ -1136,5 +1148,45 @@ fun ControlLandscapeHudDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LiveScreenPreview(
+    bitmapState: State<Bitmap?>,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    fallback: @Composable () -> Unit,
+) {
+    val bitmap = bitmapState.value
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Fit,
+            modifier = modifier,
+        )
+    } else {
+        fallback()
+    }
+}
+
+@Composable
+private fun FullscreenLiveScreen(bitmapState: State<Bitmap?>) {
+    val p = LocalOmalexyPalette.current
+    val bitmap = bitmapState.value
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = "Fullscreen Live Stream",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+        )
+    } else {
+        Text(
+            text = "Waiting for live stream frame...",
+            style = OmalexyTypographyTokens.captionMono,
+            color = p.mute,
+        )
     }
 }

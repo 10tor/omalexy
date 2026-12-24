@@ -1,6 +1,7 @@
 package com.omalexy.companion.terminal
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -69,6 +70,24 @@ class TerminalCanvasView(context: Context) : View(context) {
     private var currentRows = 24
     private var scrollOffsetRows = 0 // 0 = pinned to bottom
 
+    // Deep-copying the scrollback on every draw (and every cursor blink) made
+    // rendering allocate megabytes per second, so keep the last snapshot until
+    // the terminal actually changes or the user scrolls.
+    private var cachedSnapshot: TermSnapshot? = null
+    private var cachedSnapshotBuffer: VtTerminalBuffer? = null
+    private var cachedSnapshotRevision = Long.MIN_VALUE
+    private var cachedSnapshotScrollOffset = Int.MIN_VALUE
+
+    // Offscreen grid layer: text/bg runs are rendered once per terminal
+    // revision instead of re-issuing up to thousands of drawText calls on
+    // every cursor blink.
+    private var frameBitmap: Bitmap? = null
+    private var frameCanvas: Canvas? = null
+    private var frameRevision = Long.MIN_VALUE
+    private var frameScrollOffset = Int.MIN_VALUE
+    private var frameColors: TerminalColors? = null
+    private var frameFontSizeSp = Float.NaN
+
     private var cursorBlinkOn = true
     private val blinkHandler = Handler(Looper.getMainLooper())
     private val blinkRunnable = object : Runnable {
@@ -104,7 +123,7 @@ class TerminalCanvasView(context: Context) : View(context) {
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             requestFocus()
             showSoftKeyboard()
-            val snap = buffer?.snapshot()
+            val snap = snapshotForDraw()
             if (snap != null && snap.mouseEnabled && snap.sgrMouse && charWidth > 0f && lineHeight > 0f) {
                 val col = ((e.x - paddingLeft) / charWidth).toInt().coerceIn(0, snap.cols - 1) + 1
                 val row = ((e.y - paddingTop) / lineHeight).toInt().coerceIn(0, snap.rows - 1) + 1
@@ -114,7 +133,7 @@ class TerminalCanvasView(context: Context) : View(context) {
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
-            val snap = buffer?.snapshot() ?: return false
+            val snap = snapshotForDraw() ?: return false
             if (lineHeight <= 0f) return false
             scrollAccumPx += distanceY
             val stepRows = (scrollAccumPx / lineHeight).toInt()
@@ -141,7 +160,7 @@ class TerminalCanvasView(context: Context) : View(context) {
                 }
             } else {
                 // Dragging finger down (distanceY < 0) moves up into scrollback
-                scrollOffsetRows = (scrollOffsetRows - stepRows).coerceIn(0, snap.scrollback.size)
+                scrollOffsetRows = (scrollOffsetRows - stepRows).coerceIn(0, snap.scrollbackSize)
                 onScrollOffsetChanged?.invoke(scrollOffsetRows)
                 invalidate()
             }
@@ -157,6 +176,8 @@ class TerminalCanvasView(context: Context) : View(context) {
 
     fun applyTheme(newColors: TerminalColors, newFontSp: Float) {
         val fontChanged = abs(fontSizeSp - newFontSp) > 0.05f
+        if (!fontChanged && colors == newColors)
+            return
         colors = newColors
         fontSizeSp = newFontSp
         if (fontChanged) {
@@ -181,14 +202,30 @@ class TerminalCanvasView(context: Context) : View(context) {
     }
 
     fun refreshFromBuffer() {
-        val snap = buffer?.snapshot()
-        if (snap != null && snap.usingAltScreen && scrollOffsetRows != 0) {
+        val buf = buffer
+        if (buf != null && buf.usingAltScreen() && scrollOffsetRows != 0) {
             scrollOffsetRows = 0
             onScrollOffsetChanged?.invoke(0)
-        } else if (snap != null && scrollOffsetRows > snap.scrollback.size) {
-            scrollOffsetRows = snap.scrollback.size
+        } else if (buf != null && scrollOffsetRows > buf.scrollbackSize()) {
+            scrollOffsetRows = buf.scrollbackSize()
         }
+        cachedSnapshotRevision = Long.MIN_VALUE
         invalidate()
+    }
+
+    private fun snapshotForDraw(): TermSnapshot? {
+        val buf = buffer ?: return null
+        val revision = buf.currentRevision()
+        if (cachedSnapshot == null || cachedSnapshotBuffer !== buf
+            || cachedSnapshotRevision != revision
+            || cachedSnapshotScrollOffset != scrollOffsetRows
+        ) {
+            cachedSnapshot = buf.snapshot(scrollOffsetRows)
+            cachedSnapshotBuffer = buf
+            cachedSnapshotRevision = revision
+            cachedSnapshotScrollOffset = scrollOffsetRows
+        }
+        return cachedSnapshot
     }
 
     override fun onAttachedToWindow() {
@@ -200,6 +237,9 @@ class TerminalCanvasView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         blinkHandler.removeCallbacks(blinkRunnable)
+        frameBitmap?.recycle()
+        frameBitmap = null
+        frameCanvas = null
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
@@ -391,27 +431,48 @@ class TerminalCanvasView(context: Context) : View(context) {
         }
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
+    private fun resolvedBackground(row: TermRow, col: Int): Int {
+        val attr = row.attrs[col]
+        val inverse = (attr and VtTerminalBuffer.ATTR_INVERSE) != 0
+        val bg = resolveColor(row.bgs[col], isFg = false, bold = false)
+        if (!inverse) return bg
+        return resolveColor(row.fgs[col], isFg = true, bold = (attr and VtTerminalBuffer.ATTR_BOLD) != 0)
+    }
+
+    private fun resolvedForeground(row: TermRow, col: Int): Int {
+        val attr = row.attrs[col]
+        val inverse = (attr and VtTerminalBuffer.ATTR_INVERSE) != 0
+        var fg = resolveColor(row.fgs[col], isFg = true, bold = (attr and VtTerminalBuffer.ATTR_BOLD) != 0)
+        val bg = resolveColor(row.bgs[col], isFg = false, bold = false)
+        if (inverse) fg = bg
+        if ((attr and VtTerminalBuffer.ATTR_DIM) != 0) {
+            fg = Color.argb(165, Color.red(fg), Color.green(fg), Color.blue(fg))
+        }
+        return fg
+    }
+
+    private fun renderFrame(
+        canvas: Canvas,
+        snap: TermSnapshot,
+        startX: Float,
+        startY: Float,
+        sbSize: Int,
+        firstVisibleGlobalRow: Int,
+    ) {
         canvas.drawColor(colors.background)
-
-        val snap = buffer?.snapshot() ?: return
-        val startX = paddingLeft.toFloat()
-        val startY = paddingTop.toFloat()
-
-        val sbSize = snap.scrollback.size
-        val clampedScroll = if (snap.usingAltScreen) 0 else scrollOffsetRows.coerceIn(0, sbSize)
-        val totalRows = sbSize + snap.screen.size
-        val firstVisibleGlobalRow = max(0, totalRows - snap.rows - clampedScroll)
 
         fun rowAt(globalIdx: Int): TermRow? = when {
             globalIdx < 0 -> null
-            globalIdx < sbSize -> snap.scrollback[globalIdx]
+            globalIdx < sbSize -> snap.scrollbackRow(globalIdx)
             globalIdx - sbSize < snap.screen.size -> snap.screen[globalIdx - sbSize]
             else -> null
         }
 
-        val charBuf = CharArray(2)
+        val runText = StringBuilder()
+        var runStartCol = -1
+        var runFg = 0
+        var runAttr = 0
+
         for (vy in 0 until snap.rows) {
             val globalRowIdx = firstVisibleGlobalRow + vy
             val row = rowAt(globalRowIdx) ?: continue
@@ -420,47 +481,106 @@ class TerminalCanvasView(context: Context) : View(context) {
             val baseline = top + baselineOffset
             val colCount = min(snap.cols, row.size)
 
-            for (vx in 0 until colCount) {
-                val cellAttr = row.attrs[vx]
-                val inverse = (cellAttr and VtTerminalBuffer.ATTR_INVERSE) != 0
-                var fg = resolveColor(row.fgs[vx], isFg = true, bold = (cellAttr and VtTerminalBuffer.ATTR_BOLD) != 0)
-                var bg = resolveColor(row.bgs[vx], isFg = false, bold = false)
-                if (inverse) {
-                    val tmp = fg
-                    fg = bg
-                    bg = tmp
+            // Batch consecutive background cells with the same colour.
+            var vx = 0
+            while (vx < colCount) {
+                val bg = resolvedBackground(row, vx)
+                if (bg == colors.background) {
+                    vx++
+                    continue
                 }
-                if ((cellAttr and VtTerminalBuffer.ATTR_DIM) != 0) {
-                    fg = Color.argb(165, Color.red(fg), Color.green(fg), Color.blue(fg))
-                }
+                var runEnd = vx + 1
+                while (runEnd < colCount && resolvedBackground(row, runEnd) == bg) runEnd++
+                bgPaint.color = bg
+                canvas.drawRect(
+                    startX + vx * charWidth,
+                    top,
+                    startX + runEnd * charWidth + 0.5f,
+                    bottom + 0.5f,
+                    bgPaint,
+                )
+                vx = runEnd
+            }
 
-                val left = startX + vx * charWidth
-                val right = left + charWidth
-                if (bg != colors.background) {
-                    bgPaint.color = bg
-                    canvas.drawRect(left, top, right + 0.5f, bottom + 0.5f, bgPaint)
+            // Batch glyphs with matching paint attributes into one drawText call.
+            fun flushRun() {
+                if (runStartCol >= 0 && runText.isNotEmpty()) {
+                    textPaint.color = runFg
+                    textPaint.isFakeBoldText = (runAttr and VtTerminalBuffer.ATTR_BOLD) != 0
+                    textPaint.textSkewX = if ((runAttr and VtTerminalBuffer.ATTR_ITALIC) != 0) -0.2f else 0f
+                    textPaint.isUnderlineText = (runAttr and VtTerminalBuffer.ATTR_UNDERLINE) != 0
+                    textPaint.isStrikeThruText = (runAttr and VtTerminalBuffer.ATTR_STRIKE) != 0
+                    canvas.drawText(runText.toString(), startX + runStartCol * charWidth, baseline, textPaint)
                 }
+                runText.setLength(0)
+                runStartCol = -1
+            }
 
-                val cp = row.chars[vx]
-                if (cp > 32) {
-                    textPaint.color = fg
-                    textPaint.isFakeBoldText = (cellAttr and VtTerminalBuffer.ATTR_BOLD) != 0
-                    textPaint.textSkewX = if ((cellAttr and VtTerminalBuffer.ATTR_ITALIC) != 0) -0.2f else 0f
-                    textPaint.isUnderlineText = (cellAttr and VtTerminalBuffer.ATTR_UNDERLINE) != 0
-                    textPaint.isStrikeThruText = (cellAttr and VtTerminalBuffer.ATTR_STRIKE) != 0
-                    val count = Character.toChars(cp, charBuf, 0)
-                    canvas.drawText(charBuf, 0, count, left, baseline, textPaint)
+            for (col in 0 until colCount) {
+                val cp = row.chars[col]
+                if (cp <= 32) {
+                    if (runStartCol >= 0) runText.append(' ')
+                    continue
+                }
+                val fg = resolvedForeground(row, col)
+                val attr = row.attrs[col] and (VtTerminalBuffer.ATTR_BOLD or VtTerminalBuffer.ATTR_ITALIC
+                    or VtTerminalBuffer.ATTR_UNDERLINE or VtTerminalBuffer.ATTR_STRIKE)
+                if (runStartCol >= 0 && runFg == fg && runAttr == attr) {
+                    runText.appendCodePoint(cp)
+                } else {
+                    flushRun()
+                    runStartCol = col
+                    runFg = fg
+                    runAttr = attr
+                    runText.appendCodePoint(cp)
                 }
             }
+            flushRun()
         }
 
-        // Reset paint style flags
         textPaint.isFakeBoldText = false
         textPaint.textSkewX = 0f
         textPaint.isUnderlineText = false
         textPaint.isStrikeThruText = false
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val snap = snapshotForDraw() ?: return
+        if (width <= 0 || height <= 0) return
+
+        val startX = paddingLeft.toFloat()
+        val startY = paddingTop.toFloat()
+        val sbSize = snap.scrollbackSize
+        val clampedScroll = if (snap.usingAltScreen) 0 else scrollOffsetRows.coerceIn(0, sbSize)
+        val totalRows = sbSize + snap.screen.size
+        val firstVisibleGlobalRow = max(0, totalRows - snap.rows - clampedScroll)
+
+        var frame = frameBitmap
+        if (frame == null || frame.width != width || frame.height != height) {
+            frame?.recycle()
+            frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            frameBitmap = frame
+            frameCanvas = Canvas(frame)
+            frameRevision = Long.MIN_VALUE
+            frameScrollOffset = Int.MIN_VALUE
+            frameColors = null
+            frameFontSizeSp = Float.NaN
+        }
+
+        if (frameRevision != snap.revision || frameScrollOffset != clampedScroll
+            || frameColors != colors || frameFontSizeSp != fontSizeSp
+        ) {
+            renderFrame(frameCanvas!!, snap, startX, startY, sbSize, firstVisibleGlobalRow)
+            frameRevision = snap.revision
+            frameScrollOffset = clampedScroll
+            frameColors = colors
+            frameFontSizeSp = fontSizeSp
+        }
+        canvas.drawBitmap(frame, 0f, 0f, null)
 
         // Draw live terminal cursor when scrolled to bottom
+        val charBuf = CharArray(2)
         if (snap.cursorVisible && clampedScroll == 0) {
             val cursorGlobalIdx = sbSize + snap.cursorY
             val vy = cursorGlobalIdx - firstVisibleGlobalRow

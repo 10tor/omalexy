@@ -71,7 +71,7 @@ fun OmarchyScreen(
     noticeText: String,
     errorText: String,
     midiAvailable: Boolean,
-    hasActivePtyTask: Boolean,
+    hasActivePtyTask: () -> Boolean,
     onToggleLaptopMenu: () -> Unit,
     onCloseLaptopMenu: () -> Unit,
     onSelectCategory: (String) -> Unit,
@@ -136,7 +136,7 @@ fun OmarchyScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (hasActivePtyTask) {
+                if (hasActivePtyTask()) {
                     CompactChip(
                         text = "PTY",
                         selected = true,
@@ -386,7 +386,7 @@ fun OmarchyScreen(
 @Composable
 fun OmarchyLiveOutputSheet(
     title: String,
-    output: String,
+    output: () -> String,
     onSendInput: (String) -> Unit,
     onSendCtrlC: () -> Unit,
     onClose: () -> Unit,
@@ -395,8 +395,9 @@ fun OmarchyLiveOutputSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var replyText by remember { mutableStateOf("") }
     val scrollState = rememberScrollState()
+    val currentOutput = output()
 
-    LaunchedEffect(output) {
+    LaunchedEffect(currentOutput) {
         scrollState.animateScrollTo(scrollState.maxValue)
     }
 
@@ -426,7 +427,7 @@ fun OmarchyLiveOutputSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        val finished = output.contains("[Finished")
+                        val finished = currentOutput.contains("[Finished")
                         StatusDot(color = if (finished) p.success else p.link, size = 6.dp)
                         MonoEyebrow(if (finished) "DONE" else "RUNNING", color = if (finished) p.success else p.link)
                     }
@@ -452,7 +453,7 @@ fun OmarchyLiveOutputSheet(
             ) {
                 SelectionContainer {
                     Text(
-                        text = output.ifBlank { "Starting task..." },
+                        text = currentOutput.ifBlank { "Starting task..." },
                         style = OmalexyTypographyTokens.codeTerminal,
                         color = p.body,
                         modifier = Modifier
@@ -559,18 +560,17 @@ fun VirtualMidiScreen(
     onBack: () -> Unit,
 ) {
     val p = LocalOmalexyPalette.current
-    val activePads = remember { mutableStateOf(setOf<Int>()) }
     var cc1 by remember { mutableFloatStateOf(64f) }
     var cc74 by remember { mutableFloatStateOf(98f) }
     var cc11 by remember { mutableFloatStateOf(112f) }
 
-    val pads = remember {
+    val padRows = remember {
         listOf(
             "PAD 01" to 48, "PAD 02" to 49, "PAD 03" to 50, "PAD 04" to 51,
             "PAD 05" to 52, "PAD 06" to 53, "PAD 07" to 54, "PAD 08" to 55,
             "PAD 09" to 56, "PAD 10" to 57, "PAD 11" to 58, "PAD 12" to 59,
             "PAD 13" to 60, "PAD 14" to 61, "PAD 15" to 62, "PAD 16" to 63,
-        )
+        ).chunked(4)
     }
 
     Column(
@@ -622,46 +622,18 @@ fun VirtualMidiScreen(
         ) {
             // 4x4 Tactile Velocity Pad Grid
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                pads.chunked(4).forEachIndexed { rowIdx, row ->
+                padRows.forEach { row ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        row.forEachIndexed { colIdx, (label, note) ->
-                            val idx = rowIdx * 4 + colIdx
-                            val isPressed = activePads.value.contains(idx)
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .aspectRatio(1f)
-                                    .clip(OmalexyShapes.md)
-                                    .background(if (isPressed) p.primary else p.canvas)
-                                    .then(
-                                        if (isPressed) Modifier.border(1.dp, p.link, OmalexyShapes.md)
-                                        else Modifier
-                                    )
-                                    .pointerInteropFilter { ev ->
-                                        when (ev.actionMasked) {
-                                            MotionEvent.ACTION_DOWN -> {
-                                                activePads.value = activePads.value + idx
-                                                onSendMidi("note_on", note, 110)
-                                            }
-                                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                                activePads.value = activePads.value - idx
-                                                onSendMidi("note_off", note, 0)
-                                            }
-                                        }
-                                        true
-                                    }
-                                    .padding(8.dp),
-                                contentAlignment = Alignment.BottomStart,
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = OmalexyTypographyTokens.captionMono,
-                                    color = if (isPressed) p.onPrimary else p.body,
-                                )
-                            }
+                        row.forEach { (label, note) ->
+                            MidiPadCell(
+                                label = label,
+                                note = note,
+                                onSendMidi = onSendMidi,
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                     }
                 }
@@ -874,5 +846,50 @@ fun FocusTimerScreen(
                 )
             }
         }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun MidiPadCell(
+    label: String,
+    note: Int,
+    onSendMidi: (kind: String, data1: Int, data2: Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalOmalexyPalette.current
+    var isPressed by remember { mutableStateOf(false) }
+    Box(
+        modifier = modifier
+            .aspectRatio(1f)
+            .clip(OmalexyShapes.md)
+            .background(if (isPressed) p.primary else p.canvas)
+            .then(
+                if (isPressed) Modifier.border(1.dp, p.link, OmalexyShapes.md)
+                else Modifier
+            )
+            .pointerInteropFilter { ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        isPressed = true
+                        onSendMidi("note_on", note, 110)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (isPressed) {
+                            isPressed = false
+                            onSendMidi("note_off", note, 0)
+                        }
+                    }
+                }
+                true
+            }
+            .padding(8.dp),
+        contentAlignment = Alignment.BottomStart,
+    ) {
+        Text(
+            text = label,
+            style = OmalexyTypographyTokens.captionMono,
+            color = if (isPressed) p.onPrimary else p.body,
+        )
     }
 }

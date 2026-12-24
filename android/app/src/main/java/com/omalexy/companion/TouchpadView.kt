@@ -49,7 +49,19 @@ class TouchpadView @JvmOverloads constructor(
     private var totalMove = 0f
     private var maxPointers = 0
 
+    private var glowShaderX = Float.NaN
+    private var glowShaderY = Float.NaN
+    private var glowShaderAccent = 0
+
     fun applyPalette(p: ResolvedPalette) {
+        if (accentColor == p.accent
+            && surfaceTop == p.surfaceHigh
+            && surfaceBottom == p.surface
+            && borderPaint.color == p.outline
+            && hintPaint.color == p.textSecondary
+        ) {
+            return
+        }
         accentColor = p.accent
         surfaceTop = p.surfaceHigh
         surfaceBottom = p.surface
@@ -58,6 +70,7 @@ class TouchpadView @JvmOverloads constructor(
         if (height > 0) {
             bgPaint.shader = LinearGradient(0f, 0f, 0f, height.toFloat(), surfaceTop, surfaceBottom, Shader.TileMode.CLAMP)
         }
+        glowShaderX = Float.NaN
         invalidate()
     }
 
@@ -78,12 +91,17 @@ class TouchpadView @JvmOverloads constructor(
         canvas.drawRoundRect(3f, 3f, width - 3f, height - 3f, r, r, borderPaint)
 
         if (touching && touchX >= 0f) {
-            glowPaint.shader = RadialGradient(
-                touchX, touchY, 150f,
-                ColorUtils.setAlphaComponent(accentColor, 85),
-                Color.TRANSPARENT,
-                Shader.TileMode.CLAMP
-            )
+            if (glowShaderX != touchX || glowShaderY != touchY || glowShaderAccent != accentColor) {
+                glowPaint.shader = RadialGradient(
+                    touchX, touchY, 150f,
+                    ColorUtils.setAlphaComponent(accentColor, 85),
+                    Color.TRANSPARENT,
+                    Shader.TileMode.CLAMP
+                )
+                glowShaderX = touchX
+                glowShaderY = touchY
+                glowShaderAccent = accentColor
+            }
             canvas.drawCircle(touchX, touchY, 150f, glowPaint)
         }
 
