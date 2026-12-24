@@ -11,6 +11,7 @@
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
+#include <atomic>
 #include <functional>
 
 class DesktopBridge : public QObject {
@@ -273,4 +274,7 @@ private:
     mutable qint64 m_monitorsCacheMs = 0;
     mutable QMutex m_statsMutex;
     mutable QMutex m_mediaMutex;
+    std::atomic<bool> m_liveScreenFlag{false};
+    std::atomic<bool> m_omarchyAvailableFlag{false};
+    std::atomic<bool> m_grimAvailableFlag{false};
 };

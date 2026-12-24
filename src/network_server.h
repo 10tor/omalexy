@@ -14,10 +14,12 @@
 #include <QString>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QThreadPool>
 #include <QUdpSocket>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QWaitCondition>
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -299,6 +301,8 @@ private:
 
     QMutex m_fsRpcMutex;
     QHash<QString, std::shared_ptr<PendingFsRpc>> m_pendingFsRpcs;
+    QThreadPool m_workerPool;
+    std::atomic<bool> m_shuttingDown{false};
     QString m_pendingAuthNonce;
     QString m_pendingAuthPurpose;
     QString m_pendingAuthCommand;

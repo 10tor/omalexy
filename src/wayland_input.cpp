@@ -356,7 +356,7 @@ bool WaylandInput::findKeycodeForKeySym(uint32_t sym, uint32_t *evdevOut, bool *
     const int minKey = xkb_keymap_min_keycode(m_xkbKeymap);
     const int maxKey = xkb_keymap_max_keycode(m_xkbKeymap);
     for (int key = minKey; key <= maxKey; ++key) {
-        const int levels = qMin(xkb_keymap_num_levels_for_key(m_xkbKeymap, key, 0), 2);
+        const int levels = qMin<int>(static_cast<int>(xkb_keymap_num_levels_for_key(m_xkbKeymap, key, 0)), 2);
         for (int level = 0; level < levels; ++level) {
             const xkb_keysym_t *syms = nullptr;
             const int count = xkb_keymap_key_get_syms_by_level(m_xkbKeymap, key, 0, level, &syms);
@@ -401,6 +401,8 @@ bool WaylandInput::sendKeyWithVirtualKeyboard(const QString &keyName, const QStr
 
     QList<uint32_t> pressed;
     auto press = [&](uint32_t code) {
+        if (m_pressedKeys.contains(code) || pressed.contains(code))
+            return;
         sendRawKeyInternal(code, true, false);
         pressed.append(code);
     };
@@ -415,7 +417,7 @@ bool WaylandInput::sendKeyWithVirtualKeyboard(const QString &keyName, const QStr
         else if (lower == QLatin1String("super") || lower == QLatin1String("logo"))
             press(125);
     }
-    if (needsShift && !pressed.contains(42))
+    if (needsShift)
         press(42);
     sendRawKeyInternal(keycode, true, false);
     sendRawKeyInternal(keycode, false, false);

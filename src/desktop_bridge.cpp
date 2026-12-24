@@ -275,6 +275,8 @@ void DesktopBridge::refreshTools() {
         m_ffmpegPath = nextFfmpeg;
         m_pwCatPath = nextPwCat;
         m_omarchyMenuPath = nextMenu;
+        m_grimAvailableFlag.store(!m_grimPath.isEmpty());
+        m_omarchyAvailableFlag.store(!m_omarchyMenuPath.isEmpty());
         emit toolsChanged();
     }
     if (m_adbPath.isEmpty())
@@ -992,50 +994,55 @@ QString findActiveChildReason(qint64 rootPid, const QHash<qint64, QList<ProcNode
 } // namespace
 
 QVariantMap DesktopBridge::readSystemStats() {
-    QMutexLocker statsLocker(&m_statsMutex);
     QVariantMap stats;
     QVariantMap mediaState;
     bool mediaRead = false;
 
-    // 1. CPU usage from /proc/stat delta (smooth across fast consecutive reads).
-    if (m_prevCpuTotal == 0) {
-        quint64 t1 = 0, i1 = 0, t2 = 0, i2 = 0;
-        if (readProcCpuSample(t1, i1)) {
-            statsLocker.unlock();
-            QThread::msleep(45);
-            const bool haveSecond = readProcCpuSample(t2, i2);
-            statsLocker.relock();
-            if (m_prevCpuTotal == 0) {
-                if (haveSecond && t2 > t1) {
-                    const quint64 dTotal = t2 - t1;
-                    const quint64 dIdle = i2 >= i1 ? (i2 - i1) : 0;
-                    m_lastCpuPercent = qBound(0, static_cast<int>(qRound(100.0 * (dTotal - qMin(dTotal, dIdle)) / static_cast<double>(dTotal))), 100);
-                    m_prevCpuTotal = t2;
-                    m_prevCpuIdle = i2;
-                } else {
-                    m_prevCpuTotal = t1;
-                    m_prevCpuIdle = i1;
-                }
-                m_lastCpuSampleMs = QDateTime::currentMSecsSinceEpoch();
-            }
-        }
-    } else {
-        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        if (nowMs - m_lastCpuSampleMs >= 400) {
-            quint64 total = 0, idle = 0;
-            if (readProcCpuSample(total, idle) && total > m_prevCpuTotal) {
-                const quint64 dTotal = total - m_prevCpuTotal;
-                const quint64 dIdle = idle >= m_prevCpuIdle ? (idle - m_prevCpuIdle) : 0;
-                if (dTotal >= 10) {
-                    m_lastCpuPercent = qBound(0, static_cast<int>(qRound(100.0 * (dTotal - qMin(dTotal, dIdle)) / static_cast<double>(dTotal))), 100);
-                    m_prevCpuTotal = total;
-                    m_prevCpuIdle = idle;
-                    m_lastCpuSampleMs = nowMs;
+    // 1. CPU usage from /proc/stat delta (narrow lock: never hold m_statsMutex
+    // across msleep, subprocess waits, or D-Bus probes).
+    int cpuPercent = 0;
+    {
+        QMutexLocker statsLocker(&m_statsMutex);
+        if (m_prevCpuTotal == 0) {
+            quint64 t1 = 0, i1 = 0, t2 = 0, i2 = 0;
+            if (readProcCpuSample(t1, i1)) {
+                statsLocker.unlock();
+                QThread::msleep(45);
+                const bool haveSecond = readProcCpuSample(t2, i2);
+                statsLocker.relock();
+                if (m_prevCpuTotal == 0) {
+                    if (haveSecond && t2 > t1) {
+                        const quint64 dTotal = t2 - t1;
+                        const quint64 dIdle = i2 >= i1 ? (i2 - i1) : 0;
+                        m_lastCpuPercent = qBound(0, static_cast<int>(qRound(100.0 * (dTotal - qMin(dTotal, dIdle)) / static_cast<double>(dTotal))), 100);
+                        m_prevCpuTotal = t2;
+                        m_prevCpuIdle = i2;
+                    } else {
+                        m_prevCpuTotal = t1;
+                        m_prevCpuIdle = i1;
+                    }
+                    m_lastCpuSampleMs = QDateTime::currentMSecsSinceEpoch();
                 }
             }
+        } else {
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            if (nowMs - m_lastCpuSampleMs >= 400) {
+                quint64 total = 0, idle = 0;
+                if (readProcCpuSample(total, idle) && total > m_prevCpuTotal) {
+                    const quint64 dTotal = total - m_prevCpuTotal;
+                    const quint64 dIdle = idle >= m_prevCpuIdle ? (idle - m_prevCpuIdle) : 0;
+                    if (dTotal >= 10) {
+                        m_lastCpuPercent = qBound(0, static_cast<int>(qRound(100.0 * (dTotal - qMin(dTotal, dIdle)) / static_cast<double>(dTotal))), 100);
+                        m_prevCpuTotal = total;
+                        m_prevCpuIdle = idle;
+                        m_lastCpuSampleMs = nowMs;
+                    }
+                }
+            }
         }
+        cpuPercent = m_lastCpuPercent;
     }
-    stats.insert("cpuPercent", m_lastCpuPercent);
+    stats.insert("cpuPercent", cpuPercent);
 
     if (const int tempC = readCpuTemperatureC(); tempC > 0)
         stats.insert("cpuTempC", tempC);
@@ -1272,7 +1279,7 @@ QVariantMap DesktopBridge::readSystemStats() {
                 QVariantMap map;
             };
             QList<ClientItem> items;
-            m_cachedWindowBusy.clear();
+            QHash<QString, QString> nextWindowBusy;
             for (const QJsonValue &v : arr) {
                 const QJsonObject o = v.toObject();
                 const QString addr = o.value("address").toString();
@@ -1308,7 +1315,7 @@ QVariantMap DesktopBridge::readSystemStats() {
                 }
                 const bool busy = !busyReason.isEmpty();
                 if (busy)
-                    m_cachedWindowBusy.insert(addr, busyReason);
+                    nextWindowBusy.insert(addr, busyReason);
 
                 items.append({wsId, o.value("focusHistoryID").toInt(999), QVariantMap{
                     {"address", addr},
@@ -1320,6 +1327,10 @@ QVariantMap DesktopBridge::readSystemStats() {
                     {"busy", busy},
                     {"busyReason", busyReason},
                 }});
+            }
+            {
+                QMutexLocker busyLocker(&m_statsMutex);
+                m_cachedWindowBusy.swap(nextWindowBusy);
             }
             std::sort(items.begin(), items.end(), [](const ClientItem &a, const ClientItem &b) {
                 if (a.wsId != b.wsId)
@@ -1348,9 +1359,9 @@ QVariantMap DesktopBridge::readSystemStats() {
         dndOn = qObj.value("dnd").toBool(false);
     }
     stats.insert("dnd", dndOn);
-    stats.insert("liveScreenStreaming", liveScreenStreaming());
-    stats.insert("omarchyAvailable", omarchyAvailable());
-    stats.insert("grimAvailable", grimAvailable());
+    stats.insert("liveScreenStreaming", m_liveScreenFlag.load());
+    stats.insert("omarchyAvailable", m_omarchyAvailableFlag.load());
+    stats.insert("grimAvailable", m_grimAvailableFlag.load());
     const bool locked = lockProc.isOpen()
         && lockProc.exitStatus() == QProcess::NormalExit
         && QString::fromUtf8(lockProc.readAllStandardOutput()).trimmed() == QLatin1String("true");
@@ -2271,6 +2282,7 @@ void DesktopBridge::startLiveScreen(const QString &monitor, double scale, int qu
 
     if (canPipeWire) {
         m_pipewireStreamActive = true;
+        m_liveScreenFlag.store(true);
         emit liveScreenChanged();
         startPipeWireScreenCast(seq);
         return;
@@ -2286,6 +2298,7 @@ void DesktopBridge::startLiveScreen(const QString &monitor, double scale, int qu
 void DesktopBridge::startGrimScreenLoop() {
     if (m_grimPath.isEmpty()) {
         m_pipewireStreamActive = false;
+        m_liveScreenFlag.store(false);
         emit liveScreenChanged();
         return;
     }
@@ -2293,6 +2306,7 @@ void DesktopBridge::startGrimScreenLoop() {
     const int grimFps = qBound(2, m_screenFps, 24);
     m_screenTimer.setInterval(1000 / grimFps);
     m_screenTimer.start();
+    m_liveScreenFlag.store(true);
     emit liveScreenChanged();
     captureNextScreenFrame();
 }
@@ -2547,6 +2561,7 @@ void DesktopBridge::stopLiveScreen() {
     const bool wasActive = m_screenTimer.isActive() || m_pipewireStreamActive;
     m_screenTimer.stop();
     m_pipewireStreamActive = false;
+    m_liveScreenFlag.store(false);
     m_mjpegStreamBuf.clear();
     stopOwnedProcess(m_screenProc, this, false, 0);
     stopOwnedProcess(m_pipewireScreenProc, this, true, 400);
