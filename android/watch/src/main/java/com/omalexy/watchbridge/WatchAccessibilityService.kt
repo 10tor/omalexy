@@ -128,14 +128,23 @@ class WatchAccessibilityService : AccessibilityService() {
         }
     }
 
+    @Suppress("DEPRECATION")
     fun injectText(text: String) {
         val root = rootInActiveWindow ?: return
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
-        val current = focused.text?.toString().orEmpty()
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + text)
+        try {
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+            try {
+                val current = focused.text?.toString().orEmpty()
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + text)
+                }
+                focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            } finally {
+                focused.recycle()
+            }
+        } finally {
+            root.recycle()
         }
-        focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
     @Suppress("DEPRECATION")

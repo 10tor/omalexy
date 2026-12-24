@@ -49,6 +49,8 @@ import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -325,7 +327,7 @@ class WatchBridgeService : Service() {
                     try {
                         sock.receive(pkt)
                         val obj = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
-                        if (obj.optString("service") == "omalexy") {
+                        if (obj.optString("type") == "omalexy.beacon" || obj.optString("service") == "omalexy") {
                             WatchState.discoveredHost = obj.optString("host", "Omarchy")
                             WatchState.discoveredIp = obj.optString("ip", pkt.address.hostAddress ?: "")
                             WatchState.discoveredPort = obj.optInt("tlsPort", 45921)
@@ -381,8 +383,8 @@ class WatchBridgeService : Service() {
                 }
 
                 socket = ssl
-                outStream = DataOutputStream(ssl.outputStream)
-                val input = DataInputStream(ssl.inputStream)
+                outStream = DataOutputStream(BufferedOutputStream(ssl.outputStream, 16 * 1024))
+                val input = DataInputStream(BufferedInputStream(ssl.inputStream, 32 * 1024))
 
                 val p = prefs()
                 val savedDeviceToken = p.getString("device_token", "").orEmpty()

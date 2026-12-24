@@ -82,14 +82,21 @@ object PhoneHelpers {
         val target = sanitizeSdcardFile(path) ?: File("/sdcard")
         val arr = JSONArray()
         val children = target.listFiles() ?: return arr
-        children.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() })).forEach { f ->
+        data class EntryMeta(val file: File, val isDir: Boolean, val lowerName: String, val size: Long, val mtimeMs: Long)
+        val metas = ArrayList<EntryMeta>(children.size)
+        for (f in children) {
+            val isDir = f.isDirectory
+            metas.add(EntryMeta(f, isDir, f.name.lowercase(), if (isDir) 0L else f.length(), f.lastModified()))
+        }
+        metas.sortWith(compareBy<EntryMeta>({ !it.isDir }, { it.lowerName }))
+        for (m in metas) {
             arr.put(
                 JSONObject()
-                    .put("name", f.name)
-                    .put("path", f.absolutePath)
-                    .put("isDir", f.isDirectory)
-                    .put("size", if (f.isFile) f.length() else 0L)
-                    .put("mtimeMs", f.lastModified())
+                    .put("name", m.file.name)
+                    .put("path", m.file.absolutePath)
+                    .put("isDir", m.isDir)
+                    .put("size", m.size)
+                    .put("mtimeMs", m.mtimeMs)
             )
         }
         return arr

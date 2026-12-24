@@ -150,6 +150,16 @@ class OmalexyNotificationListener : NotificationListenerService() {
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         if (title.isEmpty() && text.isEmpty()) return
 
+        // Fast-path filter noisy/system notifications before expensive PackageManager IPC.
+        val isOngoing = (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        val noisyCategory = notif.category == Notification.CATEGORY_TRANSPORT ||
+            notif.category == Notification.CATEGORY_PROGRESS ||
+            notif.category == Notification.CATEGORY_SERVICE ||
+            notif.category == Notification.CATEGORY_SYSTEM
+        val noisyPackage = sbn.packageName == "android" || sbn.packageName == "com.android.systemui"
+        if (noisyPackage || noisyCategory) return
+        if (isOngoing && notif.category != Notification.CATEGORY_CALL && notif.actions.isNullOrEmpty()) return
+
         val appLabel = try {
             val pm = packageManager
             pm.getApplicationLabel(pm.getApplicationInfo(sbn.packageName, 0)).toString()
@@ -216,14 +226,8 @@ class OmalexyNotificationListener : NotificationListenerService() {
             return
         }
 
-        // Filter noisy ongoing/media/progress/system background notifications
-        val isOngoing = (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0
-        val noisyCategory = notif.category == Notification.CATEGORY_TRANSPORT ||
-            notif.category == Notification.CATEGORY_PROGRESS ||
-            notif.category == Notification.CATEGORY_SERVICE ||
-            notif.category == Notification.CATEGORY_SYSTEM
-        val noisyPackage = sbn.packageName == "android" || sbn.packageName == "com.android.systemui"
-        if (isOngoing || noisyCategory || noisyPackage) return
+        // Filter remaining ongoing notifications (non-call notifications with actions).
+        if (isOngoing) return
 
         // Deduplicate rapid identical updates for the same notification key
         val sig = "$title\u0000$text"

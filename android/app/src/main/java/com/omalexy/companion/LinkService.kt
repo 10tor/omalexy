@@ -46,6 +46,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -138,10 +140,26 @@ class LinkService : Service() {
     private var imageReader: ImageReader? = null
     private var camThread: HandlerThread? = null
     private var lastFrameSentMs = 0L
+    private var lastBatteryLevel = -1
+    private var lastBatteryCharging = false
+    private var lastTelemetryPushMs = 0L
+    private var lastWidgetRefreshMs = 0L
+    private var lastWidgetSig = ""
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (LinkState.connected.value) {
+            if (!LinkState.connected.value) return
+            val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+            val pct = if (level >= 0) (level * 100) / scale else -1
+            val status = intent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
+            val charging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == android.os.BatteryManager.BATTERY_STATUS_FULL
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (pct != lastBatteryLevel || charging != lastBatteryCharging || now - lastTelemetryPushMs >= 30_000L) {
+                lastBatteryLevel = pct
+                lastBatteryCharging = charging
+                lastTelemetryPushMs = now
                 sendPacket(PhoneHelpers.readTelemetry(context))
             }
         }
@@ -202,28 +220,40 @@ class LinkService : Service() {
             if (mime.startsWith("image/")) {
                 Thread {
                     try {
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                         contentResolver.openInputStream(uri)?.use { stream ->
-                            val bmp = BitmapFactory.decodeStream(stream) ?: return@Thread
-                            val scaled = if (bmp.width > 1920 || bmp.height > 1920) {
-                                val ratio = minOf(1920f / bmp.width, 1920f / bmp.height)
-                                Bitmap.createScaledBitmap(bmp, (bmp.width * ratio).toInt().coerceAtLeast(1), (bmp.height * ratio).toInt().coerceAtLeast(1), true)
-                            } else bmp
-                            val out = ByteArrayOutputStream()
-                            scaled.compress(Bitmap.CompressFormat.PNG, 90, out)
-                            val pngBytes = out.toByteArray()
-                            if (pngBytes.size <= 4 * 1024 * 1024) {
-                                val hash = MessageDigest.getInstance("SHA-256").digest(pngBytes)
-                                    .joinToString("") { "%02x".format(it) }
-                                if (hash != lastClipImageHash) {
-                                    lastClipImageHash = hash
-                                    sendPacket(
-                                        JSONObject()
-                                            .put("type", "clipboard.image")
-                                            .put("mime", "image/png")
-                                            .put("hash", hash)
-                                            .put("dataBase64", Base64.encodeToString(pngBytes, Base64.NO_WRAP))
-                                    )
-                                }
+                            BitmapFactory.decodeStream(stream, null, bounds)
+                        }
+                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@Thread
+                        var sample = 1
+                        while (bounds.outWidth / sample > 3840 || bounds.outHeight / sample > 3840) {
+                            sample *= 2
+                        }
+                        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                        val bmp = contentResolver.openInputStream(uri)?.use { stream ->
+                            BitmapFactory.decodeStream(stream, null, opts)
+                        } ?: return@Thread
+                        val scaled = if (bmp.width > 1920 || bmp.height > 1920) {
+                            val ratio = minOf(1920f / bmp.width, 1920f / bmp.height)
+                            Bitmap.createScaledBitmap(bmp, (bmp.width * ratio).toInt().coerceAtLeast(1), (bmp.height * ratio).toInt().coerceAtLeast(1), true)
+                        } else bmp
+                        val out = ByteArrayOutputStream()
+                        scaled.compress(Bitmap.CompressFormat.PNG, 90, out)
+                        if (scaled !== bmp) bmp.recycle()
+                        scaled.recycle()
+                        val pngBytes = out.toByteArray()
+                        if (pngBytes.size <= 4 * 1024 * 1024) {
+                            val hash = MessageDigest.getInstance("SHA-256").digest(pngBytes)
+                                .joinToString("") { "%02x".format(it) }
+                            if (hash != lastClipImageHash) {
+                                lastClipImageHash = hash
+                                sendPacket(
+                                    JSONObject()
+                                        .put("type", "clipboard.image")
+                                        .put("mime", "image/png")
+                                        .put("hash", hash)
+                                        .put("dataBase64", Base64.encodeToString(pngBytes, Base64.NO_WRAP))
+                                )
                             }
                         }
                     } catch (_: Exception) {
@@ -796,7 +826,7 @@ class LinkService : Service() {
 
                 mySock = sock
                 socket = sock
-                outStream = DataOutputStream(sock.outputStream)
+                outStream = DataOutputStream(BufferedOutputStream(sock.outputStream, 16 * 1024))
                 connectingNow = false
 
                 val req = JSONObject()
@@ -812,7 +842,7 @@ class LinkService : Service() {
 
                 writeFrameSync(req)
 
-                val input = DataInputStream(sock.inputStream)
+                val input = DataInputStream(BufferedInputStream(sock.inputStream, 32 * 1024))
                 while (true) {
                     val len = input.readInt()
                     if (len <= 0 || len > 16 * 1024 * 1024) break
@@ -867,6 +897,14 @@ class LinkService : Service() {
         try {
             old?.close()
         } catch (_: Exception) {
+        }
+        val staleTransfers = incomingFiles.values.toList()
+        incomingFiles.clear()
+        for (entry in staleTransfers) {
+            try {
+                entry.first.close()
+            } catch (_: Exception) {
+            }
         }
         LinkState.connected.value = false
         LinkState.authPending.value = false
@@ -1203,16 +1241,30 @@ class LinkService : Service() {
             }
             "system.stats" -> {
                 LinkState.laptopStats.value = obj
-                LinkState.laptopLocked.value = obj.optBoolean("laptopLocked", false)
-                obj.optJSONObject("media")?.let { LinkState.mediaState.value = it }
+                val locked = obj.optBoolean("laptopLocked", false)
+                LinkState.laptopLocked.value = locked
+                val media = obj.optJSONObject("media")
+                media?.let { LinkState.mediaState.value = it }
                 if (obj.has("midiAvailable")) {
                     LinkState.midiAvailable.value = obj.optBoolean("midiAvailable", false)
                 }
-                OmalexyWidgetUpdater.refreshAll(this)
+                val sig = "$locked|${media?.optString("status")}|${media?.optString("title")}|${media?.optString("artist")}"
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (sig != lastWidgetSig || now - lastWidgetRefreshMs >= 15_000L) {
+                    lastWidgetSig = sig
+                    lastWidgetRefreshMs = now
+                    OmalexyWidgetUpdater.refreshAll(this)
+                }
             }
             "media.state" -> {
                 LinkState.mediaState.value = obj
-                OmalexyWidgetUpdater.refreshAll(this)
+                val sig = "${LinkState.laptopLocked.value}|${obj.optString("status")}|${obj.optString("title")}|${obj.optString("artist")}"
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (sig != lastWidgetSig || now - lastWidgetRefreshMs >= 15_000L) {
+                    lastWidgetSig = sig
+                    lastWidgetRefreshMs = now
+                    OmalexyWidgetUpdater.refreshAll(this)
+                }
             }
             "clipboard.history_resp" -> {
                 val arr = obj.optJSONArray("items") ?: JSONArray()
@@ -1460,7 +1512,7 @@ class LinkService : Service() {
                 val name = obj.optString("name", "transfer.bin")
                 val (stream, savedDesc) = PhoneHelpers.createDownloadOutputStream(this, name)
                 if (stream != null) {
-                    incomingFiles[id] = Pair(stream, savedDesc)
+                    incomingFiles[id] = Pair(BufferedOutputStream(stream, 32 * 1024), savedDesc)
                 }
             }
             "file.chunk" -> {
@@ -1940,12 +1992,20 @@ class LinkService : Service() {
             }
         }, handler)
 
+        val targetChars = cm.getCameraCharacteristics(camId)
+        val fpsRanges = targetChars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        val preferredFps = fpsRanges?.filter { it.upper <= 15 && it.lower <= 15 }
+            ?.maxByOrNull { it.upper * 100 + it.lower }
+            ?: fpsRanges?.minByOrNull { it.upper }
+
         cm.openCamera(camId, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
                 cameraDevice = device
                 try {
                     val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                         addTarget(reader.surface)
+                        preferredFps?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                        set(CaptureRequest.JPEG_QUALITY, 65.toByte())
                     }
                     @Suppress("DEPRECATION")
                     device.createCaptureSession(listOf(reader.surface), object : CameraCaptureSession.StateCallback() {
