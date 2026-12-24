@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -108,7 +109,9 @@ fun ControlScreen(
 ) {
     val p = LocalOmalexyPalette.current
     val resolvedPalette = remember(p) { p.toResolvedPalette() }
-    val watchBitmap = watchScreenBitmapState?.value
+    val hasWatchFrame by remember(watchScreenBitmapState) {
+        derivedStateOf { watchScreenBitmapState?.value != null }
+    }
     val qualityShortNames = listOf("Eco", "Med", "Sharp", "Ultra")
     val qualityFullNames = listOf("Data Saver (35%)", "Balanced (45%)", "Sharp (65%)", "Ultra (85%)")
     var showStreamSettingsSheet by remember { mutableStateOf(false) }
@@ -212,6 +215,9 @@ fun ControlScreen(
             var downY by remember { mutableStateOf(0f) }
             var downMs by remember { mutableStateOf(0L) }
             var lastMoveSendMs by remember { mutableStateOf(0L) }
+            var lastMoveNx by remember { mutableStateOf(0.0) }
+            var lastMoveNy by remember { mutableStateOf(0.0) }
+            var hasPendingMove by remember { mutableStateOf(false) }
 
             Box(
                 modifier = Modifier
@@ -237,13 +243,19 @@ fun ControlScreen(
                                     downY = ev.y
                                     downMs = System.currentTimeMillis()
                                     lastMoveSendMs = 0L
+                                    hasPendingMove = false
                                 }
                                 MotionEvent.ACTION_MOVE -> {
                                     if (abs(ev.x - downX) + abs(ev.y - downY) > 16f) {
                                         val now = android.os.SystemClock.uptimeMillis()
                                         if (now - lastMoveSendMs >= 16L) {
                                             lastMoveSendMs = now
+                                            hasPendingMove = false
                                             onScreenTap(nx, ny, "left", true)
+                                        } else {
+                                            lastMoveNx = nx
+                                            lastMoveNy = ny
+                                            hasPendingMove = true
                                         }
                                     }
                                 }
@@ -253,7 +265,10 @@ fun ControlScreen(
                                     if (moved < 24f) {
                                         val btn = if (elapsed >= 450) "right" else "left"
                                         onScreenTap(nx, ny, btn, false)
+                                    } else if (hasPendingMove) {
+                                        onScreenTap(lastMoveNx, lastMoveNy, "left", true)
                                     }
+                                    hasPendingMove = false
                                 }
                             }
                             true
@@ -680,7 +695,7 @@ fun ControlScreen(
                         )
                     }
 
-                    if (watchScreenActive || watchBitmap != null) {
+                    if (watchScreenActive || hasWatchFrame) {
                         var watchImgSize by remember { mutableStateOf(IntSize.Zero) }
                         var downX by remember { mutableStateOf(0.5) }
                         var downY by remember { mutableStateOf(0.5) }
@@ -693,46 +708,36 @@ fun ControlScreen(
                                 .border(1.dp, p.hairline, OmalexyShapes.md),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (watchBitmap != null) {
-                                Image(
-                                    bitmap = watchBitmap.asImageBitmap(),
-                                    contentDescription = "Watch display",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .onSizeChanged { watchImgSize = it }
-                                        .pointerInteropFilter { ev ->
-                                            val w = watchImgSize.width.coerceAtLeast(1)
-                                            val h = watchImgSize.height.coerceAtLeast(1)
-                                            val nx = (ev.x / w).toDouble().coerceIn(0.0, 1.0)
-                                            val ny = (ev.y / h).toDouble().coerceIn(0.0, 1.0)
-                                            when (ev.actionMasked) {
-                                                MotionEvent.ACTION_DOWN -> {
-                                                    downX = nx
-                                                    downY = ny
-                                                    true
-                                                }
-                                                MotionEvent.ACTION_UP -> {
-                                                    val dx = (nx - downX) * w
-                                                    val dy = (ny - downY) * h
-                                                    if (kotlin.math.hypot(dx, dy) >= 24.0) {
-                                                        onWatchSwipe(downX, downY, nx, ny)
-                                                    } else {
-                                                        onWatchTap(nx, ny)
-                                                    }
-                                                    true
-                                                }
-                                                else -> false
+                            WatchScreenPreview(
+                                bitmapState = watchScreenBitmapState,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .onSizeChanged { watchImgSize = it }
+                                    .pointerInteropFilter { ev ->
+                                        val w = watchImgSize.width.coerceAtLeast(1)
+                                        val h = watchImgSize.height.coerceAtLeast(1)
+                                        val nx = (ev.x / w).toDouble().coerceIn(0.0, 1.0)
+                                        val ny = (ev.y / h).toDouble().coerceIn(0.0, 1.0)
+                                        when (ev.actionMasked) {
+                                            MotionEvent.ACTION_DOWN -> {
+                                                downX = nx
+                                                downY = ny
+                                                true
                                             }
-                                        },
-                                )
-                            } else {
-                                Text(
-                                    text = "Waiting for watch frames...",
-                                    style = OmalexyTypographyTokens.captionMono,
-                                    color = Color.White.copy(alpha = 0.7f),
-                                )
-                            }
+                                            MotionEvent.ACTION_UP -> {
+                                                val dx = (nx - downX) * w
+                                                val dy = (ny - downY) * h
+                                                if (kotlin.math.hypot(dx, dy) >= 24.0) {
+                                                    onWatchSwipe(downX, downY, nx, ny)
+                                                } else {
+                                                    onWatchTap(nx, ny)
+                                                }
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    },
+                            )
                         }
                     }
 
@@ -1160,8 +1165,9 @@ private fun LiveScreenPreview(
 ) {
     val bitmap = bitmapState.value
     if (bitmap != null) {
+        val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
         Image(
-            bitmap = bitmap.asImageBitmap(),
+            bitmap = imageBitmap,
             contentDescription = contentDescription,
             contentScale = ContentScale.Fit,
             modifier = modifier,
@@ -1172,12 +1178,36 @@ private fun LiveScreenPreview(
 }
 
 @Composable
+private fun WatchScreenPreview(
+    bitmapState: State<Bitmap?>?,
+    modifier: Modifier = Modifier,
+) {
+    val bitmap = bitmapState?.value
+    if (bitmap != null) {
+        val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+        Image(
+            bitmap = imageBitmap,
+            contentDescription = "Watch display",
+            contentScale = ContentScale.Fit,
+            modifier = modifier,
+        )
+    } else {
+        Text(
+            text = "Waiting for watch frames...",
+            style = OmalexyTypographyTokens.captionMono,
+            color = Color.White.copy(alpha = 0.7f),
+        )
+    }
+}
+
+@Composable
 private fun FullscreenLiveScreen(bitmapState: State<Bitmap?>) {
     val p = LocalOmalexyPalette.current
     val bitmap = bitmapState.value
     if (bitmap != null) {
+        val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
         Image(
-            bitmap = bitmap.asImageBitmap(),
+            bitmap = imageBitmap,
             contentDescription = "Fullscreen Live Stream",
             contentScale = ContentScale.Fit,
             modifier = Modifier.fillMaxSize(),

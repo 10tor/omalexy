@@ -64,7 +64,6 @@ import com.omalexy.companion.terminal.TerminalCanvasView
 import com.omalexy.companion.terminal.TerminalColors
 import com.omalexy.companion.terminal.VtTerminalBuffer
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -112,7 +111,7 @@ fun TerminalScreen(
         // Collect the terminal revision here instead of at the root of the app,
         // so PTY output only redraws the terminal view rather than recomposing
         // the whole companion UI on every chunk.
-        LinkState.terminalRevision.collectLatest {
+        LinkState.terminalRevision.collect {
             canvasViewRef?.refreshFromBuffer()
         }
     }

@@ -516,6 +516,7 @@ class TerminalCanvasView(context: Context) : View(context) {
                 runStartCol = -1
             }
 
+            val singleCharBuf = CharArray(2)
             for (col in 0 until colCount) {
                 val cp = row.chars[col]
                 if (cp <= 32) {
@@ -525,14 +526,25 @@ class TerminalCanvasView(context: Context) : View(context) {
                 val fg = resolvedForeground(row, col)
                 val attr = row.attrs[col] and (VtTerminalBuffer.ATTR_BOLD or VtTerminalBuffer.ATTR_ITALIC
                     or VtTerminalBuffer.ATTR_UNDERLINE or VtTerminalBuffer.ATTR_STRIKE)
-                if (runStartCol >= 0 && runFg == fg && runAttr == attr) {
-                    runText.appendCodePoint(cp)
+                if (cp >= 0x7F) {
+                    // Fallback-font / wide glyphs may not advance by exactly charWidth;
+                    // flush any ASCII run and place this glyph directly at its cell origin.
+                    flushRun()
+                    textPaint.color = fg
+                    textPaint.isFakeBoldText = (attr and VtTerminalBuffer.ATTR_BOLD) != 0
+                    textPaint.textSkewX = if ((attr and VtTerminalBuffer.ATTR_ITALIC) != 0) -0.2f else 0f
+                    textPaint.isUnderlineText = (attr and VtTerminalBuffer.ATTR_UNDERLINE) != 0
+                    textPaint.isStrikeThruText = (attr and VtTerminalBuffer.ATTR_STRIKE) != 0
+                    val count = Character.toChars(cp, singleCharBuf, 0)
+                    canvas.drawText(singleCharBuf, 0, count, startX + col * charWidth, baseline, textPaint)
+                } else if (runStartCol >= 0 && runFg == fg && runAttr == attr) {
+                    runText.append(cp.toChar())
                 } else {
                     flushRun()
                     runStartCol = col
                     runFg = fg
                     runAttr = attr
-                    runText.appendCodePoint(cp)
+                    runText.append(cp.toChar())
                 }
             }
             flushRun()
@@ -557,9 +569,11 @@ class TerminalCanvasView(context: Context) : View(context) {
         val firstVisibleGlobalRow = max(0, totalRows - snap.rows - clampedScroll)
 
         var frame = frameBitmap
-        if (frame == null || frame.width != width || frame.height != height) {
+        if (frame == null || width > frame.width || height > frame.height) {
+            val newW = max(width, frame?.width ?: 0)
+            val newH = max(height, frame?.height ?: 0)
             frame?.recycle()
-            frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            frame = Bitmap.createBitmap(newW, newH, Bitmap.Config.RGB_565)
             frameBitmap = frame
             frameCanvas = Canvas(frame)
             frameRevision = Long.MIN_VALUE

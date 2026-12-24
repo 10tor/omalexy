@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -136,7 +137,10 @@ fun OmarchyScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (hasActivePtyTask()) {
+                val showPtyChip by remember(hasActivePtyTask) {
+                    derivedStateOf { hasActivePtyTask() }
+                }
+                if (showPtyChip) {
                     CompactChip(
                         text = "PTY",
                         selected = true,
