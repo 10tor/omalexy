@@ -18,6 +18,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <QWaitCondition>
+#include <functional>
 #include <memory>
 
 #include "call_bridge.h"
@@ -229,6 +230,7 @@ private:
                                  const QString &model, const QString &token);
 
     void sendJson(QSslSocket *socket, const QJsonObject &obj);
+    void sendJsonOffThread(QSslSocket *socket, std::function<QJsonObject()> work);
     void sendThemePalette(QSslSocket *socket);
     void writePhoneUnlockStateFile();
     void handlePacket(ClientState *client, const QJsonObject &obj);
@@ -264,6 +266,8 @@ private:
     QTcpServer m_httpServer;
 
     QString m_localIp;
+    qint64 m_lastLocalIpCheckMs = 0;
+    QByteArray m_lastPhoneUnlockJson;
     QString m_hostname;
     QString m_pairingCode;
     QVariantList m_pairedDevices;

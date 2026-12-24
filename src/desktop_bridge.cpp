@@ -31,6 +31,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMimeData>
+#include <QMutexLocker>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -749,6 +750,11 @@ void DesktopBridge::openSafeUrl(const QString &url) {
     QDesktopServices::openUrl(parsed);
 }
 
+QString DesktopBridge::activeMediaSummary() const {
+    QMutexLocker locker(&m_mediaMutex);
+    return m_activeMediaSummary;
+}
+
 QVariantMap DesktopBridge::readMediaState() {
     QDBusConnection bus = QDBusConnection::sessionBus();
     QVariantMap state;
@@ -765,10 +771,16 @@ QVariantMap DesktopBridge::readMediaState() {
     } else if (!player.isEmpty()) {
         summary = QStringLiteral("%1 (%2)").arg(player, status);
     }
-    if (summary != m_activeMediaSummary) {
-        m_activeMediaSummary = summary;
-        emit mediaChanged();
+    bool changed = false;
+    {
+        QMutexLocker locker(&m_mediaMutex);
+        if (summary != m_activeMediaSummary) {
+            m_activeMediaSummary = summary;
+            changed = true;
+        }
     }
+    if (changed)
+        emit mediaChanged();
     return state;
 }
 
@@ -909,7 +921,9 @@ void waitAllConcurrent(const QList<QProcess *> &procs, int budgetMs) {
 }
 
 QString cachedExecutable(const QString &name) {
+    static QMutex mutex;
     static QHash<QString, QString> cache;
+    QMutexLocker locker(&mutex);
     auto it = cache.constFind(name);
     if (it != cache.constEnd())
         return it.value();
@@ -978,24 +992,32 @@ QString findActiveChildReason(qint64 rootPid, const QHash<qint64, QList<ProcNode
 } // namespace
 
 QVariantMap DesktopBridge::readSystemStats() {
+    QMutexLocker statsLocker(&m_statsMutex);
     QVariantMap stats;
+    QVariantMap mediaState;
+    bool mediaRead = false;
 
     // 1. CPU usage from /proc/stat delta (smooth across fast consecutive reads).
     if (m_prevCpuTotal == 0) {
         quint64 t1 = 0, i1 = 0, t2 = 0, i2 = 0;
         if (readProcCpuSample(t1, i1)) {
+            statsLocker.unlock();
             QThread::msleep(45);
-            if (readProcCpuSample(t2, i2) && t2 > t1) {
-                const quint64 dTotal = t2 - t1;
-                const quint64 dIdle = i2 >= i1 ? (i2 - i1) : 0;
-                m_lastCpuPercent = qBound(0, static_cast<int>(qRound(100.0 * (dTotal - qMin(dTotal, dIdle)) / static_cast<double>(dTotal))), 100);
-                m_prevCpuTotal = t2;
-                m_prevCpuIdle = i2;
-            } else {
-                m_prevCpuTotal = t1;
-                m_prevCpuIdle = i1;
+            const bool haveSecond = readProcCpuSample(t2, i2);
+            statsLocker.relock();
+            if (m_prevCpuTotal == 0) {
+                if (haveSecond && t2 > t1) {
+                    const quint64 dTotal = t2 - t1;
+                    const quint64 dIdle = i2 >= i1 ? (i2 - i1) : 0;
+                    m_lastCpuPercent = qBound(0, static_cast<int>(qRound(100.0 * (dTotal - qMin(dTotal, dIdle)) / static_cast<double>(dTotal))), 100);
+                    m_prevCpuTotal = t2;
+                    m_prevCpuIdle = i2;
+                } else {
+                    m_prevCpuTotal = t1;
+                    m_prevCpuIdle = i1;
+                }
+                m_lastCpuSampleMs = QDateTime::currentMSecsSinceEpoch();
             }
-            m_lastCpuSampleMs = QDateTime::currentMSecsSinceEpoch();
         }
     } else {
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -1080,22 +1102,22 @@ QVariantMap DesktopBridge::readSystemStats() {
     QProcess lockProc;
     QList<QProcess *> started;
 
-    const QString wpctl = QStandardPaths::findExecutable("wpctl");
+    const QString wpctl = cachedExecutable("wpctl");
     if (!wpctl.isEmpty()) {
         wpctlProc.start(wpctl, {"get-volume", "@DEFAULT_AUDIO_SINK@"});
         started << &wpctlProc;
     }
-    const QString bctl = QStandardPaths::findExecutable("brightnessctl");
+    const QString bctl = cachedExecutable("brightnessctl");
     if (!bctl.isEmpty()) {
         bctlProc.start(bctl, {"-m"});
         started << &bctlProc;
     }
-    const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
+    const QString hyprctl = cachedExecutable("hyprctl");
     if (!hyprctl.isEmpty()) {
         hyprProc.start(hyprctl, {"--batch", "j/activewindow ; j/activeworkspace ; j/workspaces ; j/clients ; j/monitors"});
         started << &hyprProc;
     }
-    QString shellBin = QStandardPaths::findExecutable("omarchy-shell");
+    QString shellBin = cachedExecutable("omarchy-shell");
     if (shellBin.isEmpty() && QFileInfo::exists("/usr/share/omarchy/bin/omarchy-shell"))
         shellBin = QStringLiteral("/usr/share/omarchy/bin/omarchy-shell");
     if (!shellBin.isEmpty() && qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")) {
@@ -1237,10 +1259,12 @@ QVariantMap DesktopBridge::readSystemStats() {
 
         if (jsonBlocks.size() >= 4) {
             const QJsonArray arr = QJsonDocument::fromJson(jsonBlocks[3].toUtf8()).array();
-            const QHash<qint64, QList<ProcNode>> procKids = readProcChildrenMap();
-            const QVariantMap mediaNow = readMediaState();
-            const bool mediaPlayingNow = mediaNow.value("status").toString().compare(QLatin1String("Playing"), Qt::CaseInsensitive) == 0;
-            const QString mediaTitleNow = mediaNow.value("title").toString();
+            QHash<qint64, QList<ProcNode>> procKids;
+            bool procKidsLoaded = false;
+            mediaState = readMediaState();
+            mediaRead = true;
+            const bool mediaPlayingNow = mediaState.value("status").toString().compare(QLatin1String("Playing"), Qt::CaseInsensitive) == 0;
+            const QString mediaTitleNow = mediaState.value("title").toString();
 
             struct ClientItem {
                 int wsId;
@@ -1269,6 +1293,10 @@ QVariantMap DesktopBridge::readSystemStats() {
 
                 QString busyReason;
                 if (isTerminal) {
+                    if (!procKidsLoaded) {
+                        procKids = readProcChildrenMap();
+                        procKidsLoaded = true;
+                    }
                     busyReason = findActiveChildReason(pid, procKids);
                 } else if (mediaPlayingNow && !mediaTitleNow.isEmpty()
                            && title.contains(mediaTitleNow, Qt::CaseInsensitive)) {
@@ -1306,7 +1334,9 @@ QVariantMap DesktopBridge::readSystemStats() {
     }
 
     // Active MPRIS media state.
-    stats.insert("media", readMediaState());
+    if (!mediaRead)
+        mediaState = readMediaState();
+    stats.insert("media", mediaState);
 
     // Omarchy state indicators.
     const QString stayAwakeFlag = QDir::homePath() + "/.local/state/omarchy/indicators/stay-awake";
@@ -1515,6 +1545,7 @@ void DesktopBridge::moveWindowToWorkspace(const QString &address, int workspaceI
 }
 
 QString DesktopBridge::windowBusyReason(const QString &address) const {
+    QMutexLocker locker(&m_statsMutex);
     return m_cachedWindowBusy.value(address.trimmed());
 }
 
@@ -2097,8 +2128,12 @@ void DesktopBridge::captureScreenshot(std::function<void(bool, const QByteArray 
 }
 
 QVariantList DesktopBridge::listMonitors() const {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_monitorsCacheMs > 0 && now - m_monitorsCacheMs < 3000)
+        return m_monitorsCache;
+
     QVariantList out;
-    const QString hyprctl = QStandardPaths::findExecutable("hyprctl");
+    const QString hyprctl = cachedExecutable("hyprctl");
     if (hyprctl.isEmpty())
         return out;
     QProcess p;
@@ -2118,6 +2153,8 @@ QVariantList DesktopBridge::listMonitors() const {
             {"focused", o.value("focused").toBool()},
         });
     }
+    m_monitorsCache = out;
+    m_monitorsCacheMs = now;
     return out;
 }
 
@@ -2221,10 +2258,16 @@ void DesktopBridge::startLiveScreen(const QString &monitor, double scale, int qu
     m_screenFrameCallback = std::move(onFrame);
     const quint64 seq = ++m_screenStreamSeq;
 
+    // Prefer the persistent PipeWire/ffmpeg pipeline for every frame rate:
+    // the grim fallback forks a new process and encodes every frame, so
+    // restricting PipeWire to >15 FPS made the default 10 FPS stream 10x
+    // heavier. Explicit env overrides remain available for troubleshooting.
+    const bool pipewireExplicitlyDisabled = qEnvironmentVariableIsSet("OMALEXY_PIPEWIRE_SCREEN")
+        && qEnvironmentVariableIntValue("OMALEXY_PIPEWIRE_SCREEN") == 0;
+    const bool grimForced = qEnvironmentVariableIntValue("OMALEXY_GRIM_SCREEN") == 1;
     const bool canPipeWire = !m_gstPath.isEmpty() && !m_ffmpegPath.isEmpty()
         && qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")
-        && (m_screenFps > 15 || m_screenMonitor == QLatin1String("OmalexySidecar")
-            || qEnvironmentVariableIntValue("OMALEXY_PIPEWIRE_SCREEN") == 1);
+        && !pipewireExplicitlyDisabled && !grimForced;
 
     if (canPipeWire) {
         m_pipewireStreamActive = true;
@@ -2581,10 +2624,17 @@ void DesktopBridge::feedVirtualWebcamFrame(const QByteArray &jpegBytes) {
     QImage img = QImage::fromData(jpegBytes, "JPEG");
     if (img.isNull())
         return;
+    const QImage scaled = (img.size() == QSize(640, 480)
+                               ? img
+                               : img.scaled(640, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation))
+                              .convertToFormat(QImage::Format_RGB888);
+    if (scaled.size() == QSize(640, 480) && scaled.bytesPerLine() == 640 * 3) {
+        m_webcamProc->write(reinterpret_cast<const char *>(scaled.constBits()),
+                            static_cast<qint64>(640) * 480 * 3);
+        return;
+    }
     QImage canvas(640, 480, QImage::Format_RGB888);
     canvas.fill(Qt::black);
-    const QImage scaled = img.scaled(640, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation)
-                             .convertToFormat(QImage::Format_RGB888);
     const int ox = (640 - scaled.width()) / 2;
     const int oy = (480 - scaled.height()) / 2;
     for (int y = 0; y < scaled.height(); ++y) {
@@ -2860,6 +2910,10 @@ QByteArray DesktopBridge::stripJsoncCommentsAndTrailingCommas(const QByteArray &
 }
 
 QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_omarchyMenuCacheMs > 0 && now - m_omarchyMenuCacheMs < 5000)
+        return m_omarchyMenuCache;
+
     QList<OmarchyMenuItem> items;
     QHash<QString, int> indexById;
 
@@ -3024,6 +3078,8 @@ QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
         }
     }
 
+    m_omarchyMenuCache = items;
+    m_omarchyMenuCacheMs = now;
     return items;
 }
 
