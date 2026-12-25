@@ -6,6 +6,7 @@
 #include <QThread>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <openssl/crypto.h>
 #include <pwd.h>
 #include <security/pam_appl.h>
@@ -171,13 +172,16 @@ void PamAuth::verifyAndCreateSession(
     ++m_inFlightAttempts;
     const QString user = m_username;
     const VerifierFn verifier = m_verifier;
+    auto pwCopy = std::make_shared<QString>(password.constData(), password.size());
     QPointer<PamAuth> guard(this);
 
-    auto *thread = QThread::create([guard, user, password, verifier, deviceId, deviceName, callback = std::move(callback)]() mutable {
+    auto *thread = QThread::create([guard, user, pwCopy, verifier, deviceId, deviceName, callback = std::move(callback)]() mutable {
         QString err;
-        const bool ok = verifier(user, password, &err);
-        if (!password.isEmpty())
-            OPENSSL_cleanse(password.data(), static_cast<size_t>(password.size()) * sizeof(QChar));
+        const bool ok = verifier(user, *pwCopy, &err);
+        if (!pwCopy->isEmpty()) {
+            OPENSSL_cleanse(pwCopy->data(), static_cast<size_t>(pwCopy->size()) * sizeof(QChar));
+            pwCopy->clear();
+        }
         if (!guard)
             return;
 
