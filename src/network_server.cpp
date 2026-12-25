@@ -15,6 +15,7 @@
 #include <QSslConfiguration>
 #include <QStandardPaths>
 #include <QThread>
+#include <QThreadPool>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QUuid>
@@ -149,6 +150,7 @@ NetworkServer::NetworkServer(const Config &config,
       m_localIp(detectBestLanIp()),
       m_hostname(QHostInfo::localHostName()),
       m_pairingCode(generatePairingCode()) {
+    m_workerPool.setMaxThreadCount(1);
     loadPairedDevices();
 
     connect(&m_udpSocket, &QUdpSocket::readyRead, this, &NetworkServer::onDiscoveryDatagram);
@@ -277,6 +279,7 @@ QString NetworkServer::generateDeviceToken() {
 }
 
 bool NetworkServer::start(QString *errorOut) {
+    m_shuttingDown.store(false);
     QString certErr;
     m_tlsCert = TlsCert::loadOrCreate(m_config.configDir, &certErr);
     if (!m_tlsCert.isValid()) {
@@ -316,6 +319,9 @@ bool NetworkServer::start(QString *errorOut) {
 }
 
 void NetworkServer::stop() {
+    m_shuttingDown.store(true);
+    m_workerPool.clear();
+    m_workerPool.waitForDone();
     if (m_bridge)
         m_bridge->stopLiveScreen();
     m_udpSocket.close();
@@ -538,7 +544,11 @@ void NetworkServer::onDiscoveryDatagram() {
         m_udpSocket.readDatagram(data.data(), data.size(), &sender, &senderPort);
 
         if (data.trimmed().startsWith("OMALEXY_DISCOVER")) {
-            m_localIp = detectBestLanIp();
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            if (m_localIp.isEmpty() || nowMs - m_lastLocalIpCheckMs >= 30000) {
+                m_localIp = detectBestLanIp();
+                m_lastLocalIpCheckMs = nowMs;
+            }
             const QJsonObject reply{
                 {"type", "omalexy.beacon"},
                 {"host", m_hostname},
@@ -677,6 +687,24 @@ void NetworkServer::sendJson(QSslSocket *socket, const QJsonObject &obj) {
 void NetworkServer::sendJsonToActive(const QJsonObject &obj) {
     if (m_activeClient && m_activeClient->socket)
         sendJson(m_activeClient->socket, obj);
+}
+
+void NetworkServer::sendJsonOffThread(QSslSocket *socket, std::function<QJsonObject()> work) {
+    QPointer<QSslSocket> sockGuard(socket);
+    // Run on a dedicated single-thread FIFO pool drained in stop()/~NetworkServer(),
+    // so per-client action/reply ordering is preserved, `this` and `m_bridge` remain
+    // alive for the full task, and QPointers are only read on the owning GUI thread.
+    m_workerPool.start([this, sockGuard, work = std::move(work)]() mutable {
+        if (m_shuttingDown.load())
+            return;
+        QJsonObject resp = work();
+        if (m_shuttingDown.load())
+            return;
+        QMetaObject::invokeMethod(this, [this, sockGuard, resp = std::move(resp)]() {
+            if (!m_shuttingDown.load() && sockGuard)
+                sendJson(sockGuard.data(), resp);
+        }, Qt::QueuedConnection);
+    });
 }
 
 void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
@@ -1640,14 +1668,25 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
     }
 
     if (type == QLatin1String("system.stats_req")) {
-        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
-        resp.insert("type", "system.stats");
-        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
-        sendJson(client->socket, resp);
+        const bool midiAvailable = m_midi ? m_midi->isAvailable() : false;
+        DesktopBridge *bridge = m_bridge;
+        sendJsonOffThread(client->socket, [bridge, midiAvailable]() {
+            QJsonObject resp;
+            if (bridge)
+                resp = QJsonObject::fromVariantMap(bridge->readSystemStats());
+            resp.insert("type", "system.stats");
+            resp.insert("midiAvailable", midiAvailable);
+            return resp;
+        });
     } else if (type == QLatin1String("media.state_req")) {
-        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readMediaState());
-        resp.insert("type", "media.state");
-        sendJson(client->socket, resp);
+        DesktopBridge *bridge = m_bridge;
+        sendJsonOffThread(client->socket, [bridge]() {
+            QJsonObject resp;
+            if (bridge)
+                resp = QJsonObject::fromVariantMap(bridge->readMediaState());
+            resp.insert("type", "media.state");
+            return resp;
+        });
     } else if (type == QLatin1String("system.volume")) {
         if (obj.value("muteToggle").toBool())
             m_bridge->toggleMute();
@@ -1657,46 +1696,94 @@ void NetworkServer::handlePrivilegedPacket(ClientState *client, const QString &t
         m_bridge->setBrightness(obj.value("percent").toInt(50));
     } else if (type == QLatin1String("system.media")) {
         const QString act = obj.value("action").toString();
-        if (act == QLatin1String("seek_to"))
-            m_bridge->seekMediaTo(obj.value("positionMs").toInteger(0));
-        else
-            m_bridge->mediaAction(act);
-        QJsonObject st = QJsonObject::fromVariantMap(m_bridge->readMediaState());
-        st.insert("type", "media.state");
-        sendJson(client->socket, st);
+        const qint64 positionMs = obj.value("positionMs").toInteger(0);
+        DesktopBridge *bridge = m_bridge;
+        sendJsonOffThread(client->socket, [bridge, act, positionMs]() {
+            QJsonObject st;
+            if (bridge) {
+                if (act == QLatin1String("seek_to"))
+                    bridge->seekMediaTo(positionMs);
+                else
+                    bridge->mediaAction(act);
+                st = QJsonObject::fromVariantMap(bridge->readMediaState());
+            }
+            st.insert("type", "media.state");
+            return st;
+        });
     } else if (type == QLatin1String("system.workspace")) {
-        m_bridge->switchWorkspace(obj.value("id").toInt(1));
-        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
-        resp.insert("type", "system.stats");
-        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
-        sendJson(client->socket, resp);
+        const int id = obj.value("id").toInt(1);
+        const bool midiAvailable = m_midi ? m_midi->isAvailable() : false;
+        DesktopBridge *bridge = m_bridge;
+        sendJsonOffThread(client->socket, [bridge, id, midiAvailable]() {
+            QJsonObject resp;
+            if (bridge) {
+                bridge->switchWorkspace(id);
+                resp = QJsonObject::fromVariantMap(bridge->readSystemStats());
+            }
+            resp.insert("type", "system.stats");
+            resp.insert("midiAvailable", midiAvailable);
+            return resp;
+        });
     } else if (type == QLatin1String("system.window_focus")) {
-        m_bridge->focusWindow(obj.value("address").toString());
-        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
-        resp.insert("type", "system.stats");
-        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
-        sendJson(client->socket, resp);
+        const QString address = obj.value("address").toString();
+        const bool midiAvailable = m_midi ? m_midi->isAvailable() : false;
+        DesktopBridge *bridge = m_bridge;
+        sendJsonOffThread(client->socket, [bridge, address, midiAvailable]() {
+            QJsonObject resp;
+            if (bridge) {
+                bridge->focusWindow(address);
+                resp = QJsonObject::fromVariantMap(bridge->readSystemStats());
+            }
+            resp.insert("type", "system.stats");
+            resp.insert("midiAvailable", midiAvailable);
+            return resp;
+        });
     } else if (type == QLatin1String("system.window_move")) {
-        m_bridge->moveWindowToWorkspace(obj.value("address").toString(), obj.value("workspaceId").toInt(1));
-        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
-        resp.insert("type", "system.stats");
-        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
-        sendJson(client->socket, resp);
+        const QString address = obj.value("address").toString();
+        const int workspaceId = obj.value("workspaceId").toInt(1);
+        const bool midiAvailable = m_midi ? m_midi->isAvailable() : false;
+        DesktopBridge *bridge = m_bridge;
+        sendJsonOffThread(client->socket, [bridge, address, workspaceId, midiAvailable]() {
+            QJsonObject resp;
+            if (bridge) {
+                bridge->moveWindowToWorkspace(address, workspaceId);
+                resp = QJsonObject::fromVariantMap(bridge->readSystemStats());
+            }
+            resp.insert("type", "system.stats");
+            resp.insert("midiAvailable", midiAvailable);
+            return resp;
+        });
     } else if (type == QLatin1String("system.window_action")) {
         const QString targetAddr = obj.value("address").toString();
-        if (!targetAddr.isEmpty())
-            m_bridge->focusWindow(targetAddr);
-        m_bridge->windowAction(obj.value("action").toString());
-        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
-        resp.insert("type", "system.stats");
-        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
-        sendJson(client->socket, resp);
+        const QString action = obj.value("action").toString();
+        const bool midiAvailable = m_midi ? m_midi->isAvailable() : false;
+        DesktopBridge *bridge = m_bridge;
+        sendJsonOffThread(client->socket, [bridge, targetAddr, action, midiAvailable]() {
+            QJsonObject resp;
+            if (bridge) {
+                if (!targetAddr.isEmpty())
+                    bridge->focusWindow(targetAddr);
+                bridge->windowAction(action);
+                resp = QJsonObject::fromVariantMap(bridge->readSystemStats());
+            }
+            resp.insert("type", "system.stats");
+            resp.insert("midiAvailable", midiAvailable);
+            return resp;
+        });
     } else if (type == QLatin1String("system.quick_toggle")) {
-        m_bridge->quickToggle(obj.value("id").toString());
-        QJsonObject resp = QJsonObject::fromVariantMap(m_bridge->readSystemStats());
-        resp.insert("type", "system.stats");
-        resp.insert("midiAvailable", m_midi ? m_midi->isAvailable() : false);
-        sendJson(client->socket, resp);
+        const QString toggleId = obj.value("id").toString();
+        const bool midiAvailable = m_midi ? m_midi->isAvailable() : false;
+        DesktopBridge *bridge = m_bridge;
+        sendJsonOffThread(client->socket, [bridge, toggleId, midiAvailable]() {
+            QJsonObject resp;
+            if (bridge) {
+                bridge->quickToggle(toggleId);
+                resp = QJsonObject::fromVariantMap(bridge->readSystemStats());
+            }
+            resp.insert("type", "system.stats");
+            resp.insert("midiAvailable", midiAvailable);
+            return resp;
+        });
     } else if (type == QLatin1String("system.power")) {
         m_bridge->powerAction(obj.value("action").toString());
     } else if (type == QLatin1String("system.launch_app")) {
@@ -2228,10 +2315,14 @@ void NetworkServer::writePhoneUnlockStateFile() {
         {"callAudioActive", callAudio},
         {"quickContacts", quickContacts},
     };
+    const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+    if (payload == m_lastPhoneUnlockJson)
+        return;
     QSaveFile f(dirPath + QStringLiteral("/phone-unlock.json"));
     if (f.open(QIODevice::WriteOnly)) {
-        f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
-        f.commit();
+        f.write(payload);
+        if (f.commit())
+            m_lastPhoneUnlockJson = payload;
     }
 }
 
