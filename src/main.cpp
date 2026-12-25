@@ -19,6 +19,10 @@
 #include <QUrl>
 
 #include <cstdio>
+#include <memory>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "backend.h"
 #include "theme.h"
@@ -27,7 +31,26 @@
 namespace {
 
 QString instanceServerName() {
-    return QStringLiteral("omalexy-instance");
+    const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (!runtimeDir.isEmpty()) {
+        QFileInfo ri(runtimeDir);
+        if (ri.exists() && ri.isDir() && ri.ownerId() == ::geteuid())
+            return runtimeDir + QStringLiteral("/omalexy-instance");
+    }
+    return QStringLiteral("/tmp/omalexy-%1-instance").arg(::geteuid());
+}
+
+bool peerMatchesCurrentUid(QLocalSocket *conn) {
+    if (!conn)
+        return false;
+    const qintptr fd = conn->socketDescriptor();
+    if (fd < 0)
+        return false;
+    struct ucred cred{};
+    socklen_t len = sizeof(cred);
+    if (::getsockopt(static_cast<int>(fd), SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0)
+        return false;
+    return cred.uid == ::geteuid();
 }
 
 } // namespace
@@ -214,10 +237,18 @@ int main(int argc, char *argv[]) {
     QObject::connect(&backend, &Backend::telemetryChanged, &app, pushSnapshotToSubscribers);
 
     if (!lookMode) {
-        QLocalServer::removeServer(instanceServerName());
-        if (instanceServer.listen(instanceServerName())) {
+        const QString sockPath = instanceServerName();
+        instanceServer.setSocketOptions(QLocalServer::UserAccessOption);
+        QLocalServer::removeServer(sockPath);
+        if (instanceServer.listen(sockPath)) {
+            ::chmod(QFile::encodeName(sockPath).constData(), 0600);
             QObject::connect(&instanceServer, &QLocalServer::newConnection, &app, [&]() {
                 while (QLocalSocket *conn = instanceServer.nextPendingConnection()) {
+                    if (!peerMatchesCurrentUid(conn)) {
+                        conn->abort();
+                        conn->deleteLater();
+                        continue;
+                    }
                     QObject::connect(conn, &QLocalSocket::readyRead, &app, [conn, daemonMode, &mainWindow, &backend, &app, &ipcSubscribers]() {
                         const QByteArray cmd = conn->readAll().trimmed();
                         auto replyAndClose = [conn](const QByteArray &resp) {
@@ -245,20 +276,25 @@ int main(int argc, char *argv[]) {
                                 return;
                             }
                             auto connGuard = QPointer<QLocalSocket>(conn);
-                            auto *metaConn = new QMetaObject::Connection();
+                            auto metaConn = std::make_shared<QMetaObject::Connection>();
+                            auto discConn = std::make_shared<QMetaObject::Connection>();
                             *metaConn = QObject::connect(
                                 backend.server(), &NetworkServer::phoneBiometricChallengeVerified, &app,
-                                [connGuard, metaConn](const QString &purpose, const QString &, bool ok, const QString &) {
-                                    if (purpose != QLatin1String("sudo"))
+                                [connGuard, metaConn, discConn, label](const QString &purpose, const QString &cmdText, bool ok, const QString &) {
+                                    if (purpose != QLatin1String("sudo") || (!label.isEmpty() && cmdText != label))
                                         return;
                                     QObject::disconnect(*metaConn);
-                                    delete metaConn;
+                                    QObject::disconnect(*discConn);
                                     if (connGuard) {
                                         connGuard->write(ok ? "approved\n" : "denied\n");
                                         connGuard->flush();
                                         connGuard->disconnectFromServer();
                                     }
                                 });
+                            *discConn = QObject::connect(conn, &QLocalSocket::disconnected, &app, [metaConn, discConn]() {
+                                QObject::disconnect(*metaConn);
+                                QObject::disconnect(*discConn);
+                            });
                         } else if (cmd == "ring_phone") {
                             backend.ringPhone(true);
                             replyAndClose("ok\n");

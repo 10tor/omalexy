@@ -16,6 +16,9 @@
 #include <QThreadPool>
 #include <QUrl>
 #include <QWindow>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -415,6 +418,11 @@ void Backend::init(const Options &opts) {
             [this](const QByteArray &wavBytes, bool enrollOnly) {
         if (!m_voiceAgent)
             return;
+        if (!m_server->isWatchInputUnlocked()) {
+            pushLog(tr("Rejected watch voice prompt: watch is not unlocked"), true);
+            speakOnWatch(tr("Unlock the watch first"));
+            return;
+        }
         const quint64 seq = ++m_voiceSeq;
         if (enrollOnly) {
             QString err;
@@ -511,11 +519,21 @@ void Backend::init(const Options &opts) {
             return;
         const QString dirPath = QDir::homePath() + QStringLiteral("/.local/state/omalexy");
         QDir().mkpath(dirPath);
-        QSaveFile f(dirPath + QStringLiteral("/continuity.json"));
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write(payload);
-            if (f.commit())
+        ::chmod(QFile::encodeName(dirPath).constData(), 0700);
+        const QString finalPath = dirPath + QStringLiteral("/continuity.json");
+        const QByteArray tmpPath = QFile::encodeName(finalPath + QStringLiteral(".tmp.%1").arg(::getpid()));
+        ::unlink(tmpPath.constData());
+        const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            ::fchmod(fd, 0600);
+            const ssize_t written = ::write(fd, payload.constData(), static_cast<size_t>(payload.size()));
+            ::close(fd);
+            if (written == payload.size()
+                && ::rename(tmpPath.constData(), QFile::encodeName(finalPath).constData()) == 0) {
                 m_lastContinuityJson = payload;
+            } else {
+                ::unlink(tmpPath.constData());
+            }
         }
     };
     connect(this, &Backend::continuityChanged, this, writeContinuityFile);

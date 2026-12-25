@@ -9,7 +9,21 @@ import struct
 import sys
 import threading
 
-BRIDGE_SOCK = "/tmp/omalexy-browser-bridge.sock"
+def _runtime_sock_dir():
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    if xdg and os.path.isdir(xdg):
+        return xdg
+    return "/tmp"
+
+
+def _sock_path(name):
+    d = _runtime_sock_dir()
+    if d == "/tmp":
+        return f"/tmp/omalexy-{os.getuid()}-{name}"
+    return os.path.join(d, f"omalexy-{name}")
+
+
+BRIDGE_SOCK = _sock_path("browser-bridge.sock")
 write_lock = threading.Lock()
 pending_lock = threading.Lock()
 pending_map = {}
@@ -40,7 +54,7 @@ def write_native_message(obj):
 def send_to_omalexy(url, title):
     if not isinstance(url, str) or not (url.startswith("http://") or url.startswith("https://")):
         return False
-    sock_path = "/tmp/omalexy-instance"
+    sock_path = _sock_path("instance")
     if not os.path.exists(sock_path):
         return False
     payload = json.dumps({"url": url, "title": str(title or "")[:160]}, separators=(",", ":"))
@@ -97,7 +111,11 @@ def rpc_server():
     except OSError:
         pass
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(BRIDGE_SOCK)
+    old_umask = os.umask(0o077)
+    try:
+        srv.bind(BRIDGE_SOCK)
+    finally:
+        os.umask(old_umask)
     os.chmod(BRIDGE_SOCK, 0o600)
     srv.listen(16)
     while True:
