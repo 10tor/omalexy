@@ -250,8 +250,8 @@ void VoiceAgent::saveVoiceprint() const {
         bool writeOk = true;
         while (remaining > 0) {
             const ssize_t w = ::write(fd, ptr, static_cast<size_t>(remaining));
-            if (w < 0) {
-                if (errno == EINTR)
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR)
                     continue;
                 writeOk = false;
                 break;
