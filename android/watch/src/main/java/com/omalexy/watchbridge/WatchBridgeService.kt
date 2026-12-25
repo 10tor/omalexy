@@ -65,7 +65,7 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -92,7 +92,25 @@ class WatchBridgeService : Service() {
         const val EXTRA_FP = "fp"
     }
 
-    private val txExecutor = Executors.newSingleThreadExecutor()
+    private val controlTxQueue = LinkedBlockingQueue<JSONObject>()
+    private val bulkTxQueue = LinkedBlockingQueue<JSONObject>()
+    private val txSignal = Object()
+    private val writeLock = Any()
+    @Volatile private var txRunning = true
+    private val txThread = Thread({
+        while (txRunning) {
+            val next = controlTxQueue.poll() ?: bulkTxQueue.poll()
+            if (next != null) {
+                sendPacketDirect(next)
+                continue
+            }
+            synchronized(txSignal) {
+                if (txRunning && controlTxQueue.isEmpty() && bulkTxQueue.isEmpty()) {
+                    try { txSignal.wait(250L) } catch (_: InterruptedException) {}
+                }
+            }
+        }
+    }, "omalexy-watch-tx").apply { isDaemon = true; start() }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val connectSeq = AtomicLong(0L)
 
@@ -121,10 +139,10 @@ class WatchBridgeService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var screenThread: HandlerThread? = null
-    private var lastFrameSentMs = 0L
-    private var streamFps = 10
-    private var streamQuality = 55
-    private var pendingStreamStart = false
+    @Volatile private var lastFrameSentMs = 0L
+    @Volatile private var streamFps = 10
+    @Volatile private var streamQuality = 55
+    @Volatile private var pendingStreamStart = false
 
     private var cachedBtKeyboard = ""
     private var cachedBtMouse = ""
@@ -159,7 +177,6 @@ class WatchBridgeService : Service() {
             WatchState.statusText = "Foreground error: ${e.message}"
         }
 
-        acquireLocks()
         ContextCompat.registerReceiver(
             this,
             batteryReceiver,
@@ -189,7 +206,9 @@ class WatchBridgeService : Service() {
         } catch (_: Exception) {}
         releaseLocks()
         closeSocket()
-        txExecutor.shutdownNow()
+        txRunning = false
+        synchronized(txSignal) { txSignal.notifyAll() }
+        txThread.interrupt()
         super.onDestroy()
     }
 
@@ -210,8 +229,14 @@ class WatchBridgeService : Service() {
             ACTION_DISCOVER -> discoverLaptops()
             ACTION_DISCONNECT -> {
                 userDisconnected = true
+                connectSeq.incrementAndGet()
+                voiceRecording = false
+                pendingStreamStart = false
+                stopScreenCapture()
                 closeSocket()
+                releaseLocks()
                 WatchState.connected = false
+                WatchState.unlocked = false
                 WatchState.statusText = "Disconnected"
                 WatchState.notifyChanged()
                 updateNotification("Disconnected")
@@ -226,21 +251,26 @@ class WatchBridgeService : Service() {
         return START_STICKY
     }
 
-    @SuppressLint("WakelockTimeout")
     private fun acquireLocks() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "omalexy:watch_bridge_cpu").apply {
-                acquire()
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "omalexy:watch_bridge_cpu").apply {
+                    setReferenceCounted(false)
+                }
             }
+            // Bounded 15-minute wake lock (renewed while connected/streaming) avoids permanent drain.
+            wakeLock?.acquire(15 * 60 * 1000L)
         } catch (_: Exception) {}
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            @Suppress("DEPRECATION")
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "omalexy:watch_bridge_wifi").apply {
-                setReferenceCounted(false)
-                acquire()
+            if (wifiLock == null) {
+                @Suppress("DEPRECATION")
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "omalexy:watch_bridge_wifi").apply {
+                    setReferenceCounted(false)
+                }
             }
+            wifiLock?.let { if (!it.isHeld) it.acquire() }
         } catch (_: Exception) {}
     }
 
@@ -384,6 +414,7 @@ class WatchBridgeService : Service() {
 
                 socket = ssl
                 outStream = DataOutputStream(BufferedOutputStream(ssl.outputStream, 16 * 1024))
+                acquireLocks()
                 val input = DataInputStream(BufferedInputStream(ssl.inputStream, 32 * 1024))
 
                 val p = prefs()
@@ -410,13 +441,23 @@ class WatchBridgeService : Service() {
                 }
             } catch (e: Exception) {
                 if (seq == connectSeq.get()) {
+                    WatchState.statusText = "Link offline: ${e.message}"
+                }
+            } finally {
+                if (seq == connectSeq.get()) {
+                    closeSocket()
+                    releaseLocks()
                     WatchState.connected = false
                     WatchState.unlocked = false
-                    WatchState.statusText = "Link offline: ${e.message}"
-                    WatchState.notifyChanged()
                     stopScreenCapture()
-                    updateNotification("Reconnecting...")
-                    scheduleReconnect()
+                    if (!userDisconnected) {
+                        if (!WatchState.statusText.startsWith("Link offline")) {
+                            WatchState.statusText = "Link offline"
+                        }
+                        updateNotification("Reconnecting...")
+                        scheduleReconnect()
+                    }
+                    WatchState.notifyChanged()
                 }
             }
         }.start()
@@ -437,17 +478,25 @@ class WatchBridgeService : Service() {
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         outStream = null
+        controlTxQueue.clear()
+        bulkTxQueue.clear()
     }
 
     fun sendPacket(obj: JSONObject) {
-        txExecutor.execute { sendPacketDirect(obj) }
+        controlTxQueue.offer(obj)
+        synchronized(txSignal) { txSignal.notify() }
+    }
+
+    private fun sendBulkPacket(obj: JSONObject) {
+        bulkTxQueue.offer(obj)
+        synchronized(txSignal) { txSignal.notify() }
     }
 
     private fun sendPacketDirect(obj: JSONObject) {
-        val out = outStream ?: return
         try {
             val bytes = obj.toString().toByteArray(Charsets.UTF_8)
-            synchronized(out) {
+            synchronized(writeLock) {
+                val out = outStream ?: return
                 out.writeInt(bytes.size)
                 out.write(bytes)
                 out.flush()
@@ -477,7 +526,7 @@ class WatchBridgeService : Service() {
             }
         }
         if (schedule) {
-            txExecutor.execute {
+            mainHandler.post {
                 val sendDx: Double
                 val sendDy: Double
                 synchronized(mouseLock) {
@@ -488,7 +537,7 @@ class WatchBridgeService : Service() {
                     mouseFlushPending = false
                 }
                 if (kotlin.math.abs(sendDx) > 0.05 || kotlin.math.abs(sendDy) > 0.05) {
-                    sendPacketDirect(
+                    sendPacket(
                         JSONObject()
                             .put("type", "input.mouse_move")
                             .put("dx", sendDx)
@@ -669,7 +718,8 @@ class WatchBridgeService : Service() {
             return
         }
 
-        stopScreenCapture()
+        stopScreenCapture(notifyStopped = false)
+        lastFrameSentMs = 0L
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val proj = mpm.getMediaProjection(projResultCode, projResultData!!) ?: run {
@@ -688,11 +738,18 @@ class WatchBridgeService : Service() {
             screenThread = thread
             val handler = Handler(thread.looper)
 
+            var reusableBmp: Bitmap? = null
+            var reusableCropped: Bitmap? = null
+            val jpegOut = ByteArrayOutputStream(32 * 1024)
+
             val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
             imageReader = reader
             reader.setOnImageAvailableListener({ ir ->
                 val img = try { ir.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
                 try {
+                    if (!WatchState.connected) return@setOnImageAvailableListener
+                    // Backpressure: drop frame if a previous bulk frame/upload is still queued.
+                    if (bulkTxQueue.size > 1) return@setOnImageAvailableListener
                     val now = System.currentTimeMillis()
                     val minInterval = (1000L / streamFps.coerceAtLeast(1))
                     if (now - lastFrameSentMs < minInterval) return@setOnImageAvailableListener
@@ -703,20 +760,31 @@ class WatchBridgeService : Service() {
                     val pixelStride = plane.pixelStride
                     val rowStride = plane.rowStride
                     val rowPadding = rowStride - pixelStride * w
-                    val bmp = Bitmap.createBitmap(
-                        w + rowPadding / pixelStride,
-                        h,
-                        Bitmap.Config.ARGB_8888
-                    )
+                    val bmpW = w + rowPadding / pixelStride
+                    var bmp = reusableBmp
+                    if (bmp == null || bmp.isRecycled || bmp.width != bmpW || bmp.height != h) {
+                        bmp?.recycle()
+                        bmp = Bitmap.createBitmap(bmpW, h, Bitmap.Config.ARGB_8888)
+                        reusableBmp = bmp
+                    }
                     bmp.copyPixelsFromBuffer(buffer)
-                    val cropped = if (rowPadding > 0) Bitmap.createBitmap(bmp, 0, 0, w, h) else bmp
-                    val out = ByteArrayOutputStream()
-                    cropped.compress(Bitmap.CompressFormat.JPEG, streamQuality, out)
-                    if (cropped !== bmp) cropped.recycle()
-                    bmp.recycle()
+                    val target = if (rowPadding > 0) {
+                        var crop = reusableCropped
+                        if (crop == null || crop.isRecycled || crop.width != w || crop.height != h) {
+                            crop?.recycle()
+                            crop = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                            reusableCropped = crop
+                        }
+                        val c = android.graphics.Canvas(crop)
+                        c.drawBitmap(bmp, 0f, 0f, null)
+                        crop
+                    } else bmp
 
-                    val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                    sendPacket(
+                    jpegOut.reset()
+                    target.compress(Bitmap.CompressFormat.JPEG, streamQuality, jpegOut)
+
+                    val b64 = Base64.encodeToString(jpegOut.toByteArray(), Base64.NO_WRAP)
+                    sendBulkPacket(
                         JSONObject()
                             .put("type", "watch.screen_frame")
                             .put("jpegBase64", b64)
@@ -749,8 +817,9 @@ class WatchBridgeService : Service() {
         }
     }
 
-    private fun stopScreenCapture() {
+    private fun stopScreenCapture(notifyStopped: Boolean = true) {
         WatchState.screenStreaming = false
+        lastFrameSentMs = 0L
         try { virtualDisplay?.release() } catch (_: Exception) {}
         virtualDisplay = null
         try { imageReader?.close() } catch (_: Exception) {}
@@ -760,7 +829,7 @@ class WatchBridgeService : Service() {
         try { screenThread?.quitSafely() } catch (_: Exception) {}
         screenThread = null
         WatchState.notifyChanged()
-        if (WatchState.connected) {
+        if (notifyStopped && WatchState.connected) {
             sendPacket(JSONObject().put("type", "watch.screen_status").put("active", false))
         }
     }
@@ -1030,7 +1099,8 @@ class WatchBridgeService : Service() {
                 sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(3200)
             var recorder: AudioRecord? = null
-            val pcmOut = ByteArrayOutputStream()
+            // Reserve 44-byte WAV header up front so we patch sizes in place without copying PCM.
+            val wavOut = ByteArrayOutputStream(64 * 1024).apply { write(ByteArray(44)) }
             try {
                 recorder = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
@@ -1052,7 +1122,7 @@ class WatchBridgeService : Service() {
                     if (elapsed > 15000L) break
                     val n = recorder.read(buf, 0, buf.size)
                     if (n > 0) {
-                        pcmOut.write(buf, 0, n)
+                        wavOut.write(buf, 0, n)
                         var maxAmp = 0
                         var i = 0
                         while (i + 1 < n) {
@@ -1070,12 +1140,13 @@ class WatchBridgeService : Service() {
                         }
                     }
                 }
-                val pcmBytes = pcmOut.toByteArray()
+                val wavBytes = wavOut.toByteArray()
+                val pcmSize = (wavBytes.size - 44).coerceAtLeast(0)
                 val minBytes = (sampleRate * 2 * 65) / 100
-                if (speechStarted && pcmBytes.size >= minBytes) {
-                    val wav = wrapWavPcm16(pcmBytes, sampleRate)
-                    val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
-                    sendPacket(
+                if (speechStarted && pcmSize >= minBytes && WatchState.connected) {
+                    writeWavHeaderInPlace(wavBytes, pcmSize, sampleRate)
+                    val b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+                    sendBulkPacket(
                         JSONObject()
                             .put("type", "watch.voice_prompt")
                             .put("wavBase64", b64)
@@ -1098,28 +1169,23 @@ class WatchBridgeService : Service() {
         }.also { it.start() }
     }
 
-    private fun wrapWavPcm16(pcm: ByteArray, sampleRate: Int): ByteArray {
-        val totalDataLen = pcm.size + 36
+    private fun writeWavHeaderInPlace(out: ByteArray, pcmSize: Int, sampleRate: Int) {
+        val totalDataLen = pcmSize + 36
         val byteRate = sampleRate * 2
-        val header = ByteArray(44)
-        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
-        header[4] = (totalDataLen and 0xff).toByte(); header[5] = ((totalDataLen shr 8) and 0xff).toByte()
-        header[6] = ((totalDataLen shr 16) and 0xff).toByte(); header[7] = ((totalDataLen shr 24) and 0xff).toByte()
-        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
-        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
-        header[16] = 16; header[20] = 1; header[22] = 1
-        header[24] = (sampleRate and 0xff).toByte(); header[25] = ((sampleRate shr 8) and 0xff).toByte()
-        header[26] = ((sampleRate shr 16) and 0xff).toByte(); header[27] = ((sampleRate shr 24) and 0xff).toByte()
-        header[28] = (byteRate and 0xff).toByte(); header[29] = ((byteRate shr 8) and 0xff).toByte()
-        header[30] = ((byteRate shr 16) and 0xff).toByte(); header[31] = ((byteRate shr 24) and 0xff).toByte()
-        header[32] = 2; header[34] = 16
-        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
-        header[40] = (pcm.size and 0xff).toByte(); header[41] = ((pcm.size shr 8) and 0xff).toByte()
-        header[42] = ((pcm.size shr 16) and 0xff).toByte(); header[43] = ((pcm.size shr 24) and 0xff).toByte()
-        val out = ByteArray(44 + pcm.size)
-        System.arraycopy(header, 0, out, 0, 44)
-        System.arraycopy(pcm, 0, out, 44, pcm.size)
-        return out
+        out[0] = 'R'.code.toByte(); out[1] = 'I'.code.toByte(); out[2] = 'F'.code.toByte(); out[3] = 'F'.code.toByte()
+        out[4] = (totalDataLen and 0xff).toByte(); out[5] = ((totalDataLen shr 8) and 0xff).toByte()
+        out[6] = ((totalDataLen shr 16) and 0xff).toByte(); out[7] = ((totalDataLen shr 24) and 0xff).toByte()
+        out[8] = 'W'.code.toByte(); out[9] = 'A'.code.toByte(); out[10] = 'V'.code.toByte(); out[11] = 'E'.code.toByte()
+        out[12] = 'f'.code.toByte(); out[13] = 'm'.code.toByte(); out[14] = 't'.code.toByte(); out[15] = ' '.code.toByte()
+        out[16] = 16; out[20] = 1; out[22] = 1
+        out[24] = (sampleRate and 0xff).toByte(); out[25] = ((sampleRate shr 8) and 0xff).toByte()
+        out[26] = ((sampleRate shr 16) and 0xff).toByte(); out[27] = ((sampleRate shr 24) and 0xff).toByte()
+        out[28] = (byteRate and 0xff).toByte(); out[29] = ((byteRate shr 8) and 0xff).toByte()
+        out[30] = ((byteRate shr 16) and 0xff).toByte(); out[31] = ((byteRate shr 24) and 0xff).toByte()
+        out[32] = 2; out[34] = 16
+        out[36] = 'd'.code.toByte(); out[37] = 'a'.code.toByte(); out[38] = 't'.code.toByte(); out[39] = 'a'.code.toByte()
+        out[40] = (pcmSize and 0xff).toByte(); out[41] = ((pcmSize shr 8) and 0xff).toByte()
+        out[42] = ((pcmSize shr 16) and 0xff).toByte(); out[43] = ((pcmSize shr 24) and 0xff).toByte()
     }
 
     private fun createNotificationChannel() {

@@ -487,9 +487,7 @@ class WatchBridgeActivity : Activity() {
                 val dx = (x - lastMouseX).toDouble()
                 val dy = (y - lastMouseY).toDouble()
                 if (kotlin.math.abs(dx) > 0.2 || kotlin.math.abs(dy) > 0.2) {
-                    WatchBridgeService.instance?.sendPacket(
-                        JSONObject().put("type", "input.mouse_move").put("dx", dx * 1.6).put("dy", dy * 1.6)
-                    )
+                    WatchBridgeService.instance?.queueMouseMove(dx * 1.6, dy * 1.6)
                 }
             }
             lastMouseX = x

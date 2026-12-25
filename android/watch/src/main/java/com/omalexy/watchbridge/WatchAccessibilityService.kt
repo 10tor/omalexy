@@ -89,9 +89,14 @@ class WatchAccessibilityService : AccessibilityService() {
         }
 
         val pressed = (action == KeyEvent.ACTION_DOWN) && ((event.flags and KeyEvent.FLAG_CANCELED) == 0)
-        WatchBridgeService.instance?.sendRawKey(evdev, pressed, KeyEvent.keyCodeToString(event.keyCode))
+        val label = keyLabelCache.get(event.keyCode) ?: KeyEvent.keyCodeToString(event.keyCode).also {
+            keyLabelCache.put(event.keyCode, it)
+        }
+        WatchBridgeService.instance?.sendRawKey(evdev, pressed, label)
         return true
     }
+
+    private val keyLabelCache = android.util.SparseArray<String>()
 
     fun performTap(normX: Double, normY: Double) {
         wakeScreen()
