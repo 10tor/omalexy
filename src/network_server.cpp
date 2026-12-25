@@ -12,6 +12,7 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSemaphore>
 #include <QSslConfiguration>
 #include <QStandardPaths>
 #include <QThread>
@@ -587,23 +588,35 @@ void NetworkServer::onClientReadyRead(QSslSocket *socket) {
 
     client->rxBuffer.append(socket->readAll());
 
-    while (client->rxBuffer.size() >= 4) {
+    QVector<QByteArray> frames;
+    qsizetype offset = 0;
+    const qsizetype bufSize = client->rxBuffer.size();
+    while (bufSize - offset >= 4) {
         const quint32 frameLen = qFromBigEndian<quint32>(
-            reinterpret_cast<const uchar *>(client->rxBuffer.constData()));
+            reinterpret_cast<const uchar *>(client->rxBuffer.constData() + offset));
         if (frameLen == 0 || frameLen > kMaxFrameBytes) {
             socket->disconnectFromHost();
             return;
         }
-        if (client->rxBuffer.size() < static_cast<qsizetype>(4 + frameLen))
+        if (bufSize - offset < static_cast<qsizetype>(4 + frameLen))
+            break;
+
+        frames.append(client->rxBuffer.mid(offset + 4, static_cast<qsizetype>(frameLen)));
+        offset += static_cast<qsizetype>(4 + frameLen);
+    }
+    if (offset >= bufSize)
+        client->rxBuffer.clear();
+    else if (offset > 0)
+        client->rxBuffer.remove(0, offset);
+
+    QPointer<QSslSocket> sockGuard(socket);
+    for (const QByteArray &payload : std::as_const(frames)) {
+        if (!sockGuard || !m_clients.contains(sockGuard.data()))
             return;
-
-        const QByteArray payload = client->rxBuffer.mid(4, static_cast<qsizetype>(frameLen));
-        client->rxBuffer.remove(0, static_cast<qsizetype>(4 + frameLen));
-
         QJsonParseError err{};
         const QJsonDocument doc = QJsonDocument::fromJson(payload, &err);
         if (err.error == QJsonParseError::NoError && doc.isObject())
-            handlePacket(client, doc.object());
+            handlePacket(m_clients.value(sockGuard.data()), doc.object());
     }
 }
 
@@ -1944,39 +1957,57 @@ void NetworkServer::sendFileAsync(const QString &localPath, const QString &remot
 
     QPointer<NetworkServer> guard(this);
     QPointer<QSslSocket> sockGuard(m_activeClient->socket);
-    auto *locker = new QEventLoopLocker();
+    auto locker = std::make_shared<QEventLoopLocker>();
+    auto credits = std::make_shared<QSemaphore>(4);
 
-    auto *thread = QThread::create([guard, sockGuard, locker, id, localPath, name, total]() {
+    auto *thread = QThread::create([guard, sockGuard, locker, credits, id, localPath, name, total]() {
         QFile f(localPath);
         if (f.open(QIODevice::ReadOnly)) {
             qint64 sent = 0;
             while (!f.atEnd() && sockGuard && guard) {
-                const QByteArray chunk = f.read(kChunkSizeBytes);
-                if (chunk.isEmpty())
+                while (!credits->tryAcquire(1, 50)) {
+                    if (!sockGuard || !guard)
+                        break;
+                }
+                if (!sockGuard || !guard)
                     break;
+                const QByteArray chunk = f.read(kChunkSizeBytes);
+                if (chunk.isEmpty()) {
+                    credits->release();
+                    break;
+                }
                 sent += chunk.size();
                 const double pct = total > 0 ? static_cast<double>(sent) / total : 1.0;
                 const QString b64 = QString::fromLatin1(chunk.toBase64());
-                QMetaObject::invokeMethod(guard.data(), [guard, sockGuard, id, name, b64, pct]() {
-                    if (guard && sockGuard) {
-                        guard->sendJson(sockGuard.data(), QJsonObject{
-                            {"type", "file.chunk"},
-                            {"id", id},
-                            {"dataBase64", b64},
-                        });
-                        emit guard->fileTransferProgress(name, pct);
-                    }
-                }, Qt::BlockingQueuedConnection);
+                const bool posted = QMetaObject::invokeMethod(
+                    guard.data(),
+                    [guard, sockGuard, credits, id, name, b64, pct]() {
+                        if (guard && sockGuard) {
+                            guard->sendJson(sockGuard.data(), QJsonObject{
+                                {"type", "file.chunk"},
+                                {"id", id},
+                                {"dataBase64", b64},
+                            });
+                            emit guard->fileTransferProgress(name, pct);
+                        }
+                        credits->release();
+                    },
+                    Qt::QueuedConnection);
+                if (!posted) {
+                    credits->release();
+                    break;
+                }
             }
         }
-        QMetaObject::invokeMethod(guard.data(), [guard, sockGuard, locker, id, name]() {
-            if (guard && sockGuard) {
-                guard->sendJson(sockGuard.data(), QJsonObject{{"type", "file.complete"}, {"id", id}});
-                emit guard->fileTransferProgress(name, 1.0);
-                emit guard->activityLogged(tr("Sent file to device: %1").arg(name), false);
-            }
-            delete locker;
-        }, Qt::QueuedConnection);
+        if (guard) {
+            QMetaObject::invokeMethod(guard.data(), [guard, sockGuard, locker, id, name]() {
+                if (guard && sockGuard) {
+                    guard->sendJson(sockGuard.data(), QJsonObject{{"type", "file.complete"}, {"id", id}});
+                    emit guard->fileTransferProgress(name, 1.0);
+                    emit guard->activityLogged(tr("Sent file to device: %1").arg(name), false);
+                }
+            }, Qt::QueuedConnection);
+        }
     });
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start();

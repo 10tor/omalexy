@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QVariantList>
 #include <QVariantMap>
 #include <memory>
@@ -410,6 +411,7 @@ private:
     std::unique_ptr<VoiceAgent> m_voiceAgent;
     std::unique_ptr<NetworkServer> m_server;
     std::unique_ptr<PhoneFuse> m_phoneFuse;
+    QThreadPool m_voiceStatsPool;
 
     bool m_autoMountPhoneFiles = true;
     bool m_startServerEnabled = false;

@@ -9,9 +9,11 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QProcess>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QUrl>
 #include <QWindow>
 
@@ -43,7 +45,11 @@ Backend::Backend(const Options &opts, QObject *parent) : QObject(parent) {
     init(resolved);
 }
 
-Backend::~Backend() = default;
+Backend::~Backend() {
+    m_voiceStatsPool.clear();
+    // Drain completely before m_bridge and this are destroyed (readSystemStats is bounded by 400ms).
+    m_voiceStatsPool.waitForDone();
+}
 
 QString Backend::defaultApkPath() {
     const QString appDir = QCoreApplication::applicationDirPath();
@@ -61,6 +67,7 @@ QString Backend::defaultApkPath() {
 }
 
 void Backend::init(const Options &opts) {
+    m_voiceStatsPool.setMaxThreadCount(1);
     if (opts.filePicker) {
         m_picker = opts.filePicker;
     } else {
@@ -331,10 +338,15 @@ void Backend::init(const Options &opts) {
             m_phoneCameraLocked = false;
             m_phoneCameraUnlockError.clear();
         }
+        QImage decoded;
         if (m_cameraProvider)
-            m_cameraProvider->setFrame(jpeg);
-        if (m_bridge->webcamActive())
-            m_bridge->feedVirtualWebcamFrame(jpeg);
+            decoded = m_cameraProvider->setFrame(jpeg);
+        if (m_bridge->webcamActive()) {
+            if (!decoded.isNull())
+                m_bridge->feedVirtualWebcamFrame(decoded);
+            else
+                m_bridge->feedVirtualWebcamFrame(jpeg);
+        }
         ++m_cameraFrameCounter;
         emit cameraChanged();
     });
@@ -1099,29 +1111,49 @@ bool Backend::tryFastVoiceIntent(const QString &prompt) {
         return replyFast(QStringLiteral("Today is %1.").arg(QDateTime::currentDateTime().toString("dddd, MMMM d")));
     }
 
-    // Laptop / device / system status
+    // Laptop / device / system status (offloaded so readSystemStats never blocks GUI thread)
     if (low.contains("system status") || low.contains("device status") || low.contains("laptop status")
         || low.contains("battery") || (low.contains("cpu") && low.contains("ram"))
         || low.contains("how is my laptop")) {
-        const QVariantMap st = m_bridge->readSystemStats();
-        const int cpu = st.value("cpuPercent", -1).toInt();
-        const int mem = st.value("memPercent", -1).toInt();
-        const int bat = st.value("batteryPercent", -1).toInt();
-        const bool ac = st.value("acOnline", false).toBool();
-        const int temp = st.value("cpuTempC", -1).toInt();
-        QStringList parts;
-        if (cpu >= 0)
-            parts << QStringLiteral("CPU is at %1 percent").arg(cpu);
-        if (mem >= 0)
-            parts << QStringLiteral("memory at %1 percent").arg(mem);
-        if (bat >= 0)
-            parts << QStringLiteral("laptop battery is %1 percent%2").arg(bat).arg(ac ? QStringLiteral(" and charging") : QString());
-        if (temp > 0)
-            parts << QStringLiteral("%1 degrees").arg(temp);
-        if (m_watchBattery >= 0)
-            parts << QStringLiteral("watch battery is %1 percent").arg(m_watchBattery);
-        if (!parts.isEmpty())
-            return replyFast(parts.join(QStringLiteral(", ")) + QStringLiteral("."));
+        QPointer<Backend> guard(this);
+        DesktopBridge *bridge = m_bridge.get();
+        const quint64 voiceSeq = m_voiceSeq;
+        const int watchBat = m_watchBattery;
+        // Lifetime invariant: ~Backend() calls m_voiceStatsPool.waitForDone()
+        // before m_bridge or this are destroyed.
+        m_voiceStatsPool.start([guard, bridge, voiceSeq, watchBat]() {
+            const QVariantMap st = bridge->readSystemStats();
+            const int cpu = st.value("cpuPercent", -1).toInt();
+            const int mem = st.value("memPercent", -1).toInt();
+            const int bat = st.value("batteryPercent", -1).toInt();
+            const bool ac = st.value("acOnline", false).toBool();
+            const int temp = st.value("cpuTempC", -1).toInt();
+            QStringList parts;
+            if (cpu >= 0)
+                parts << QStringLiteral("CPU is at %1 percent").arg(cpu);
+            if (mem >= 0)
+                parts << QStringLiteral("memory at %1 percent").arg(mem);
+            if (bat >= 0)
+                parts << QStringLiteral("laptop battery is %1 percent%2").arg(bat).arg(ac ? QStringLiteral(" and charging") : QString());
+            if (temp > 0)
+                parts << QStringLiteral("%1 degrees").arg(temp);
+            if (watchBat >= 0)
+                parts << QStringLiteral("watch battery is %1 percent").arg(watchBat);
+            if (parts.isEmpty())
+                return;
+            const QString msg = parts.join(QStringLiteral(", ")) + QStringLiteral(".");
+            if (!guard)
+                return;
+            QMetaObject::invokeMethod(guard.data(), [guard, voiceSeq, msg]() {
+                if (!guard || voiceSeq != guard->m_voiceSeq)
+                    return;
+                guard->m_voiceLastReply = msg;
+                emit guard->voiceChanged();
+                guard->pushLog(guard->tr("Watch voice fast-reply: %1").arg(msg), false);
+                guard->speakOnWatch(msg);
+            }, Qt::QueuedConnection);
+        });
+        return true;
     }
 
     // Instant Hyprland workspaces, Brave URLs, apps, and live browser Search+Play

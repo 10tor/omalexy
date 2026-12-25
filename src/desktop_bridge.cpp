@@ -32,11 +32,13 @@
 #include <QJsonObject>
 #include <QMimeData>
 #include <QMutexLocker>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
 #include <QThread>
+#include <QThreadPool>
 #include <QUrl>
 #include <QUuid>
 #include <QtMath>
@@ -217,9 +219,13 @@ DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
         m_lastClipboardText = cb->text();
         connect(cb, &QClipboard::dataChanged, this, &DesktopBridge::onClipboardChanged);
     }
+    m_clipboardPool.setMaxThreadCount(1);
 }
 
 DesktopBridge::~DesktopBridge() {
+    ++m_clipboardEncodeSeq;
+    m_clipboardPool.clear();
+    m_clipboardPool.waitForDone();
     closeIncomingCallNotification();
     stopCallRing();
     stopLiveScreen();
@@ -261,18 +267,15 @@ void DesktopBridge::refreshTools() {
     const QString nextScrcpy = findScrcpyBinary();
     const QString nextGrim = findGrimBinary();
     const QString nextGst = QStandardPaths::findExecutable(QStringLiteral("gst-launch-1.0"));
-    const QString nextFfmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
     const QString nextPwCat = QStandardPaths::findExecutable(QStringLiteral("pw-cat"));
     const QString nextMenu = findOmarchyMenuBinary();
     if (nextAdb != m_adbPath || nextScrcpy != m_scrcpyPath
         || nextGrim != m_grimPath || nextGst != m_gstPath
-        || nextFfmpeg != m_ffmpegPath
         || nextPwCat != m_pwCatPath || nextMenu != m_omarchyMenuPath) {
         m_adbPath = nextAdb;
         m_scrcpyPath = nextScrcpy;
         m_grimPath = nextGrim;
         m_gstPath = nextGst;
-        m_ffmpegPath = nextFfmpeg;
         m_pwCatPath = nextPwCat;
         m_omarchyMenuPath = nextMenu;
         m_grimAvailableFlag.store(!m_grimPath.isEmpty());
@@ -307,7 +310,10 @@ QString DesktopBridge::clipboardText() const {
 void DesktopBridge::setClipboardImage(const QByteArray &pngBytes, const QString &hashHex) {
     if (pngBytes.isEmpty())
         return;
-    QImage img = QImage::fromData(pngBytes, "PNG");
+    const bool looksJpeg = pngBytes.size() >= 2
+        && static_cast<unsigned char>(pngBytes[0]) == 0xFF
+        && static_cast<unsigned char>(pngBytes[1]) == 0xD8;
+    QImage img = QImage::fromData(pngBytes, looksJpeg ? "JPEG" : "PNG");
     if (img.isNull())
         img = QImage::fromData(pngBytes);
     if (img.isNull())
@@ -321,8 +327,21 @@ void DesktopBridge::setClipboardImage(const QByteArray &pngBytes, const QString 
     if (!cb)
         return;
     m_suppressNextClipboard = true;
+    ++m_clipboardEncodeSeq;
     m_lastClipboardImageHash = h;
     cb->setImage(img);
+}
+
+static QByteArray encodeClipboardImagePng(QImage img) {
+    if (img.isNull())
+        return {};
+    if (img.width() > 2560 || img.height() > 2560)
+        img = img.scaled(2560, 2560, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    QByteArray out;
+    QBuffer buf(&out);
+    buf.open(QIODevice::WriteOnly);
+    img.save(&buf, "PNG");
+    return out;
 }
 
 QByteArray DesktopBridge::clipboardImagePng() const {
@@ -335,15 +354,7 @@ QByteArray DesktopBridge::clipboardImagePng() const {
     QImage img = qvariant_cast<QImage>(md->imageData());
     if (img.isNull())
         img = cb->image();
-    if (img.isNull())
-        return {};
-    if (img.width() > 2560 || img.height() > 2560)
-        img = img.scaled(2560, 2560, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    QByteArray out;
-    QBuffer buf(&out);
-    buf.open(QIODevice::WriteOnly);
-    img.save(&buf, "PNG");
-    return out;
+    return encodeClipboardImagePng(std::move(img));
 }
 
 void DesktopBridge::onClipboardChanged() {
@@ -354,24 +365,43 @@ void DesktopBridge::onClipboardChanged() {
         return;
     if (m_suppressNextClipboard) {
         m_suppressNextClipboard = false;
+        ++m_clipboardEncodeSeq;
         return;
     }
     const QMimeData *md = cb->mimeData();
     if (md && md->hasImage()) {
-        const QByteArray png = clipboardImagePng();
-        if (!png.isEmpty() && png.size() <= 6 * 1024 * 1024) {
-            const QString hash = QString::fromLatin1(
-                QCryptographicHash::hash(png, QCryptographicHash::Sha256).toHex());
-            if (hash != m_lastClipboardImageHash) {
-                m_lastClipboardImageHash = hash;
-                emit clipboardImageChangedByUser(png, hash);
-                return;
-            }
+        QImage img = qvariant_cast<QImage>(md->imageData());
+        if (img.isNull())
+            img = cb->image();
+        if (!img.isNull()) {
+            const quint64 seq = ++m_clipboardEncodeSeq;
+            QPointer<DesktopBridge> guard(this);
+            m_clipboardPool.start([guard, this, seq, img]() mutable {
+                if (seq != m_clipboardEncodeSeq.load())
+                    return;
+                const QByteArray png = encodeClipboardImagePng(std::move(img));
+                if (png.isEmpty() || png.size() > 6 * 1024 * 1024)
+                    return;
+                const QString hash = QString::fromLatin1(
+                    QCryptographicHash::hash(png, QCryptographicHash::Sha256).toHex());
+                if (seq != m_clipboardEncodeSeq.load())
+                    return;
+                QMetaObject::invokeMethod(this, [guard, seq, png, hash]() {
+                    if (!guard || seq != guard->m_clipboardEncodeSeq.load())
+                        return;
+                    if (hash == guard->m_lastClipboardImageHash)
+                        return;
+                    guard->m_lastClipboardImageHash = hash;
+                    emit guard->clipboardImageChangedByUser(png, hash);
+                }, Qt::QueuedConnection);
+            });
+            return;
         }
     }
     const QString text = cb->text();
     if (text.isEmpty() || text == m_lastClipboardText)
         return;
+    ++m_clipboardEncodeSeq;
     m_lastClipboardText = text;
     emit clipboardChangedByUser(text);
 }
@@ -2250,7 +2280,9 @@ QByteArray DesktopBridge::extractLatestJpegFrame(QByteArray *buffer) {
         latest = buffer->mid(soi, (eoi + 2) - soi);
         consumed = eoi + 2;
     }
-    if (consumed > 0)
+    if (consumed >= buffer->size())
+        buffer->clear();
+    else if (consumed > 0)
         buffer->remove(0, consumed);
     else if (buffer->size() > 4 * 1024 * 1024)
         buffer->clear();
@@ -2269,14 +2301,14 @@ void DesktopBridge::startLiveScreen(const QString &monitor, double scale, int qu
     m_screenFrameCallback = std::move(onFrame);
     const quint64 seq = ++m_screenStreamSeq;
 
-    // Prefer the persistent PipeWire/ffmpeg pipeline for every frame rate:
+    // Prefer the persistent PipeWire GStreamer jpegenc pipeline for every frame rate:
     // the grim fallback forks a new process and encodes every frame, so
     // restricting PipeWire to >15 FPS made the default 10 FPS stream 10x
     // heavier. Explicit env overrides remain available for troubleshooting.
     const bool pipewireExplicitlyDisabled = qEnvironmentVariableIsSet("OMALEXY_PIPEWIRE_SCREEN")
         && qEnvironmentVariableIntValue("OMALEXY_PIPEWIRE_SCREEN") == 0;
     const bool grimForced = qEnvironmentVariableIntValue("OMALEXY_GRIM_SCREEN") == 1;
-    const bool canPipeWire = !m_gstPath.isEmpty() && !m_ffmpegPath.isEmpty()
+    const bool canPipeWire = !m_gstPath.isEmpty()
         && qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")
         && !pipewireExplicitlyDisabled && !grimForced;
 
@@ -2506,7 +2538,7 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
 
     const int outW = qMax(320, (qRound(monW * m_screenScale) / 2) * 2);
     const int outH = qMax(200, (qRound(monH * m_screenScale) / 2) * 2);
-    const int mjpegQ = qBound(2, 31 - (m_screenQuality * 29) / 100, 31);
+    const int jpegQuality = qBound(25, m_screenQuality, 90);
     const int childFd = ::dup(fd);
     if (childFd < 0) {
         startGrimScreenLoop();
@@ -2520,19 +2552,25 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
         ::fcntl(childFd, F_SETFD, 0);
     });
 
-    const QString cmd = QStringLiteral(
-        "\"$1\" -q pipewiresrc fd=%1 path=%2 do-timestamp=true "
-        "! videorate ! video/x-raw,framerate=%3/1 "
-        "! videoscale ! video/x-raw,width=%4,height=%5 "
-        "! videoconvert ! video/x-raw,format=BGRx ! fdsink fd=1 "
-        "| \"$2\" -loglevel error -f rawvideo -pix_fmt bgr0 -s %4x%5 -r %3 -i - "
-        "-c:v mjpeg -q:v %6 -f image2pipe -")
-        .arg(childFd)
-        .arg(nodeId)
-        .arg(m_screenFps)
-        .arg(outW)
-        .arg(outH)
-        .arg(mjpegQ);
+    // Encode JPEG directly inside GStreamer instead of piping raw BGRx through
+    // /bin/sh to a separate ffmpeg process (removes shell + IPC copy + extra convert).
+    const QStringList args = {
+        QStringLiteral("-q"),
+        QStringLiteral("pipewiresrc"),
+        QStringLiteral("fd=%1").arg(childFd),
+        QStringLiteral("path=%1").arg(nodeId),
+        QStringLiteral("do-timestamp=true"),
+        QStringLiteral("!"), QStringLiteral("videorate"),
+        QStringLiteral("!"), QStringLiteral("video/x-raw,framerate=%1/1").arg(m_screenFps),
+        QStringLiteral("!"), QStringLiteral("videoscale"),
+        QStringLiteral("!"), QStringLiteral("video/x-raw,width=%1,height=%2").arg(outW).arg(outH),
+        QStringLiteral("!"), QStringLiteral("videoconvert"),
+        QStringLiteral("!"), QStringLiteral("video/x-raw,format=I420"),
+        QStringLiteral("!"), QStringLiteral("jpegenc"),
+        QStringLiteral("quality=%1").arg(jpegQuality),
+        QStringLiteral("!"), QStringLiteral("fdsink"),
+        QStringLiteral("fd=1"),
+    };
 
     connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
         if (m_pipewireScreenProc != proc || !m_screenFrameCallback)
@@ -2552,7 +2590,7 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
                     startGrimScreenLoop();
             });
 
-    proc->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), cmd, QStringLiteral("omalexy-pw"), m_gstPath, m_ffmpegPath});
+    proc->start(m_gstPath, args);
     ::close(childFd);
 }
 
@@ -2564,7 +2602,7 @@ void DesktopBridge::stopLiveScreen() {
     m_liveScreenFlag.store(false);
     m_mjpegStreamBuf.clear();
     stopOwnedProcess(m_screenProc, this, false, 0);
-    stopOwnedProcess(m_pipewireScreenProc, this, true, 400);
+    stopOwnedProcess(m_pipewireScreenProc, this, false, 400);
     if (!m_screenCastSessionPath.isEmpty()) {
         QDBusMessage closeMsg = QDBusMessage::createMethodCall(
             QStringLiteral("org.freedesktop.portal.Desktop"),
@@ -2635,10 +2673,17 @@ void DesktopBridge::feedVirtualWebcamFrame(const QByteArray &jpegBytes) {
         return;
     if (m_webcamProc->bytesToWrite() > 640 * 480 * 3 * 2)
         return;
+    const QImage img = QImage::fromData(jpegBytes, "JPEG");
+    if (!img.isNull())
+        feedVirtualWebcamFrame(img);
+}
 
-    QImage img = QImage::fromData(jpegBytes, "JPEG");
-    if (img.isNull())
+void DesktopBridge::feedVirtualWebcamFrame(const QImage &img) {
+    if (img.isNull() || !m_webcamProc || m_webcamProc->state() != QProcess::Running)
         return;
+    if (m_webcamProc->bytesToWrite() > 640 * 480 * 3 * 2)
+        return;
+
     const QImage scaled = (img.size() == QSize(640, 480)
                                ? img
                                : img.scaled(640, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation))
