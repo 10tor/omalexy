@@ -90,10 +90,13 @@ class TerminalCanvasView(context: Context) : View(context) {
 
     private var cursorBlinkOn = true
     private val blinkHandler = Handler(Looper.getMainLooper())
+    private fun isBlinkCursorStyle(style: Int): Boolean =
+        style == 0 || style == 1 || style == 3 || style == 5
+
     private val blinkRunnable = object : Runnable {
         override fun run() {
             val snap = cachedSnapshot
-            val shouldBlink = scrollOffsetRows == 0 && (snap == null || (snap.cursorVisible && snap.cursorStyle in intArrayOf(0, 1, 3, 5)))
+            val shouldBlink = scrollOffsetRows == 0 && (snap == null || (snap.cursorVisible && isBlinkCursorStyle(snap.cursorStyle)))
             if (shouldBlink) {
                 cursorBlinkOn = !cursorBlinkOn
                 invalidate()
@@ -606,7 +609,7 @@ class TerminalCanvasView(context: Context) : View(context) {
             val cursorGlobalIdx = sbSize + snap.cursorY
             val vy = cursorGlobalIdx - firstVisibleGlobalRow
             if (vy in 0 until snap.rows && snap.cursorX in 0 until snap.cols) {
-                val isBlinkStyle = snap.cursorStyle == 0 || snap.cursorStyle == 1 || snap.cursorStyle == 3 || snap.cursorStyle == 5
+                val isBlinkStyle = isBlinkCursorStyle(snap.cursorStyle)
                 val drawSolid = !isBlinkStyle || cursorBlinkOn || !hasFocus()
                 val left = startX + snap.cursorX * charWidth
                 val top = startY + vy * lineHeight

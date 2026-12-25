@@ -50,6 +50,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.conflate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -409,13 +410,23 @@ fun OmarchyLiveOutputSheet(
         if (finished || currentOutput.isBlank()) emptyList() else currentOutput.split('\n')
     }
 
-    LaunchedEffect(currentOutput.length, finished) {
-        kotlinx.coroutines.delay(40L)
-        if (finished) {
-            scrollState.scrollTo(scrollState.maxValue)
-        } else if (outputLines.isNotEmpty()) {
-            listState.scrollToItem(outputLines.lastIndex)
-        }
+    val latestOutputLines = androidx.compose.runtime.rememberUpdatedState(outputLines)
+    val latestFinished = androidx.compose.runtime.rememberUpdatedState(finished)
+    LaunchedEffect(Unit) {
+        androidx.compose.runtime.snapshotFlow { Pair(output().length, latestFinished.value) }
+            .conflate()
+            .collect { (_, isDone) ->
+                if (isDone) {
+                    androidx.compose.runtime.withFrameNanos {}
+                    scrollState.scrollTo(scrollState.maxValue)
+                } else {
+                    val lines = latestOutputLines.value
+                    if (lines.isNotEmpty()) {
+                        listState.scrollToItem(lines.lastIndex)
+                    }
+                }
+                kotlinx.coroutines.delay(32L)
+            }
     }
 
     ModalBottomSheet(

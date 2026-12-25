@@ -120,10 +120,12 @@ class VtTerminalBuffer(
     private var altScreen = MutableList(rows) { TermRow(cols) }
     // Ring buffer of scrollback rows: O(1) indexed access in snapshot() and
     // row recycling when capacity is reached.
-    private val scrollbackRing = arrayOfNulls<TermRow>(maxScrollback.coerceAtLeast(1))
+    private var scrollbackRing = arrayOfNulls<TermRow>(maxScrollback.coerceAtLeast(1))
     private var sbHead = 0
     private var sbCount = 0
     private var recycledRow: TermRow? = null
+    private var csiParamInts = IntArray(16)
+    private var csiParamHasValue = BooleanArray(16)
     private var usingAlt = false
 
     private fun clearScrollback() {
@@ -656,43 +658,51 @@ class VtTerminalBuffer(
         val hasSpaceSuffix = (suffixEnd - end == 1 && raw[end] == ' ')
         val body = if (start == 0 && end == raw.length) raw else raw.substring(start, end)
 
-        // Parse numeric CSI parameters without allocating split()/takeWhile() lists.
-        val paramInts = IntArray(max(1, body.count { it == ';' } + 1))
-        val paramHasValue = BooleanArray(paramInts.size)
+        // Parse numeric CSI parameters into reusable scratch arrays (zero alloc for common escapes).
         var paramCount = 0
         if (body.isNotEmpty()) {
+            val needed = max(1, body.count { it == ';' } + 1)
+            if (csiParamInts.size < needed) {
+                csiParamInts = IntArray(needed)
+                csiParamHasValue = BooleanArray(needed)
+            }
             var idx = 0
             while (idx <= body.length) {
                 val semi = body.indexOf(';', idx)
                 val tokEnd = if (semi < 0) body.length else semi
                 var valAcc = 0
-                var hasDigit = false
+                var overflow = false
                 var k = idx
                 while (k < tokEnd) {
                     val ch = body[k]
                     if (ch in '0'..'9') {
-                        valAcc = (valAcc * 10) + (ch - '0')
-                        hasDigit = true
+                        val digit = ch - '0'
+                        if (valAcc > (Int.MAX_VALUE - digit) / 10) {
+                            overflow = true
+                        } else {
+                            valAcc = valAcc * 10 + digit
+                        }
                         k++
                     } else {
                         break
                     }
                 }
-                paramInts[paramCount] = valAcc
-                paramHasValue[paramCount] = hasDigit
+                val validInt = (k == tokEnd && k > idx && !overflow)
+                csiParamInts[paramCount] = if (validInt) valAcc else 0
+                csiParamHasValue[paramCount] = validInt
                 paramCount++
                 if (semi < 0) break
                 idx = semi + 1
             }
         }
         fun p(idx: Int, default: Int): Int {
-            if (idx >= paramCount || !paramHasValue[idx]) return default
-            val v = paramInts[idx]
+            if (idx >= paramCount || !csiParamHasValue[idx]) return default
+            val v = csiParamInts[idx]
             return if (v == 0 && default > 0) default else v
         }
         fun pZero(idx: Int, default: Int = 0): Int {
-            if (idx >= paramCount || !paramHasValue[idx]) return default
-            return paramInts[idx]
+            if (idx >= paramCount || !csiParamHasValue[idx]) return default
+            return csiParamInts[idx]
         }
 
         if (prefixChar == '?') {
@@ -700,8 +710,8 @@ class VtTerminalBuffer(
             val set = finalChar == 'h'
             if (finalChar == 'h' || finalChar == 'l') {
                 for (i in 0 until count) {
-                    if (paramCount > 0 && !paramHasValue[i]) continue
-                    handleDecPrivateMode(if (paramCount == 0) 0 else paramInts[i], set)
+                    if (paramCount > 0 && !csiParamHasValue[i]) continue
+                    handleDecPrivateMode(if (paramCount == 0) 0 else csiParamInts[i], set)
                 }
             }
             return
@@ -952,30 +962,37 @@ class VtTerminalBuffer(
         if (body.indexOf(':') < 0) {
             val len = body.length
             var idx = 0
-            fun nextCode(): Int {
-                if (idx > len) return -1
-                val semi = body.indexOf(';', idx)
+            fun peekCodeAt(pos: Int): Pair<Int, Int> {
+                if (pos > len) return Pair(-1, pos)
+                val semi = body.indexOf(';', pos)
                 val tokEnd = if (semi < 0) len else semi
+                val nextIdx = if (semi < 0) len + 1 else semi + 1
+                if (tokEnd == pos) return Pair(0, nextIdx)
                 var value = 0
-                var hasDigit = false
-                var k = idx
+                var overflow = false
+                var k = pos
                 while (k < tokEnd) {
                     val ch = body[k]
                     if (ch in '0'..'9') {
-                        value = value * 10 + (ch - '0')
-                        hasDigit = true
+                        val digit = ch - '0'
+                        if (value > (Int.MAX_VALUE - digit) / 10) {
+                            overflow = true
+                        } else {
+                            value = value * 10 + digit
+                        }
                         k++
                     } else {
-                        hasDigit = false
                         break
                     }
                 }
-                idx = if (semi < 0) len + 1 else semi + 1
-                return if (hasDigit || tokEnd == idx - 1) value else 0
+                val parsed = if (k == tokEnd && !overflow) value else 0
+                return Pair(parsed, nextIdx)
             }
             while (idx <= len) {
-                when (val code = nextCode()) {
-                    -1 -> break
+                val (code, nextIdx) = peekCodeAt(idx)
+                idx = nextIdx
+                if (code == -1) break
+                when (code) {
                     0 -> {
                         curFg = COLOR_DEFAULT
                         curBg = COLOR_DEFAULT
@@ -1000,17 +1017,19 @@ class VtTerminalBuffer(
                     in 100..107 -> curBg = indexedColor(code - 100 + 8)
                     38, 48 -> {
                         val isFg = code == 38
-                        val kind = nextCode()
+                        val (kind, afterKind) = peekCodeAt(idx)
                         if (kind == 5) {
-                            val c = nextCode()
+                            val (c, afterC) = peekCodeAt(afterKind)
                             if (c >= 0) {
+                                idx = afterC
                                 if (isFg) curFg = indexedColor(c) else curBg = indexedColor(c)
                             }
                         } else if (kind == 2) {
-                            val r = nextCode()
-                            val g = nextCode()
-                            val b = nextCode()
+                            val (r, afterR) = peekCodeAt(afterKind)
+                            val (g, afterG) = peekCodeAt(afterR)
+                            val (b, afterB) = peekCodeAt(afterG)
                             if (r >= 0 && g >= 0 && b >= 0) {
+                                idx = afterB
                                 if (isFg) curFg = rgbColor(r, g, b) else curBg = rgbColor(r, g, b)
                             }
                         }
