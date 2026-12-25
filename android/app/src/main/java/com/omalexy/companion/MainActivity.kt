@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -250,7 +251,8 @@ class MainActivity : AppCompatActivity() {
         val omarchyTermTitle by LinkState.omarchyTermTitle.collectAsState()
         val omarchyTermOutputState = LinkState.omarchyTermOutput.collectAsState()
         val laptopTheme by LinkState.laptopTheme.collectAsState()
-        val laptopStats by LinkState.laptopStats.collectAsState()
+        val activeModifiersSet by remember { derivedStateOf { activeModifiers.toSet() } }
+        val laptopStatsState = LinkState.laptopStats.collectAsState()
         val mediaState by LinkState.mediaState.collectAsState()
         val midiAvailable by LinkState.midiAvailable.collectAsState()
         val laptopScreenshot by LinkState.laptopScreenshot.collectAsState()
@@ -339,9 +341,9 @@ class MainActivity : AppCompatActivity() {
             ).count { !it }
         }
 
-        val monitors = remember(laptopStats) {
+        val monitors = remember(laptopStatsState.value) {
             val list = mutableListOf<String>()
-            val arr = laptopStats?.optJSONArray("monitors")
+            val arr = laptopStatsState.value?.optJSONArray("monitors")
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val m = arr.optJSONObject(i)?.optString("name").orEmpty()
@@ -724,7 +726,7 @@ class MainActivity : AppCompatActivity() {
                                                     JSONObject().put("type", "input.mouse_click").put("button", btn).put("down", true).put("up", true)
                                                 )
                                             },
-                                            activeModifiers = activeModifiers.toSet(),
+                                            activeModifiers = activeModifiersSet,
                                             onToggleModifier = { mod ->
                                                 if (activeModifiers.contains(mod)) activeModifiers.remove(mod) else activeModifiers.add(mod)
                                             },
@@ -834,7 +836,7 @@ class MainActivity : AppCompatActivity() {
                                         )
                                     } else {
                                         RemoteScreen(
-                                            stats = laptopStats,
+                                            stats = laptopStatsState.value,
                                             media = mediaState,
                                             screenshot = laptopScreenshot,
                                             customCommands = customCommands,
@@ -1067,7 +1069,7 @@ class MainActivity : AppCompatActivity() {
                                 .edit().putBoolean("fs_overlay_enabled", next).apply()
                         },
                         liveScreenBitmapState = liveScreenBitmapState,
-                        activeModifiers = activeModifiers.toSet(),
+                        activeModifiers = activeModifiersSet,
                         onToggleModifier = { mod ->
                             if (activeModifiers.contains(mod)) activeModifiers.remove(mod) else activeModifiers.add(mod)
                         },
@@ -1098,7 +1100,7 @@ class MainActivity : AppCompatActivity() {
                             )
                         },
                         onVolumeDelta = { delta ->
-                            val cur = laptopStats?.optInt("volumePercent", 50) ?: 50
+                            val cur = LinkState.laptopStats.value?.optInt("volumePercent", 50) ?: 50
                             val next = (cur + delta).coerceIn(0, 150)
                             LinkService.instance?.sendPrivilegedPacket(JSONObject().put("type", "system.volume").put("percent", next))
                         },
@@ -1177,7 +1179,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
         lifecycleScope.launch {
-            LinkState.laptopBtAddress.collectLatest { refreshPermissionState() }
+            var lastBtAddr = ""
+            LinkState.laptopBtAddress.collectLatest { addr ->
+                if (addr != lastBtAddr) {
+                    lastBtAddr = addr
+                    refreshPermissionState()
+                }
+            }
         }
         lifecycleScope.launch {
             LinkState.unlocked.collectLatest { unlocked ->

@@ -22,6 +22,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
@@ -399,10 +402,20 @@ fun OmarchyLiveOutputSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var replyText by remember { mutableStateOf("") }
     val scrollState = rememberScrollState()
+    val listState = rememberLazyListState()
     val currentOutput = output()
+    val finished = remember(currentOutput) { currentOutput.contains("[Finished") }
+    val outputLines = remember(currentOutput, finished) {
+        if (finished || currentOutput.isBlank()) emptyList() else currentOutput.split('\n')
+    }
 
-    LaunchedEffect(currentOutput) {
-        scrollState.animateScrollTo(scrollState.maxValue)
+    LaunchedEffect(currentOutput.length, finished) {
+        kotlinx.coroutines.delay(40L)
+        if (finished) {
+            scrollState.scrollTo(scrollState.maxValue)
+        } else if (outputLines.isNotEmpty()) {
+            listState.scrollToItem(outputLines.lastIndex)
+        }
     }
 
     ModalBottomSheet(
@@ -431,7 +444,6 @@ fun OmarchyLiveOutputSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        val finished = currentOutput.contains("[Finished")
                         StatusDot(color = if (finished) p.success else p.link, size = 6.dp)
                         MonoEyebrow(if (finished) "DONE" else "RUNNING", color = if (finished) p.success else p.link)
                     }
@@ -455,15 +467,38 @@ fun OmarchyLiveOutputSheet(
                     .border(1.dp, p.divider, OmalexyShapes.md)
                     .padding(12.dp),
             ) {
-                SelectionContainer {
+                if (finished) {
+                    SelectionContainer {
+                        Text(
+                            text = currentOutput.ifBlank { "Starting task..." },
+                            style = OmalexyTypographyTokens.codeTerminal,
+                            color = p.body,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(scrollState),
+                        )
+                    }
+                } else if (outputLines.isEmpty()) {
                     Text(
-                        text = currentOutput.ifBlank { "Starting task..." },
+                        text = "Starting task...",
                         style = OmalexyTypographyTokens.codeTerminal,
                         color = p.body,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(scrollState),
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        items(outputLines) { line ->
+                            Text(
+                                text = line,
+                                style = OmalexyTypographyTokens.codeTerminal,
+                                color = p.body,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                 }
             }
 

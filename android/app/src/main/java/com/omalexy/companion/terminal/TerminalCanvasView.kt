@@ -92,8 +92,15 @@ class TerminalCanvasView(context: Context) : View(context) {
     private val blinkHandler = Handler(Looper.getMainLooper())
     private val blinkRunnable = object : Runnable {
         override fun run() {
-            cursorBlinkOn = !cursorBlinkOn
-            invalidate()
+            val snap = cachedSnapshot
+            val shouldBlink = scrollOffsetRows == 0 && (snap == null || (snap.cursorVisible && snap.cursorStyle in intArrayOf(0, 1, 3, 5)))
+            if (shouldBlink) {
+                cursorBlinkOn = !cursorBlinkOn
+                invalidate()
+            } else if (!cursorBlinkOn) {
+                cursorBlinkOn = true
+                invalidate()
+            }
             blinkHandler.postDelayed(this, 530L)
         }
     }
