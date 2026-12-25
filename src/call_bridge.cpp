@@ -717,6 +717,7 @@ void CallBridge::stopCallAudioBridge() {
 }
 
 void CallBridge::applyMicMuteToPipeWire(bool muted) {
+    m_pendingMicMute = muted;
     if (m_wpctlPath.isEmpty())
         return;
     if (m_cachedTxNodeId > 0) {
@@ -744,7 +745,7 @@ void CallBridge::applyMicMuteToPipeWire(bool muted) {
         proc->deleteLater();
     });
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, proc, timeout, muted](int exitCode, QProcess::ExitStatus status) {
+            this, [this, proc, timeout](int exitCode, QProcess::ExitStatus status) {
                 timeout->stop();
                 m_txNodeProbeInFlight = false;
                 const QByteArray out = (status == QProcess::NormalExit && exitCode == 0)
@@ -757,7 +758,7 @@ void CallBridge::applyMicMuteToPipeWire(bool muted) {
                     QProcess::startDetached(m_wpctlPath, {
                         QStringLiteral("set-mute"),
                         QString::number(parsed.txNodeId),
-                        muted ? QStringLiteral("1") : QStringLiteral("0"),
+                        m_pendingMicMute ? QStringLiteral("1") : QStringLiteral("0"),
                     });
                 }
             });

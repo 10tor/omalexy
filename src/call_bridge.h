@@ -107,5 +107,6 @@ private:
     bool m_telephonyRefreshPending = false;
     bool m_scoProbeInFlight = false;
     bool m_txNodeProbeInFlight = false;
+    bool m_pendingMicMute = false;
     int m_cachedTxNodeId = -1;
 };
