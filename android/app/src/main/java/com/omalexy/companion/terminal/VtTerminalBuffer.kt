@@ -1062,7 +1062,12 @@ class VtTerminalBuffer(
                 continue
             }
 
-            val code = if (tok.isEmpty()) 0 else (tok.toIntOrNull() ?: run { i++; continue })
+            val parsed = if (tok.isEmpty()) 0 else tok.toIntOrNull()
+            if (parsed == null) {
+                i++
+                continue
+            }
+            val code = parsed
             when (code) {
                 0 -> {
                     curFg = COLOR_DEFAULT
