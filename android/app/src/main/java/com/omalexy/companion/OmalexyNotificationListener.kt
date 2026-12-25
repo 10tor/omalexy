@@ -108,6 +108,16 @@ class OmalexyNotificationListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         isListenerConnected = false
         listenerRef = null
+        if (activeCallKey != null) {
+            LinkService.instance?.sendPacket(
+                JSONObject()
+                    .put("type", "call.event")
+                    .put("state", "idle")
+                    .put("number", "")
+                    .put("displayName", "")
+                    .put("canAnswer", false)
+            )
+        }
         clearActiveCall()
         replyActions.clear()
         recentSignatures.clear()
@@ -209,10 +219,9 @@ class OmalexyNotificationListener : NotificationListenerService() {
         }
 
         val hasActionableCallControls = foundAnswer != null || foundDecline != null || foundHangup != null
-        val isCallNotif = isCallCategory
         // Ignore secondary helper notifications (like Samsung "Call transcript" from Call Services)
         // that have CATEGORY_CALL but no answer/decline/hangup controls.
-        if (isCallNotif && hasActionableCallControls) {
+        if (isCallCategory && hasActionableCallControls) {
             activeCallKey = sbn.key
             callAnswerIntent = foundAnswer
             callDeclineIntent = foundDecline

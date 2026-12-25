@@ -181,6 +181,10 @@ class LinkService : Service() {
     private val incomingFiles = ConcurrentHashMap<String, Pair<OutputStream, String>>()
     private val cameraGen = AtomicLong(0L)
     private val wifiMicLock = Any()
+    private val wifiMicGen = AtomicLong(0L)
+    private val tokenKeyLock = Any()
+    @Volatile
+    private var cachedTokenKey: SecretKey? = null
     private val unlockRateLock = Any()
     private var fsUnlockFailures = 0
     private var fsUnlockLockedUntilMs = 0L
@@ -622,19 +626,27 @@ class LinkService : Service() {
     }
 
     private fun getOrCreateTokenKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey("omalexy_token_key", null) as? SecretKey)?.let { return it }
-        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        val spec = KeyGenParameterSpec.Builder(
-            "omalexy_token_key",
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        kg.init(spec)
-        return kg.generateKey()
+        cachedTokenKey?.let { return it }
+        synchronized(tokenKeyLock) {
+            cachedTokenKey?.let { return it }
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val existing = ks.getKey("omalexy_token_key", null) as? SecretKey
+            if (existing != null) {
+                cachedTokenKey = existing
+                return existing
+            }
+            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            val spec = KeyGenParameterSpec.Builder(
+                "omalexy_token_key",
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            kg.init(spec)
+            return kg.generateKey().also { cachedTokenKey = it }
+        }
     }
 
     private fun encryptSecret(plain: String): String? = try {
@@ -2436,7 +2448,9 @@ class LinkService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun startWifiMic(sampleRate: Int, channels: Int) {
-        if (wifiMicRunning) return
+        synchronized(wifiMicLock) {
+            if (wifiMicRunning) return
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             sendPacket(
                 JSONObject()
@@ -2467,37 +2481,47 @@ class LinkService : Service() {
             sendPacket(JSONObject().put("type", "audio.mic_state").put("active", false).put("error", "Mic init failed"))
             return
         }
-        audioRecord = rec
-        wifiMicRunning = true
-        LinkState.wifiMicActive.value = true
-        sendPacket(JSONObject().put("type", "audio.mic_state").put("active", true))
-        rec.startRecording()
-
-        wifiMicThread = Thread {
-            val buf = ByteArray(frameBytes)
-            while (wifiMicRunning && LinkState.connected.value) {
-                val n = try { rec.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
-                if (n > 0) {
-                    val slice = if (n == buf.size) buf else buf.copyOf(n)
-                    sendPacket(
-                        JSONObject()
-                            .put("type", "audio.mic_frame")
-                            .put("sampleRate", rate)
-                            .put("channels", channels)
-                            .put("dataBase64", Base64.encodeToString(slice, Base64.NO_WRAP))
-                    )
-                } else if (n < 0) {
-                    break
-                }
+        val myGen: Long
+        synchronized(wifiMicLock) {
+            if (wifiMicRunning) {
+                rec.release()
+                return
             }
-            stopWifiMic()
-        }.apply { start() }
+            myGen = wifiMicGen.incrementAndGet()
+            audioRecord = rec
+            wifiMicRunning = true
+            LinkState.wifiMicActive.value = true
+            sendPacket(JSONObject().put("type", "audio.mic_state").put("active", true))
+            rec.startRecording()
+
+            wifiMicThread = Thread {
+                val buf = ByteArray(frameBytes)
+                while (wifiMicRunning && wifiMicGen.get() == myGen && LinkState.connected.value) {
+                    val n = try { rec.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
+                    if (n > 0) {
+                        val slice = if (n == buf.size) buf else buf.copyOf(n)
+                        sendPacket(
+                            JSONObject()
+                                .put("type", "audio.mic_frame")
+                                .put("sampleRate", rate)
+                                .put("channels", channels)
+                                .put("dataBase64", Base64.encodeToString(slice, Base64.NO_WRAP))
+                        )
+                    } else if (n < 0) {
+                        break
+                    }
+                }
+                stopWifiMic(expectedGen = myGen)
+            }.apply { start() }
+        }
     }
 
-    private fun stopWifiMic() {
+    private fun stopWifiMic(expectedGen: Long? = null) {
         val wasRunning: Boolean
         val rec: AudioRecord?
         synchronized(wifiMicLock) {
+            if (expectedGen != null && wifiMicGen.get() != expectedGen) return
+            wifiMicGen.incrementAndGet()
             wasRunning = wifiMicRunning
             wifiMicRunning = false
             rec = audioRecord
