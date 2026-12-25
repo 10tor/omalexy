@@ -501,6 +501,7 @@ void DesktopBridge::showDesktopNotification(const QString &appName, const QStrin
         "-i", QStringLiteral("omalexy"),
         "-h", QStringLiteral("string:desktop-entry:omalexy"),
         "-h", QStringLiteral("boolean:transient:true"),
+        QStringLiteral("--"),
         title.isEmpty() ? sender : title,
         body,
     });
@@ -622,6 +623,7 @@ void DesktopBridge::showIncomingCallNotification(const QString &caller,
         "-a", QStringLiteral("Omalexy · Phone Call"),
         "-A", QStringLiteral("answer=%1").arg(tr("Answer Call")),
         "-A", QStringLiteral("decline=%1").arg(tr("Decline")),
+        QStringLiteral("--"),
         tr("Incoming Call"),
         who,
     });
@@ -1559,11 +1561,20 @@ void DesktopBridge::switchWorkspace(int workspaceId) {
                     {"workspace", QString::number(workspaceId)});
 }
 
+static QString sanitizeHyprWindowAddress(const QString &address) {
+    QString clean = address.trimmed();
+    if (clean.startsWith(QLatin1String("address:")))
+        clean = clean.mid(8);
+    static const QRegularExpression kHexAddr(QStringLiteral("^0x[0-9a-fA-F]{1,16}$"));
+    if (!kHexAddr.match(clean).hasMatch())
+        return {};
+    return QStringLiteral("address:%1").arg(clean);
+}
+
 void DesktopBridge::focusWindow(const QString &address) {
-    const QString clean = address.trimmed();
-    if (clean.isEmpty())
+    const QString prefixed = sanitizeHyprWindowAddress(address);
+    if (prefixed.isEmpty())
         return;
-    const QString prefixed = clean.startsWith(QLatin1String("address:")) ? clean : QStringLiteral("address:%1").arg(clean);
     runHyprDispatch(QStringLiteral("hl.dsp.focus({ window = \"%1\" })").arg(prefixed),
                     {"focuswindow", prefixed});
 }
@@ -1577,7 +1588,9 @@ void DesktopBridge::moveWindowToWorkspace(const QString &address, int workspaceI
                         {"movetoworkspace", QString::number(workspaceId)});
         return;
     }
-    const QString prefixed = clean.startsWith(QLatin1String("address:")) ? clean : QStringLiteral("address:%1").arg(clean);
+    const QString prefixed = sanitizeHyprWindowAddress(clean);
+    if (prefixed.isEmpty())
+        return;
     runHyprDispatch(
         QStringLiteral("hl.dsp.window.move({ workspace = \"%1\", follow = true, window = \"%2\" })")
             .arg(workspaceId)
@@ -2057,7 +2070,12 @@ void DesktopBridge::unlockScreenWithPassword(const QString &password) {
 
     // Wake DPMS and give LockView focus before typing via stdin so the
     // password never appears in /proc/<pid>/cmdline.
-    QTimer::singleShot(350, this, [this, wtype, password]() {
+    QTimer::singleShot(350, this, [this, wtype, password]() mutable {
+        // Re-check lock state after the wake delay so we never type the password into an unlocked window.
+        if (!isScreenLocked()) {
+            password.fill(QChar(0));
+            return;
+        }
         auto *typeProc = new QProcess(this);
         connect(typeProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
                 this, [typeProc, wtype](int, QProcess::ExitStatus) {
@@ -2066,11 +2084,14 @@ void DesktopBridge::unlockScreenWithPassword(const QString &password) {
                 });
         typeProc->start(wtype, {"-d", "5", "-"});
         if (typeProc->waitForStarted(400)) {
-            typeProc->write(password.toUtf8());
+            QByteArray utf8 = password.toUtf8();
+            typeProc->write(utf8);
             typeProc->closeWriteChannel();
+            utf8.fill('\0');
         } else {
             typeProc->deleteLater();
         }
+        password.fill(QChar(0));
     });
 }
 
@@ -3260,6 +3281,11 @@ bool DesktopBridge::triggerOmarchyMenuOnLaptop(const QString &verb, const QStrin
         ? verb
         : QStringLiteral("toggle");
     const QString cleanRoute = route.trimmed().isEmpty() ? QStringLiteral("root") : route.trimmed();
+    static const QRegularExpression kRouteRe(QStringLiteral("^[A-Za-z0-9._/-]{1,64}$"));
+    if (!kRouteRe.match(cleanRoute).hasMatch() || cleanRoute.startsWith(QLatin1Char('-'))
+        || cleanRoute.contains(QLatin1String(".."))) {
+        return false;
+    }
     QStringList args{cleanVerb};
     if (cleanVerb != QLatin1String("close"))
         args << cleanRoute;

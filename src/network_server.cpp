@@ -22,6 +22,10 @@
 #include <QUuid>
 #include <QtEndian>
 #include <cstring>
+#include <fcntl.h>
+#include <openssl/crypto.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -29,6 +33,36 @@ constexpr quint32 kMaxFrameBytes = 16 * 1024 * 1024;
 constexpr int kChunkSizeBytes = 256 * 1024;
 constexpr qint64 kHttpStreamChunkBytes = 64 * 1024;
 constexpr qint64 kMaxWebUploadBytes = 256LL * 1024 * 1024;
+constexpr qint64 kMaxHttpJsonBodyBytes = 1024 * 1024;
+constexpr int kMaxPairingFailures = 5;
+constexpr qint64 kPairingLockoutMs = 30 * 1000;
+constexpr int kMaxIncomingTransfers = 8;
+
+bool constantTimeEqualStr(const QString &a, const QString &b) {
+    const QByteArray ba = a.toUtf8();
+    const QByteArray bb = b.toUtf8();
+    if (ba.size() != bb.size())
+        return false;
+    return CRYPTO_memcmp(ba.constData(), bb.constData(), static_cast<size_t>(ba.size())) == 0;
+}
+
+bool writePrivateAtomicFile(const QString &path, const QByteArray &data) {
+    const QString dirPath = QFileInfo(path).absolutePath();
+    QDir().mkpath(dirPath);
+    ::chmod(QFile::encodeName(dirPath).constData(), 0700);
+    const QByteArray tmpPath = QFile::encodeName(path + QStringLiteral(".tmp.%1").arg(::getpid()));
+    ::unlink(tmpPath.constData());
+    const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return false;
+    ::fchmod(fd, 0600);
+    const ssize_t w = ::write(fd, data.constData(), static_cast<size_t>(data.size()));
+    ::close(fd);
+    if (w == data.size() && ::rename(tmpPath.constData(), QFile::encodeName(path).constData()) == 0)
+        return true;
+    ::unlink(tmpPath.constData());
+    return false;
+}
 
 QString sanitizeFileName(const QString &raw) {
     QString name = QFileInfo(raw).fileName();
@@ -163,7 +197,7 @@ NetworkServer::NetworkServer(const Config &config,
     if (m_pamAuth) {
         connect(m_pamAuth, &PamAuth::sessionsChanged, this, [this]() {
             for (ClientState *c : std::as_const(m_clients)) {
-                if (!c->authToken.isEmpty() && !m_pamAuth->validateToken(c->authToken)) {
+                if (!c->authToken.isEmpty() && !m_pamAuth->isTokenValid(c->authToken)) {
                     c->authToken.clear();
                     cleanupClientPtys(c);
                     if (m_bridge && m_activeClient == c)
@@ -332,6 +366,7 @@ void NetworkServer::stop() {
     const auto clients = m_clients.values();
     m_clients.clear();
     m_activeClient = nullptr;
+    m_watchClient = nullptr;
     for (ClientState *c : clients) {
         cleanupClientPtys(c);
         if (c->socket) {
@@ -492,25 +527,39 @@ void NetworkServer::savePairedDevices() {
     QJsonArray arr;
     for (const QVariant &v : m_pairedDevices)
         arr.append(QJsonObject::fromVariantMap(v.toMap()));
-    QSaveFile f(QDir(m_config.configDir).filePath("paired_devices.json"));
-    f.setDirectWriteFallback(false);
-    if (f.open(QIODevice::WriteOnly)) {
-        f.write(QJsonDocument(arr).toJson(QJsonDocument::Indented));
-        f.commit();
+    writePrivateAtomicFile(QDir(m_config.configDir).filePath("paired_devices.json"),
+                           QJsonDocument(arr).toJson(QJsonDocument::Indented));
+}
+
+bool NetworkServer::isPairingLockedOut() const {
+    return m_pairingLockoutUntilMs > QDateTime::currentMSecsSinceEpoch();
+}
+
+void NetworkServer::recordPairingFailure() {
+    if (++m_pairingFailures >= kMaxPairingFailures) {
+        m_pairingLockoutUntilMs = QDateTime::currentMSecsSinceEpoch() + kPairingLockoutMs;
+        m_pairingFailures = 0;
+        regeneratePairingCode();
     }
+}
+
+void NetworkServer::resetPairingFailures() {
+    m_pairingFailures = 0;
+    m_pairingLockoutUntilMs = 0;
 }
 
 bool NetworkServer::isDeviceTokenValid(const QString &deviceId, const QString &token) const {
     if (deviceId.isEmpty() || token.isEmpty())
         return false;
+    bool ok = false;
     for (const QVariant &v : m_pairedDevices) {
         const QVariantMap m = v.toMap();
         if (m.value("deviceId").toString() == deviceId
-            && m.value("deviceToken").toString() == token) {
-            return true;
+            && constantTimeEqualStr(m.value("deviceToken").toString(), token)) {
+            ok = true;
         }
     }
-    return false;
+    return ok;
 }
 
 void NetworkServer::addOrUpdatePairedDevice(const QString &deviceId, const QString &name,
@@ -624,6 +673,16 @@ void NetworkServer::onClientDisconnected(QSslSocket *socket) {
     ClientState *client = m_clients.take(socket);
     if (client) {
         cleanupClientPtys(client);
+        for (auto it = m_incomingTransfers.begin(); it != m_incomingTransfers.end();) {
+            if (it.value()->owner == client) {
+                if (it.value()->file)
+                    it.value()->file->remove();
+                delete it.value();
+                it = m_incomingTransfers.erase(it);
+            } else {
+                ++it;
+            }
+        }
         const bool wasActive = (m_activeClient == client);
         const bool wasWatch = (m_watchClient == client);
         if (wasActive) {
@@ -732,16 +791,20 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         const QString token = obj.value("deviceToken").toString();
 
         const bool tokenOk = isDeviceTokenValid(deviceId, token);
-        const bool codeOk = !code.isEmpty() && code == m_pairingCode;
+        const bool codeOk = !isPairingLockedOut() && !code.isEmpty() && constantTimeEqualStr(code, m_pairingCode);
         if (!tokenOk && !codeOk) {
+            if (!code.isEmpty())
+                recordPairingFailure();
             sendJson(client->socket, QJsonObject{
                 {"type", "pair.result"},
                 {"ok", false},
-                {"error", "Invalid pairing code"},
+                {"error", isPairingLockedOut() ? "Too many failed pairing attempts; code rotated" : "Invalid pairing code"},
             });
             emit activityLogged(tr("Rejected pairing attempt from %1").arg(deviceName), true);
             return;
         }
+        if (codeOk)
+            resetPairingFailures();
 
         const QString issuedToken = tokenOk ? token : generateDeviceToken();
         addOrUpdatePairedDevice(deviceId, deviceName, model, issuedToken);
@@ -769,7 +832,8 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
             m_activeClient = client;
 
         const QString savedAuth = obj.value("authToken").toString();
-        const bool restoredUnlock = m_pamAuth && !savedAuth.isEmpty() && m_pamAuth->validateToken(savedAuth);
+        const bool restoredUnlock = m_pamAuth && !savedAuth.isEmpty()
+            && m_pamAuth->validateTokenForDevice(savedAuth, deviceId);
         if (restoredUnlock)
             client->authToken = savedAuth;
 
@@ -949,14 +1013,18 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
     if (type == QLatin1String("auth.challenge_resp")) {
         const QString nonce = obj.value("nonce").toString();
         const bool ok = obj.value("ok").toBool(false);
-        const QString purpose = obj.value("purpose").toString(m_pendingAuthPurpose);
-        const QString command = obj.value("command").toString(m_pendingAuthCommand);
+        // Always use server-stored purpose/command — never trust client-supplied fields.
+        const QString purpose = m_pendingAuthPurpose;
+        const QString command = m_pendingAuthCommand;
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         const bool validNonce = !m_pendingAuthNonce.isEmpty()
-            && nonce == m_pendingAuthNonce
+            && constantTimeEqualStr(nonce, m_pendingAuthNonce)
             && nowMs <= m_pendingAuthExpiresAtMs;
-        if (validNonce)
+        if (validNonce) {
             m_pendingAuthNonce.clear();
+            m_pendingAuthPurpose.clear();
+            m_pendingAuthCommand.clear();
+        }
         const bool verified = ok && validNonce;
         const QString err = verified ? QString() : (validNonce ? obj.value("error").toString(QStringLiteral("Biometric denied"))
                                                                : QStringLiteral("Challenge expired or invalid"));
@@ -1176,17 +1244,30 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         const QString id = obj.value("id").toString();
         const QString name = obj.value("name").toString();
         const qint64 size = obj.value("size").toVariant().toLongLong();
-        if (id.isEmpty() || size < 0)
+        if (id.isEmpty() || size < 0 || size > kMaxWebUploadBytes
+            || m_incomingTransfers.contains(id)
+            || m_incomingTransfers.size() >= kMaxIncomingTransfers) {
+            sendJson(client->socket, QJsonObject{{"type", "file.ack"}, {"id", id}, {"ok", false}});
             return;
+        }
 
         const QString target = uniqueTargetPath(m_config.downloadDir, name);
+        const int fd = ::open(QFile::encodeName(target).constData(),
+                              O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            sendJson(client->socket, QJsonObject{{"type", "file.ack"}, {"id", id}, {"ok", false}});
+            return;
+        }
         auto *t = new IncomingTransfer();
         t->id = id;
+        t->owner = client;
         t->fileName = QFileInfo(target).fileName();
         t->targetPath = target;
         t->totalBytes = size;
-        t->file = std::make_unique<QFile>(target);
-        if (!t->file->open(QIODevice::WriteOnly)) {
+        t->file = std::make_unique<QFile>();
+        if (!t->file->open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
+            ::close(fd);
+            ::unlink(QFile::encodeName(target).constData());
             delete t;
             sendJson(client->socket, QJsonObject{{"type", "file.ack"}, {"id", id}, {"ok", false}});
             return;
@@ -1201,10 +1282,22 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
     if (type == QLatin1String("file.chunk")) {
         const QString id = obj.value("id").toString();
         IncomingTransfer *t = m_incomingTransfers.value(id);
-        if (!t || !t->file)
+        if (!t || !t->file || t->owner != client)
             return;
         const QByteArray raw = QByteArray::fromBase64(obj.value("dataBase64").toString().toLatin1());
-        t->file->write(raw);
+        if (t->receivedBytes + raw.size() > kMaxWebUploadBytes
+            || (t->totalBytes > 0 && t->receivedBytes + raw.size() > t->totalBytes)) {
+            m_incomingTransfers.remove(id);
+            t->file->remove();
+            delete t;
+            return;
+        }
+        if (t->file->write(raw) != raw.size()) {
+            m_incomingTransfers.remove(id);
+            t->file->remove();
+            delete t;
+            return;
+        }
         t->receivedBytes += raw.size();
         const double pct = t->totalBytes > 0
             ? qBound(0.0, static_cast<double>(t->receivedBytes) / t->totalBytes, 1.0)
@@ -1213,11 +1306,24 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         return;
     }
 
+    if (type == QLatin1String("file.cancel")) {
+        const QString id = obj.value("id").toString();
+        IncomingTransfer *t = m_incomingTransfers.value(id);
+        if (!t || t->owner != client)
+            return;
+        m_incomingTransfers.remove(id);
+        if (t->file)
+            t->file->remove();
+        delete t;
+        return;
+    }
+
     if (type == QLatin1String("file.complete")) {
         const QString id = obj.value("id").toString();
-        IncomingTransfer *t = m_incomingTransfers.take(id);
-        if (!t)
+        IncomingTransfer *t = m_incomingTransfers.value(id);
+        if (!t || t->owner != client)
             return;
+        m_incomingTransfers.remove(id);
         if (t->file)
             t->file->close();
         emit fileTransferProgress(t->fileName, 1.0);
@@ -1285,9 +1391,11 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
     // Everything below is privileged laptop control and requires valid PAM session token.
     if (type.startsWith("pty.") || type.startsWith("input.") || type.startsWith("system.")
         || type.startsWith("screen.") || type.startsWith("omarchy.") || type.startsWith("media.")
-        || type.startsWith("midi.") || type.startsWith("watch.")) {
+        || type.startsWith("midi.") || type.startsWith("watch.")
+        || type == QLatin1String("herdr.sessions_req")
+        || type == QLatin1String("clipboard.history_req")) {
         const QString token = obj.value("authToken").toString(client->authToken);
-        if (!m_pamAuth || !m_pamAuth->validateToken(token)) {
+        if (!m_pamAuth || !m_pamAuth->validateTokenForDevice(token, client->deviceId)) {
             sendJson(client->socket, QJsonObject{
                 {"type", "auth.required"},
                 {"reason", "Laptop password authentication required"},
@@ -2349,16 +2457,19 @@ void NetworkServer::writePhoneUnlockStateFile() {
     const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     if (payload == m_lastPhoneUnlockJson)
         return;
-    QSaveFile f(dirPath + QStringLiteral("/phone-unlock.json"));
-    if (f.open(QIODevice::WriteOnly)) {
-        f.write(payload);
-        if (f.commit())
-            m_lastPhoneUnlockJson = payload;
-    }
+    if (writePrivateAtomicFile(dirPath + QStringLiteral("/phone-unlock.json"), payload))
+        m_lastPhoneUnlockJson = payload;
 }
 
 bool NetworkServer::isWebTokenValid(const QString &token) const {
-    return !token.isEmpty() && m_webTokens.contains(token);
+    if (token.isEmpty())
+        return false;
+    bool ok = false;
+    for (const QString &candidate : m_webTokens) {
+        if (constantTimeEqualStr(candidate, token))
+            ok = true;
+    }
+    return ok;
 }
 
 void NetworkServer::writeHttpResponse(QTcpSocket *sock, const QByteArray &status,
@@ -2369,7 +2480,9 @@ void NetworkServer::writeHttpResponse(QTcpSocket *sock, const QByteArray &status
     QByteArray hdr = "HTTP/1.1 " + status + "\r\n"
         + "Content-Type: " + contentType + "\r\n"
         + "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
-        + "Access-Control-Allow-Origin: *\r\n"
+        + "X-Content-Type-Options: nosniff\r\n"
+        + "X-Frame-Options: DENY\r\n"
+        + "Cache-Control: no-store\r\n"
         + "Connection: close\r\n"
         + extraHeaders
         + "\r\n";
@@ -2400,18 +2513,27 @@ void NetworkServer::streamApkResponse(QTcpSocket *sock, bool headOnly, const QSt
             const QString eStr = spec.mid(dash + 1).trimmed();
             bool okS = false;
             bool okE = false;
-            if (!sStr.isEmpty()) {
-                const qint64 parsedS = sStr.toLongLong(&okS);
-                if (okS && parsedS >= 0 && parsedS < totalSize) {
-                    start = parsedS;
+            if (sStr.isEmpty() && !eStr.isEmpty()) {
+                const qint64 suffixLen = eStr.toLongLong(&okE);
+                if (okE && suffixLen > 0 && totalSize > 0) {
+                    start = qMax<qint64>(0, totalSize - suffixLen);
+                    end = totalSize - 1;
                     partial = true;
                 }
-            }
-            if (!eStr.isEmpty()) {
-                const qint64 parsedE = eStr.toLongLong(&okE);
-                if (okE && parsedE >= start && parsedE < totalSize) {
-                    end = parsedE;
-                    partial = true;
+            } else {
+                if (!sStr.isEmpty()) {
+                    const qint64 parsedS = sStr.toLongLong(&okS);
+                    if (okS && parsedS >= 0 && parsedS < totalSize) {
+                        start = parsedS;
+                        partial = true;
+                    }
+                }
+                if (!eStr.isEmpty()) {
+                    const qint64 parsedE = eStr.toLongLong(&okE);
+                    if (okE && parsedE >= start && parsedE < totalSize) {
+                        end = parsedE;
+                        partial = true;
+                    }
                 }
             }
         }
@@ -2535,14 +2657,26 @@ void NetworkServer::processHttpSocketData(HttpRequestState *state) {
             const QString rawName = q.queryItemValue("name", QUrl::FullyDecoded);
             state->uploadFileName = sanitizeFileName(rawName.isEmpty() ? QStringLiteral("web-upload.bin") : rawName);
             state->uploadTargetPath = uniqueTargetPath(m_config.downloadDir, state->uploadFileName);
-            state->uploadFile = std::make_unique<QFile>(state->uploadTargetPath);
-            if (!state->uploadFile->open(QIODevice::WriteOnly)) {
+            const int ufd = ::open(QFile::encodeName(state->uploadTargetPath).constData(),
+                                   O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            state->uploadFile = std::make_unique<QFile>();
+            if (ufd < 0 || !state->uploadFile->open(ufd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
+                if (ufd >= 0) {
+                    ::close(ufd);
+                    ::unlink(QFile::encodeName(state->uploadTargetPath).constData());
+                }
+                state->uploadFile.reset();
                 state->handled = true;
                 writeHttpResponse(state->socket, "500 Internal Server Error", "application/json",
                                   "{\"ok\":false,\"error\":\"Cannot open destination file\"}");
                 return;
             }
             state->handlingUpload = true;
+        } else if (state->contentLength < 0 || state->contentLength > kMaxHttpJsonBodyBytes) {
+            state->handled = true;
+            writeHttpResponse(state->socket, "413 Payload Too Large", "application/json",
+                              "{\"ok\":false,\"error\":\"Request body too large\"}");
+            return;
         }
     }
 
@@ -2551,7 +2685,14 @@ void NetworkServer::processHttpSocketData(HttpRequestState *state) {
             const qint64 remaining = state->contentLength - state->uploadWritten;
             const qint64 toWrite = qMin<qint64>(state->buffer.size(), remaining);
             if (toWrite > 0) {
-                state->uploadFile->write(state->buffer.constData(), toWrite);
+                if (state->uploadFile->write(state->buffer.constData(), toWrite) != toWrite) {
+                    state->uploadFile->remove();
+                    state->uploadFile.reset();
+                    state->handled = true;
+                    writeHttpResponse(state->socket, "500 Internal Server Error", "application/json",
+                                      "{\"ok\":false,\"error\":\"Write failed\"}");
+                    return;
+                }
                 state->uploadWritten += toWrite;
             }
             state->buffer.clear();
@@ -2613,14 +2754,21 @@ void NetworkServer::dispatchHttpRequest(HttpRequestState *state, const QByteArra
     }
 
     if (method == QLatin1String("POST") && path == QLatin1String("/api/pair")) {
+        if (isPairingLockedOut()) {
+            writeHttpResponse(sock, "429 Too Many Requests", "application/json",
+                              "{\"ok\":false,\"error\":\"Too many failed pairing attempts; code rotated\"}");
+            return;
+        }
         const QJsonObject req = QJsonDocument::fromJson(body).object();
         const QString code = req.value("code").toString().trimmed();
         const QString devName = req.value("deviceName").toString(QStringLiteral("Web Companion"));
-        if (code.isEmpty() || code != m_pairingCode) {
+        if (code.isEmpty() || !constantTimeEqualStr(code, m_pairingCode)) {
+            recordPairingFailure();
             writeHttpResponse(sock, "403 Forbidden", "application/json",
                               "{\"ok\":false,\"error\":\"Invalid pairing code\"}");
             return;
         }
+        resetPairingFailures();
         const QString tok = generateDeviceToken();
         m_webTokens.insert(tok);
         regeneratePairingCode();
