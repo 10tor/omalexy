@@ -2352,7 +2352,7 @@ ApplicationWindow {
                                         spacing: 4
 
                                         Repeater {
-                                            model: backend.activityLog
+                                            model: win.mode === 5 ? backend.activityLog : []
                                             delegate: Label {
                                                 required property var modelData
                                                 Layout.fillWidth: true

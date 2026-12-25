@@ -56,10 +56,13 @@ private slots:
 private:
     void refreshTelephonyState();
     void refreshBluezState();
+    void applyBluezManagedObjects(const QDBusMessage &reply);
+    void applyTelephonyManagedObjects(const QDBusMessage &reply);
     void updateHfpConnectedFlag();
     void activateTransportIfNeeded();
     bool findScoNodes(QString *sourceNodeOut, QString *sinkNodeOut, bool *nativeStreamOut = nullptr) const;
     int findTxStreamNodeId() const;
+    void startScoLoopbacksFromNodes(const QString &scoSource, const QString &scoSink, bool nativeStream);
     void applyMicMuteToPipeWire(bool muted);
     void stopLoopbackProcesses();
 
@@ -100,4 +103,9 @@ private:
     QString m_activeScoSink;
     QProcess *m_rxLoopback = nullptr;
     QProcess *m_txLoopback = nullptr;
+    bool m_bluezRefreshInFlight = false;
+    bool m_telephonyRefreshInFlight = false;
+    bool m_scoProbeInFlight = false;
+    bool m_txNodeProbeInFlight = false;
+    int m_cachedTxNodeId = -1;
 };

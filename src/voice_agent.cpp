@@ -98,10 +98,13 @@ bool parseWavPcm(const QByteArray &wav, PcmAudio *out, QString *err) {
     return !out->samples.isEmpty();
 }
 
-// Iterative Cooley-Tukey radix-2 FFT magnitude spectrum (first nFft/2 + 1 bins).
-QVector<double> powerSpectrum(const QVector<double> &frame, int nFft) {
-    QVector<double> re(nFft, 0.0);
-    QVector<double> im(nFft, 0.0);
+// Iterative Cooley-Tukey radix-2 FFT magnitude spectrum (first nFft/2 + 1 bins)
+// using caller-provided scratch buffers to avoid per-frame allocations.
+void computePowerSpectrum(const QVector<double> &frame, int nFft,
+                          QVector<double> &re, QVector<double> &im,
+                          QVector<double> &pwr) {
+    re.fill(0.0, nFft);
+    im.fill(0.0, nFft);
     const int n = qMin(frame.size(), nFft);
     for (int i = 0; i < n; ++i)
         re[i] = frame[i];
@@ -139,10 +142,11 @@ QVector<double> powerSpectrum(const QVector<double> &frame, int nFft) {
         }
     }
 
-    QVector<double> pwr(nFft / 2 + 1);
-    for (int k = 0; k <= nFft / 2; ++k)
+    const int half = nFft / 2 + 1;
+    if (pwr.size() != half)
+        pwr.resize(half);
+    for (int k = 0; k < half; ++k)
         pwr[k] = (re[k] * re[k] + im[k] * im[k]) / nFft;
-    return pwr;
 }
 
 } // namespace
@@ -293,12 +297,28 @@ QVector<double> VoiceAgent::extractVoiceEmbedding(const QByteArray &wavBytes, QS
     for (int i = 0; i < frameLen; ++i)
         hann[i] = 0.54 - 0.46 * std::cos((2.0 * kPi * i) / (frameLen - 1));
 
+    // Precompute DCT-II cosine matrix and hoist per-frame scratch buffers.
+    static const QVector<double> dctTable = []() {
+        QVector<double> t(kNumMfcc * kNumFilters);
+        for (int c = 1; c <= kNumMfcc; ++c) {
+            for (int m = 0; m < kNumFilters; ++m)
+                t[(c - 1) * kNumFilters + m] = std::cos(kPi * c * (m + 0.5) / kNumFilters);
+        }
+        return t;
+    }();
+
+    QVector<double> win(frameLen);
+    QVector<double> fftRe(nFft, 0.0);
+    QVector<double> fftIm(nFft, 0.0);
+    QVector<double> pwr(nFft / 2 + 1, 0.0);
+    QVector<double> melLog(kNumFilters, 0.0);
+    QVector<double> mfcc(kNumMfcc, 0.0);
+
     QVector<QVector<double>> mfccList;
     QVector<double> zcrList;
     for (const FrameEnergy &fe : frames) {
         if (fe.rms < vadThreshold)
             continue;
-        QVector<double> win(frameLen);
         int zc = 0;
         for (int i = 0; i < frameLen; ++i) {
             win[i] = sig[fe.start + i] * hann[i];
@@ -307,8 +327,7 @@ QVector<double> VoiceAgent::extractVoiceEmbedding(const QByteArray &wavBytes, QS
         }
         zcrList.append(static_cast<double>(zc) / frameLen);
 
-        const QVector<double> pwr = powerSpectrum(win, nFft);
-        QVector<double> melLog(kNumFilters, 0.0);
+        computePowerSpectrum(win, nFft, fftRe, fftIm, pwr);
         for (int m = 1; m <= kNumFilters; ++m) {
             const int left = melBins[m - 1];
             const int center = melBins[m];
@@ -325,12 +344,12 @@ QVector<double> VoiceAgent::extractVoiceEmbedding(const QByteArray &wavBytes, QS
             melLog[m - 1] = std::log(energy);
         }
 
-        QVector<double> mfcc(kNumMfcc, 0.0);
-        for (int c = 1; c <= kNumMfcc; ++c) {
+        for (int c = 0; c < kNumMfcc; ++c) {
             double sum = 0.0;
+            const int rowOff = c * kNumFilters;
             for (int m = 0; m < kNumFilters; ++m)
-                sum += melLog[m] * std::cos(kPi * c * (m + 0.5) / kNumFilters);
-            mfcc[c - 1] = sum;
+                sum += melLog[m] * dctTable[rowOff + m];
+            mfcc[c] = sum;
         }
         mfccList.append(mfcc);
     }
@@ -815,7 +834,7 @@ void VoiceAgent::transcribeWav(
 
         // `superwhisper transcribe` queues asynchronously and returns immediately;
         // keep the temp WAV file alive and poll `superwhisper read` until `targetSession` completes.
-        auto *attempts = new int(0);
+        auto attempts = std::make_shared<int>(0);
         auto pollFn = std::make_shared<std::function<void()>>();
         *pollFn = [this, tmp, sw, targetSession, startedEpochSec, attempts, pollFn, callback]() {
             ++(*attempts);
@@ -831,18 +850,18 @@ void VoiceAgent::transcribeWav(
                     if (targetSession < 0 || sid == targetSession) {
                         const QString directText = rObj.value("text").toString().trimmed();
                         if (!directText.isEmpty()) {
-                            delete attempts;
+                            *pollFn = nullptr;
                             tmp->deleteLater();
                             callback(true, directText, QString());
                             return;
                         }
                         if (rObj.contains("warning") || rObj.contains("error")) {
+                            *pollFn = nullptr;
                             auto *histProc = new QProcess(this);
                             connect(histProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-                                    this, [histProc, tmp, rObj, startedEpochSec, attempts, callback](int hrc, QProcess::ExitStatus) {
+                                    this, [histProc, tmp, rObj, startedEpochSec, callback](int hrc, QProcess::ExitStatus) {
                                 const QByteArray hOut = histProc->readAllStandardOutput();
                                 histProc->deleteLater();
-                                delete attempts;
                                 tmp->deleteLater();
                                 if (hrc == 0) {
                                     const QJsonArray items = QJsonDocument::fromJson(hOut).object().value("items").toArray();
@@ -874,16 +893,22 @@ void VoiceAgent::transcribeWav(
 
                 if (*attempts < 60) {
                     const int delayMs = (*attempts <= 10) ? 100 : ((*attempts <= 30) ? 200 : 400);
-                    QTimer::singleShot(delayMs, this, [pollFn]() { (*pollFn)(); });
+                    QTimer::singleShot(delayMs, this, [pollFn]() {
+                        if (*pollFn)
+                            (*pollFn)();
+                    });
                 } else {
-                    delete attempts;
+                    *pollFn = nullptr;
                     tmp->deleteLater();
                     callback(false, QString(), QStringLiteral("Superwhisper timed out"));
                 }
             });
             readProc->start(sw, {QStringLiteral("read")});
         };
-        QTimer::singleShot(140, this, [pollFn]() { (*pollFn)(); });
+        QTimer::singleShot(140, this, [pollFn]() {
+            if (*pollFn)
+                (*pollFn)();
+        });
     });
     proc->start(sw, {QStringLiteral("transcribe"), tmp->fileName()});
 }
@@ -928,12 +953,20 @@ bool VoiceAgent::ensureAgyWorker(const QString &workDir) {
         if (proc != m_agyProc)
             return;
         m_agyStdoutBuf.append(proc->readAllStandardOutput());
+        QList<QByteArray> lines;
+        qsizetype offset = 0;
         while (true) {
-            const int nl = m_agyStdoutBuf.indexOf('\n');
+            const qsizetype nl = m_agyStdoutBuf.indexOf('\n', offset);
             if (nl < 0)
                 break;
-            const QByteArray line = m_agyStdoutBuf.left(nl).trimmed();
-            m_agyStdoutBuf.remove(0, nl + 1);
+            lines.append(m_agyStdoutBuf.mid(offset, nl - offset).trimmed());
+            offset = nl + 1;
+        }
+        if (offset >= m_agyStdoutBuf.size())
+            m_agyStdoutBuf.clear();
+        else if (offset > 0)
+            m_agyStdoutBuf.remove(0, offset);
+        for (const QByteArray &line : std::as_const(lines)) {
             if (line.isEmpty())
                 continue;
             const QJsonObject obj = QJsonDocument::fromJson(line).object();
@@ -1088,12 +1121,20 @@ bool VoiceAgent::ensureTtsWorker() {
         if (proc != m_ttsProc)
             return;
         m_ttsStdoutBuf.append(proc->readAllStandardOutput());
+        QList<QByteArray> lines;
+        qsizetype offset = 0;
         while (true) {
-            const int nl = m_ttsStdoutBuf.indexOf('\n');
+            const qsizetype nl = m_ttsStdoutBuf.indexOf('\n', offset);
             if (nl < 0)
                 break;
-            const QByteArray line = m_ttsStdoutBuf.left(nl).trimmed();
-            m_ttsStdoutBuf.remove(0, nl + 1);
+            lines.append(m_ttsStdoutBuf.mid(offset, nl - offset).trimmed());
+            offset = nl + 1;
+        }
+        if (offset >= m_ttsStdoutBuf.size())
+            m_ttsStdoutBuf.clear();
+        else if (offset > 0)
+            m_ttsStdoutBuf.remove(0, offset);
+        for (const QByteArray &line : std::as_const(lines)) {
             if (line.isEmpty())
                 continue;
             const QJsonObject obj = QJsonDocument::fromJson(line).object();
