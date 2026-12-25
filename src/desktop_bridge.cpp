@@ -1895,7 +1895,17 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
     }
     const bool bridgeLive = QFileInfo::exists(sockPath);
 
-    auto sendBridgePlay = [this, sockPath, urlMatch, query, callback]() {
+    auto peerUidOk = [](QLocalSocket *s) {
+        const qintptr fd = s->socketDescriptor();
+        if (fd < 0)
+            return false;
+        struct ucred cred{};
+        socklen_t len = sizeof(cred);
+        return ::getsockopt(static_cast<int>(fd), SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0
+            && cred.uid == ::geteuid();
+    };
+
+    auto sendBridgePlay = [this, sockPath, urlMatch, query, callback, peerUidOk]() {
         auto *sock = new QLocalSocket(this);
         auto *buf = new QByteArray();
         auto *done = new bool(false);
@@ -1915,7 +1925,12 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
         connect(sock, &QLocalSocket::errorOccurred, sock, [finish, sock](QLocalSocket::LocalSocketError) {
             finish(false, sock->errorString());
         });
-        connect(sock, &QLocalSocket::connected, sock, [sock, urlMatch, query]() {
+        connect(sock, &QLocalSocket::connected, sock, [sock, urlMatch, query, peerUidOk, finish]() {
+            if (!peerUidOk(sock)) {
+                sock->abort();
+                finish(false, QStringLiteral("Untrusted bridge socket peer UID"));
+                return;
+            }
             const QJsonObject req{
                 {QStringLiteral("cmd"), QStringLiteral("search_and_play")},
                 {QStringLiteral("query"), query},
@@ -1963,7 +1978,11 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
                 openUrlOnWorkspace(urlToOpen, workspaceId);
             QTimer::singleShot(1100, this, sendBridgePlay);
         });
-        connect(probe, &QLocalSocket::connected, probe, [probe]() {
+        connect(probe, &QLocalSocket::connected, probe, [probe, peerUidOk]() {
+            if (!peerUidOk(probe)) {
+                probe->abort();
+                return;
+            }
             probe->write("{\"cmd\":\"list_tabs\"}\n");
             probe->flush();
         });

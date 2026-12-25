@@ -4,6 +4,7 @@
 import json
 import os
 import socket
+import struct
 import sys
 
 def _runtime_sock_dir():
@@ -35,6 +36,11 @@ def rpc(payload):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(14.0)
         s.connect(SOCK_PATH)
+        cred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _, peer_uid, _ = struct.unpack("3i", cred)
+        if peer_uid != os.getuid():
+            print(json.dumps({"ok": False, "error": "Untrusted bridge socket peer UID"}))
+            sys.exit(1)
         s.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
         chunks = []
         while True:

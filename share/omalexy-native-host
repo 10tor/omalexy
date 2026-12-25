@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -115,10 +116,16 @@ def handle_rpc_client(conn):
 
 def rpc_server():
     try:
-        if os.path.exists(BRIDGE_SOCK):
+        st = os.lstat(BRIDGE_SOCK)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if st.st_uid != os.getuid() or not stat.S_ISSOCK(st.st_mode):
+            return
+        try:
             os.unlink(BRIDGE_SOCK)
-    except OSError:
-        pass
+        except OSError:
+            return
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     old_umask = os.umask(0o077)
     try:
