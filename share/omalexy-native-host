@@ -119,12 +119,17 @@ def rpc_server():
         st = os.lstat(BRIDGE_SOCK)
     except FileNotFoundError:
         st = None
+    except OSError as exc:
+        sys.stderr.write(f"omalexy-native-host: lstat({BRIDGE_SOCK}) failed: {exc}\n")
+        return
     if st is not None:
         if st.st_uid != os.getuid() or not stat.S_ISSOCK(st.st_mode):
+            sys.stderr.write(f"omalexy-native-host: refusing unexpected socket path {BRIDGE_SOCK}\n")
             return
         try:
             os.unlink(BRIDGE_SOCK)
-        except OSError:
+        except OSError as exc:
+            sys.stderr.write(f"omalexy-native-host: unlink({BRIDGE_SOCK}) failed: {exc}\n")
             return
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     old_umask = os.umask(0o077)

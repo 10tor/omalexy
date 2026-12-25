@@ -1985,29 +1985,41 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
         // First ask the live extension if a matching tab already exists; if so reuse it, else open on target workspace.
         auto *probe = new QLocalSocket(this);
         auto *pbuf = new QByteArray();
-        connect(probe, &QLocalSocket::errorOccurred, probe, [this, probe, pbuf, urlToOpen, workspaceId, sendBridgePlay](QLocalSocket::LocalSocketError) {
+        auto *probeDone = new bool(false);
+        auto cleanupProbe = [probe, pbuf, probeDone]() -> bool {
+            if (*probeDone)
+                return false;
+            *probeDone = true;
             delete pbuf;
+            delete probeDone;
             probe->deleteLater();
+            return true;
+        };
+        connect(probe, &QLocalSocket::errorOccurred, probe, [this, urlToOpen, workspaceId, sendBridgePlay, cleanupProbe](QLocalSocket::LocalSocketError) {
+            if (!cleanupProbe())
+                return;
             if (!urlToOpen.isEmpty())
                 openUrlOnWorkspace(urlToOpen, workspaceId);
             QTimer::singleShot(1100, this, sendBridgePlay);
         });
-        connect(probe, &QLocalSocket::connected, probe, [probe, peerUidOk]() {
+        connect(probe, &QLocalSocket::connected, probe, [probe, peerUidOk, callback, cleanupProbe]() {
             if (!peerUidOk(probe)) {
                 probe->abort();
+                if (cleanupProbe())
+                    callback(false, QStringLiteral("Untrusted bridge socket peer UID"));
                 return;
             }
             probe->write("{\"cmd\":\"list_tabs\"}\n");
             probe->flush();
         });
-        connect(probe, &QLocalSocket::readyRead, probe, [this, probe, pbuf, urlMatch, urlToOpen, workspaceId, sendBridgePlay]() {
+        connect(probe, &QLocalSocket::readyRead, probe, [this, probe, pbuf, urlMatch, urlToOpen, workspaceId, sendBridgePlay, cleanupProbe]() {
             pbuf->append(probe->readAll());
             const int nl = pbuf->indexOf('\n');
             if (nl < 0)
                 return;
             const QJsonObject obj = QJsonDocument::fromJson(pbuf->left(nl).trimmed()).object();
-            delete pbuf;
-            probe->deleteLater();
+            if (!cleanupProbe())
+                return;
 
             bool hasMatchingTab = false;
             for (const QJsonValue &v : obj.value(QStringLiteral("tabs")).toArray()) {
