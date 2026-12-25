@@ -142,8 +142,8 @@ class WatchBridgeService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var screenThread: HandlerThread? = null
-    private var reusableScreenBmp: Bitmap? = null
-    private var reusableScreenCrop: Bitmap? = null
+    private var screenHandler: Handler? = null
+    @Volatile private var screenBitmapsCleanup: (() -> Unit)? = null
     @Volatile private var lastFrameSentMs = 0L
     @Volatile private var streamFps = 10
     @Volatile private var streamQuality = 55
@@ -236,8 +236,7 @@ class WatchBridgeService : Service() {
             ACTION_DISCONNECT -> {
                 userDisconnected = true
                 connectSeq.incrementAndGet()
-                voiceSessionSeq.incrementAndGet()
-                voiceRecording = false
+                cancelVoiceRecording()
                 pendingPasswordUnlock = ""
                 pendingStreamStart = false
                 stopScreenCapture()
@@ -266,6 +265,14 @@ class WatchBridgeService : Service() {
                 mainHandler.postDelayed(this, 10 * 60 * 1000L)
             }
         }
+    }
+
+    private fun cancelVoiceRecording() {
+        voiceSessionSeq.incrementAndGet()
+        val wasRecording = voiceRecording || WatchState.recordingVoice
+        voiceRecording = false
+        WatchState.recordingVoice = false
+        if (wasRecording) WatchState.notifyChanged()
     }
 
     private fun renewWakeLock() {
@@ -449,13 +456,13 @@ class WatchBridgeService : Service() {
                 val sslCtx = SSLContext.getInstance("TLS")
                 sslCtx.init(null, arrayOf<TrustManager>(tm), null)
                 val s = sslCtx.socketFactory.createSocket() as SSLSocket
+                ssl = s
                 val allowedProtos = s.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
                 if (allowedProtos.isNotEmpty()) s.enabledProtocols = allowedProtos
                 s.connect(InetSocketAddress(ip, port), 5000)
                 s.tcpNoDelay = true
                 s.soTimeout = 0
                 s.startHandshake()
-                ssl = s
 
                 if (seq != connectSeq.get()) {
                     try { s.close() } catch (_: Exception) {}
@@ -522,8 +529,7 @@ class WatchBridgeService : Service() {
                 }
                 if (seq == connectSeq.get()) {
                     pendingPasswordUnlock = ""
-                    voiceSessionSeq.incrementAndGet()
-                    voiceRecording = false
+                    cancelVoiceRecording()
                     releaseLocks()
                     WatchState.connected = false
                     WatchState.unlocked = false
@@ -727,16 +733,20 @@ class WatchBridgeService : Service() {
                     chimeFeedback(1)
                 } else {
                     pendingPasswordUnlock = ""
+                    pendingStreamStart = false
                     WatchState.unlocked = false
                     prefs().edit().remove("auth_token").apply()
+                    stopScreenCapture()
                     WatchState.statusText = obj.optString("error", "Auth rejected")
                     WatchState.notifyChanged()
                 }
             }
             "auth.required" -> {
                 pendingPasswordUnlock = ""
+                pendingStreamStart = false
                 WatchState.unlocked = false
                 prefs().edit().remove("auth_token").apply()
+                stopScreenCapture()
                 WatchState.statusText = "Input locked — authorize on laptop"
                 WatchState.notifyChanged()
             }
@@ -812,8 +822,7 @@ class WatchBridgeService : Service() {
                 if (active) {
                     if (!voiceRecording) startVoiceRecord(enrollOnly)
                 } else {
-                    voiceSessionSeq.incrementAndGet()
-                    voiceRecording = false
+                    cancelVoiceRecording()
                 }
             }
         }
@@ -862,6 +871,7 @@ class WatchBridgeService : Service() {
             val thread = HandlerThread("omalexy_watch_screen").apply { start() }
             screenThread = thread
             val handler = Handler(thread.looper)
+            screenHandler = handler
 
             val cb = object : MediaProjection.Callback() {
                 override fun onStop() {
@@ -871,6 +881,14 @@ class WatchBridgeService : Service() {
             mediaProjectionCallback = cb
             proj.registerCallback(cb, handler)
 
+            var localBmp: Bitmap? = null
+            var localCrop: Bitmap? = null
+            screenBitmapsCleanup = {
+                try { localBmp?.recycle() } catch (_: Exception) {}
+                localBmp = null
+                try { localCrop?.recycle() } catch (_: Exception) {}
+                localCrop = null
+            }
             val jpegOut = ByteArrayOutputStream(32 * 1024)
 
             val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
@@ -878,7 +896,7 @@ class WatchBridgeService : Service() {
             reader.setOnImageAvailableListener({ ir ->
                 val img = try { ir.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
                 try {
-                    if (!WatchState.connected) return@setOnImageAvailableListener
+                    if (!WatchState.connected || !WatchState.unlocked) return@setOnImageAvailableListener
                     // Backpressure: drop frame if a previous bulk frame/upload is still queued.
                     if (bulkTxQueue.size > 1) return@setOnImageAvailableListener
                     val now = System.currentTimeMillis()
@@ -892,19 +910,19 @@ class WatchBridgeService : Service() {
                     val rowStride = plane.rowStride
                     val rowPadding = rowStride - pixelStride * w
                     val bmpW = w + rowPadding / pixelStride
-                    var bmp = reusableScreenBmp
+                    var bmp = localBmp
                     if (bmp == null || bmp.isRecycled || bmp.width != bmpW || bmp.height != h) {
                         bmp?.recycle()
                         bmp = Bitmap.createBitmap(bmpW, h, Bitmap.Config.ARGB_8888)
-                        reusableScreenBmp = bmp
+                        localBmp = bmp
                     }
                     bmp.copyPixelsFromBuffer(buffer)
                     val target = if (rowPadding > 0) {
-                        var crop = reusableScreenCrop
+                        var crop = localCrop
                         if (crop == null || crop.isRecycled || crop.width != w || crop.height != h) {
                             crop?.recycle()
                             crop = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                            reusableScreenCrop = crop
+                            localCrop = crop
                         }
                         val c = android.graphics.Canvas(crop)
                         c.drawBitmap(bmp, 0f, 0f, null)
@@ -963,12 +981,20 @@ class WatchBridgeService : Service() {
         mediaProjectionCallback = null
         try { mediaProjection?.stop() } catch (_: Exception) {}
         mediaProjection = null
-        try { screenThread?.quitSafely() } catch (_: Exception) {}
+        val cleanup = screenBitmapsCleanup
+        screenBitmapsCleanup = null
+        val h = screenHandler
+        screenHandler = null
+        val t = screenThread
         screenThread = null
-        try { reusableScreenBmp?.recycle() } catch (_: Exception) {}
-        reusableScreenBmp = null
-        try { reusableScreenCrop?.recycle() } catch (_: Exception) {}
-        reusableScreenCrop = null
+        if (cleanup != null) {
+            if (h != null && t != null && t.isAlive) {
+                h.post { cleanup() }
+            } else {
+                cleanup()
+            }
+        }
+        try { t?.quitSafely() } catch (_: Exception) {}
         WatchState.notifyChanged()
         if (notifyStopped && WatchState.connected) {
             sendPacket(JSONObject().put("type", "watch.screen_status").put("active", false))
@@ -1228,8 +1254,7 @@ class WatchBridgeService : Service() {
 
     fun toggleVoiceRecord(enrollOnly: Boolean = false) {
         if (voiceRecording) {
-            voiceSessionSeq.incrementAndGet()
-            voiceRecording = false
+            cancelVoiceRecording()
             return
         }
         startVoiceRecord(enrollOnly)

@@ -60,6 +60,9 @@ class ProvisioningManager(
     private var gattServer: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private val bleWriteBuffers = ConcurrentHashMap<String, ByteArrayOutputStream>()
+    private val pinLock = Any()
+    private var pinFailures = 0
+    private var pinLockedUntilMs = 0L
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {}
@@ -88,13 +91,34 @@ class ProvisioningManager(
         stopBleGattServer()
     }
 
-    private fun verifyPin(candidate: String): Boolean {
+    private fun rotatePinLocked() {
+        val pinNum = SecureRandom().nextInt(900000) + 100000
+        setupPin = pinNum.toString()
+        WatchState.setupPin = setupPin
+        WatchState.notifyChanged()
+    }
+
+    private fun verifyPin(candidate: String): Boolean = synchronized(pinLock) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (pinLockedUntilMs > now) return false
         val expected = setupPin
         if (expected.isEmpty() || candidate.isEmpty()) return false
-        return MessageDigest.isEqual(
+        val ok = MessageDigest.isEqual(
             expected.toByteArray(Charsets.UTF_8),
             candidate.trim().toByteArray(Charsets.UTF_8)
         )
+        if (ok) {
+            pinFailures = 0
+            pinLockedUntilMs = 0L
+        } else {
+            pinFailures++
+            if (pinFailures >= 5) {
+                pinFailures = 0
+                pinLockedUntilMs = now + 30_000L
+                rotatePinLocked()
+            }
+        }
+        ok
     }
 
     fun localIpAddress(): String {
@@ -298,6 +322,7 @@ class ProvisioningManager(
     }
 
     private fun handleProvisionPayload(raw: String) {
+        if (isAlreadyPaired()) return
         try {
             val obj = JSONObject(raw)
             val ssid = obj.optString("ssid").trim()

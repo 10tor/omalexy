@@ -110,8 +110,11 @@ class WatchAccessibilityService : AccessibilityService() {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
         try {
-            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
-        } catch (_: Exception) {
+            if (!dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)) {
+                android.util.Log.w("WatchAcc", "dispatchGesture rejected for tap")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("WatchAcc", "dispatchGesture failed for tap", e)
         }
     }
 
@@ -131,8 +134,11 @@ class WatchAccessibilityService : AccessibilityService() {
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.toLong().coerceIn(60L, 1500L))
         try {
-            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
-        } catch (_: Exception) {
+            if (!dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)) {
+                android.util.Log.w("WatchAcc", "dispatchGesture rejected for swipe")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("WatchAcc", "dispatchGesture failed for swipe", e)
         }
     }
 
@@ -146,18 +152,28 @@ class WatchAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun truncateSafe(s: String, maxChars: Int): String {
+        if (s.length <= maxChars) return s
+        var end = maxChars
+        if (end > 0 && Character.isHighSurrogate(s[end - 1])) end--
+        return s.substring(0, end)
+    }
+
     @Suppress("DEPRECATION")
     fun injectText(text: String) {
         if (text.isEmpty()) return
-        val safeText = text.take(512)
+        val safeText = truncateSafe(text, 512)
+        if (safeText.isEmpty()) return
         val root = rootInActiveWindow ?: return
         try {
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
             try {
                 if (!focused.isEditable || focused.isPassword) return
                 val current = if (focused.isShowingHintText) "" else focused.text?.toString().orEmpty()
+                if (current.length >= 4096) return
+                val combined = truncateSafe(current + safeText, 4096)
                 val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + safeText)
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
                 }
                 focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             } finally {
