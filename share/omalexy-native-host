@@ -12,7 +12,12 @@ import threading
 def _runtime_sock_dir():
     xdg = os.environ.get("XDG_RUNTIME_DIR", "")
     if xdg and os.path.isdir(xdg):
-        return xdg
+        try:
+            st = os.stat(xdg)
+            if st.st_uid == os.getuid() and (st.st_mode & 0o022) == 0:
+                return xdg
+        except OSError:
+            pass
     return "/tmp"
 
 
@@ -61,6 +66,10 @@ def send_to_omalexy(url, title):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(1.0)
         s.connect(sock_path)
+        cred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _, peer_uid, _ = struct.unpack("3i", cred)
+        if peer_uid != os.getuid():
+            return False
         s.sendall(("handoff_tab:" + payload + "\n").encode("utf-8"))
         s.recv(64)
     return True
