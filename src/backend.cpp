@@ -1115,10 +1115,13 @@ bool Backend::tryFastVoiceIntent(const QString &prompt) {
         || low.contains("battery") || (low.contains("cpu") && low.contains("ram"))
         || low.contains("how is my laptop")) {
         QPointer<Backend> guard(this);
-        DesktopBridge *bridge = m_bridge.get();
+        QPointer<DesktopBridge> bridgeGuard(m_bridge.get());
+        const quint64 voiceSeq = m_voiceSeq;
         const int watchBat = m_watchBattery;
-        m_voiceStatsPool.start([guard, this, bridge, watchBat]() {
-            const QVariantMap st = bridge->readSystemStats();
+        m_voiceStatsPool.start([guard, this, bridgeGuard, voiceSeq, watchBat]() {
+            if (!bridgeGuard)
+                return;
+            const QVariantMap st = bridgeGuard->readSystemStats();
             const int cpu = st.value("cpuPercent", -1).toInt();
             const int mem = st.value("memPercent", -1).toInt();
             const int bat = st.value("batteryPercent", -1).toInt();
@@ -1138,8 +1141,8 @@ bool Backend::tryFastVoiceIntent(const QString &prompt) {
             if (parts.isEmpty())
                 return;
             const QString msg = parts.join(QStringLiteral(", ")) + QStringLiteral(".");
-            QMetaObject::invokeMethod(this, [guard, msg]() {
-                if (!guard)
+            QMetaObject::invokeMethod(this, [guard, voiceSeq, msg]() {
+                if (!guard || voiceSeq != guard->m_voiceSeq)
                     return;
                 guard->m_voiceLastReply = msg;
                 emit guard->voiceChanged();

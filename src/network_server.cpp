@@ -1957,7 +1957,7 @@ void NetworkServer::sendFileAsync(const QString &localPath, const QString &remot
 
     QPointer<NetworkServer> guard(this);
     QPointer<QSslSocket> sockGuard(m_activeClient->socket);
-    auto *locker = new QEventLoopLocker();
+    auto locker = std::make_shared<QEventLoopLocker>();
     auto credits = std::make_shared<QSemaphore>(4);
 
     auto *thread = QThread::create([guard, sockGuard, locker, credits, id, localPath, name, total]() {
@@ -2000,18 +2000,13 @@ void NetworkServer::sendFileAsync(const QString &localPath, const QString &remot
             }
         }
         if (guard) {
-            const bool posted = QMetaObject::invokeMethod(guard.data(), [guard, sockGuard, locker, id, name]() {
+            QMetaObject::invokeMethod(guard.data(), [guard, sockGuard, locker, id, name]() {
                 if (guard && sockGuard) {
                     guard->sendJson(sockGuard.data(), QJsonObject{{"type", "file.complete"}, {"id", id}});
                     emit guard->fileTransferProgress(name, 1.0);
                     emit guard->activityLogged(tr("Sent file to device: %1").arg(name), false);
                 }
-                delete locker;
             }, Qt::QueuedConnection);
-            if (!posted)
-                delete locker;
-        } else {
-            delete locker;
         }
     });
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);

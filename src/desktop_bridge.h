@@ -3,6 +3,7 @@
 #include <QByteArray>
 #include <QDBusMessage>
 #include <QFileSystemWatcher>
+#include <QImage>
 #include <QMutex>
 #include <QObject>
 #include <QProcess>
@@ -207,7 +208,6 @@ private:
     QString m_scrcpyPath;
     QString m_grimPath;
     QString m_gstPath;
-    QString m_ffmpegPath;
     QString m_pwCatPath;
     QString m_omarchyMenuPath;
     QString m_adbStatus;

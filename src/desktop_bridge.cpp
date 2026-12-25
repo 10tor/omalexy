@@ -267,18 +267,15 @@ void DesktopBridge::refreshTools() {
     const QString nextScrcpy = findScrcpyBinary();
     const QString nextGrim = findGrimBinary();
     const QString nextGst = QStandardPaths::findExecutable(QStringLiteral("gst-launch-1.0"));
-    const QString nextFfmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
     const QString nextPwCat = QStandardPaths::findExecutable(QStringLiteral("pw-cat"));
     const QString nextMenu = findOmarchyMenuBinary();
     if (nextAdb != m_adbPath || nextScrcpy != m_scrcpyPath
         || nextGrim != m_grimPath || nextGst != m_gstPath
-        || nextFfmpeg != m_ffmpegPath
         || nextPwCat != m_pwCatPath || nextMenu != m_omarchyMenuPath) {
         m_adbPath = nextAdb;
         m_scrcpyPath = nextScrcpy;
         m_grimPath = nextGrim;
         m_gstPath = nextGst;
-        m_ffmpegPath = nextFfmpeg;
         m_pwCatPath = nextPwCat;
         m_omarchyMenuPath = nextMenu;
         m_grimAvailableFlag.store(!m_grimPath.isEmpty());
@@ -330,8 +327,21 @@ void DesktopBridge::setClipboardImage(const QByteArray &pngBytes, const QString 
     if (!cb)
         return;
     m_suppressNextClipboard = true;
+    ++m_clipboardEncodeSeq;
     m_lastClipboardImageHash = h;
     cb->setImage(img);
+}
+
+static QByteArray encodeClipboardImagePng(QImage img) {
+    if (img.isNull())
+        return {};
+    if (img.width() > 2560 || img.height() > 2560)
+        img = img.scaled(2560, 2560, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    QByteArray out;
+    QBuffer buf(&out);
+    buf.open(QIODevice::WriteOnly);
+    img.save(&buf, "PNG");
+    return out;
 }
 
 QByteArray DesktopBridge::clipboardImagePng() const {
@@ -344,15 +354,7 @@ QByteArray DesktopBridge::clipboardImagePng() const {
     QImage img = qvariant_cast<QImage>(md->imageData());
     if (img.isNull())
         img = cb->image();
-    if (img.isNull())
-        return {};
-    if (img.width() > 2560 || img.height() > 2560)
-        img = img.scaled(2560, 2560, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    QByteArray out;
-    QBuffer buf(&out);
-    buf.open(QIODevice::WriteOnly);
-    img.save(&buf, "PNG");
-    return out;
+    return encodeClipboardImagePng(std::move(img));
 }
 
 void DesktopBridge::onClipboardChanged() {
@@ -363,6 +365,7 @@ void DesktopBridge::onClipboardChanged() {
         return;
     if (m_suppressNextClipboard) {
         m_suppressNextClipboard = false;
+        ++m_clipboardEncodeSeq;
         return;
     }
     const QMimeData *md = cb->mimeData();
@@ -376,12 +379,7 @@ void DesktopBridge::onClipboardChanged() {
             m_clipboardPool.start([guard, this, seq, img]() mutable {
                 if (seq != m_clipboardEncodeSeq.load())
                     return;
-                if (img.width() > 2560 || img.height() > 2560)
-                    img = img.scaled(2560, 2560, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-                QByteArray png;
-                QBuffer buf(&png);
-                buf.open(QIODevice::WriteOnly);
-                img.save(&buf, "PNG");
+                const QByteArray png = encodeClipboardImagePng(std::move(img));
                 if (png.isEmpty() || png.size() > 6 * 1024 * 1024)
                     return;
                 const QString hash = QString::fromLatin1(
@@ -403,6 +401,7 @@ void DesktopBridge::onClipboardChanged() {
     const QString text = cb->text();
     if (text.isEmpty() || text == m_lastClipboardText)
         return;
+    ++m_clipboardEncodeSeq;
     m_lastClipboardText = text;
     emit clipboardChangedByUser(text);
 }
@@ -2302,7 +2301,7 @@ void DesktopBridge::startLiveScreen(const QString &monitor, double scale, int qu
     m_screenFrameCallback = std::move(onFrame);
     const quint64 seq = ++m_screenStreamSeq;
 
-    // Prefer the persistent PipeWire/ffmpeg pipeline for every frame rate:
+    // Prefer the persistent PipeWire GStreamer jpegenc pipeline for every frame rate:
     // the grim fallback forks a new process and encodes every frame, so
     // restricting PipeWire to >15 FPS made the default 10 FPS stream 10x
     // heavier. Explicit env overrides remain available for troubleshooting.
