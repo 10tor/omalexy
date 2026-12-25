@@ -2070,25 +2070,22 @@ void DesktopBridge::unlockScreenWithPassword(const QString &password) {
         return;
 
     // Wake DPMS and give LockView focus before typing via stdin so the
-    // password never appears in /proc/<pid>/cmdline.
-    auto pwUtf8 = std::make_shared<QByteArray>(password.toUtf8());
-    auto wipeBytes = [](QByteArray &buf) {
-        volatile char *p = buf.data();
-        for (qsizetype i = 0; i < buf.size(); ++i)
-            p[i] = '\0';
-        buf.clear();
-    };
-    QTimer::singleShot(350, this, [this, wtype, pwUtf8, wipeBytes]() {
-        // Re-check lock state after the wake delay (brief retry on transient slowness)
-        // so we never type the password into an unlocked window.
-        bool locked = isScreenLocked();
-        if (!locked) {
-            locked = isScreenLocked();
-        }
-        if (!locked) {
-            wipeBytes(*pwUtf8);
+    // password never appears in /proc/<pid>/cmdline. Custom deleter guarantees
+    // the buffer is wiped even if `this` is destroyed before the timer fires.
+    auto wipeBytes = [](QByteArray *buf) {
+        if (!buf)
             return;
-        }
+        volatile char *p = buf->data();
+        for (qsizetype i = 0; i < buf->size(); ++i)
+            p[i] = '\0';
+        buf->clear();
+        delete buf;
+    };
+    std::shared_ptr<QByteArray> pwUtf8(new QByteArray(password.toUtf8()), wipeBytes);
+    QTimer::singleShot(350, this, [this, wtype, pwUtf8]() {
+        // Re-check lock state after the wake delay so we never type the password into an unlocked window.
+        if (!isScreenLocked())
+            return;
         auto *typeProc = new QProcess(this);
         connect(typeProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
                 this, [typeProc, wtype](int, QProcess::ExitStatus) {
@@ -2102,7 +2099,6 @@ void DesktopBridge::unlockScreenWithPassword(const QString &password) {
         } else {
             typeProc->deleteLater();
         }
-        wipeBytes(*pwUtf8);
     });
 }
 
