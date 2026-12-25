@@ -769,7 +769,7 @@ void PhoneFuse::unmount() {
     if (!mp.isEmpty()) {
         if (const QString fuser = QStandardPaths::findExecutable(QStringLiteral("fusermount3")); !fuser.isEmpty()) {
             QProcess p;
-            p.start(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), mp});
+            p.start(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), QStringLiteral("--"), mp});
             p.waitForFinished(1000);
         }
         if (removeBookmarks)

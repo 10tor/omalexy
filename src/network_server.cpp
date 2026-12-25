@@ -379,7 +379,9 @@ void NetworkServer::stop() {
 
     for (IncomingTransfer *t : std::as_const(m_incomingTransfers)) {
         if (t->file)
-            t->file->remove();
+            t->file->close();
+        if (!t->targetPath.isEmpty())
+            ::unlink(QFile::encodeName(t->targetPath).constData());
         delete t;
     }
     m_incomingTransfers.clear();
@@ -676,7 +678,9 @@ void NetworkServer::onClientDisconnected(QSslSocket *socket) {
         for (auto it = m_incomingTransfers.begin(); it != m_incomingTransfers.end();) {
             if (it.value()->owner == client) {
                 if (it.value()->file)
-                    it.value()->file->remove();
+                    it.value()->file->close();
+                if (!it.value()->targetPath.isEmpty())
+                    ::unlink(QFile::encodeName(it.value()->targetPath).constData());
                 delete it.value();
                 it = m_incomingTransfers.erase(it);
             } else {
@@ -1288,13 +1292,17 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
         if (t->receivedBytes + raw.size() > kMaxWebUploadBytes
             || (t->totalBytes > 0 && t->receivedBytes + raw.size() > t->totalBytes)) {
             m_incomingTransfers.remove(id);
-            t->file->remove();
+            t->file->close();
+            if (!t->targetPath.isEmpty())
+                ::unlink(QFile::encodeName(t->targetPath).constData());
             delete t;
             return;
         }
         if (t->file->write(raw) != raw.size()) {
             m_incomingTransfers.remove(id);
-            t->file->remove();
+            t->file->close();
+            if (!t->targetPath.isEmpty())
+                ::unlink(QFile::encodeName(t->targetPath).constData());
             delete t;
             return;
         }
@@ -1313,7 +1321,9 @@ void NetworkServer::handlePacket(ClientState *client, const QJsonObject &obj) {
             return;
         m_incomingTransfers.remove(id);
         if (t->file)
-            t->file->remove();
+            t->file->close();
+        if (!t->targetPath.isEmpty())
+            ::unlink(QFile::encodeName(t->targetPath).constData());
         delete t;
         return;
     }
@@ -2595,8 +2605,10 @@ void NetworkServer::onHttpConnection() {
         });
         connect(sock, &QTcpSocket::disconnected, this, [state, sock]() {
             if (state->uploadFile) {
-                state->uploadFile->remove();
+                state->uploadFile->close();
                 state->uploadFile.reset();
+                if (!state->uploadTargetPath.isEmpty())
+                    ::unlink(QFile::encodeName(state->uploadTargetPath).constData());
             }
             delete state;
             sock->deleteLater();
@@ -2686,8 +2698,10 @@ void NetworkServer::processHttpSocketData(HttpRequestState *state) {
             const qint64 toWrite = qMin<qint64>(state->buffer.size(), remaining);
             if (toWrite > 0) {
                 if (state->uploadFile->write(state->buffer.constData(), toWrite) != toWrite) {
-                    state->uploadFile->remove();
+                    state->uploadFile->close();
                     state->uploadFile.reset();
+                    if (!state->uploadTargetPath.isEmpty())
+                        ::unlink(QFile::encodeName(state->uploadTargetPath).constData());
                     state->handled = true;
                     writeHttpResponse(state->socket, "500 Internal Server Error", "application/json",
                                       "{\"ok\":false,\"error\":\"Write failed\"}");

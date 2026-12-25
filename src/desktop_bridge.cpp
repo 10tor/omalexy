@@ -32,6 +32,7 @@
 #include <QJsonObject>
 #include <QMimeData>
 #include <QMutexLocker>
+#include <memory>
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -2070,10 +2071,22 @@ void DesktopBridge::unlockScreenWithPassword(const QString &password) {
 
     // Wake DPMS and give LockView focus before typing via stdin so the
     // password never appears in /proc/<pid>/cmdline.
-    QTimer::singleShot(350, this, [this, wtype, password]() mutable {
-        // Re-check lock state after the wake delay so we never type the password into an unlocked window.
-        if (!isScreenLocked()) {
-            password.fill(QChar(0));
+    auto pwUtf8 = std::make_shared<QByteArray>(password.toUtf8());
+    auto wipeBytes = [](QByteArray &buf) {
+        volatile char *p = buf.data();
+        for (qsizetype i = 0; i < buf.size(); ++i)
+            p[i] = '\0';
+        buf.clear();
+    };
+    QTimer::singleShot(350, this, [this, wtype, pwUtf8, wipeBytes]() {
+        // Re-check lock state after the wake delay (brief retry on transient slowness)
+        // so we never type the password into an unlocked window.
+        bool locked = isScreenLocked();
+        if (!locked) {
+            locked = isScreenLocked();
+        }
+        if (!locked) {
+            wipeBytes(*pwUtf8);
             return;
         }
         auto *typeProc = new QProcess(this);
@@ -2084,14 +2097,12 @@ void DesktopBridge::unlockScreenWithPassword(const QString &password) {
                 });
         typeProc->start(wtype, {"-d", "5", "-"});
         if (typeProc->waitForStarted(400)) {
-            QByteArray utf8 = password.toUtf8();
-            typeProc->write(utf8);
+            typeProc->write(*pwUtf8);
             typeProc->closeWriteChannel();
-            utf8.fill('\0');
         } else {
             typeProc->deleteLater();
         }
-        password.fill(QChar(0));
+        wipeBytes(*pwUtf8);
     });
 }
 
