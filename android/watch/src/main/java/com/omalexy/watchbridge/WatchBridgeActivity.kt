@@ -299,26 +299,38 @@ class WatchBridgeActivity : Activity() {
         super.onPause()
     }
 
+    private var lastBadgeState = -1
+    private val colorDarkText by lazy { Color.parseColor("#0A0A0A") }
+    private val colorLightText by lazy { Color.parseColor("#EDEDED") }
+
     private fun refreshUi() {
         if (ipInput.text.isNullOrBlank() && WatchState.discoveredIp.isNotEmpty()) {
             ipInput.setText(WatchState.discoveredIp)
         }
         val live = WatchState.connected && WatchState.unlocked
-        badgeView.text = when {
-            live -> "LIVE"
-            WatchState.connected -> "PAIRED"
-            else -> "OFFLINE"
+        val badgeState = when {
+            live -> 2
+            WatchState.connected -> 1
+            else -> 0
         }
-        badgeView.background = roundedBox(
-            when {
-                live -> "#3291FF"
-                WatchState.connected -> "#F5A623"
-                else -> "#525252"
-            },
-            null,
-            999f
-        )
-        badgeView.setTextColor(Color.parseColor(if (live || WatchState.connected) "#0A0A0A" else "#EDEDED"))
+        if (badgeState != lastBadgeState) {
+            lastBadgeState = badgeState
+            badgeView.text = when (badgeState) {
+                2 -> "LIVE"
+                1 -> "PAIRED"
+                else -> "OFFLINE"
+            }
+            badgeView.background = roundedBox(
+                when (badgeState) {
+                    2 -> "#3291FF"
+                    1 -> "#F5A623"
+                    else -> "#525252"
+                },
+                null,
+                999f
+            )
+            badgeView.setTextColor(if (badgeState > 0) colorDarkText else colorLightText)
+        }
 
         statusView.text = WatchState.statusText
         metaView.text = buildString {

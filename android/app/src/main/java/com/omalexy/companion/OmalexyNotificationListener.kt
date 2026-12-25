@@ -150,6 +150,18 @@ class OmalexyNotificationListener : NotificationListenerService() {
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         if (title.isEmpty() && text.isEmpty()) return
 
+        // Fast-path filter noisy/system notifications before expensive PackageManager IPC.
+        val isOngoing = (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        val noisyCategory = notif.category == Notification.CATEGORY_TRANSPORT ||
+            notif.category == Notification.CATEGORY_PROGRESS ||
+            notif.category == Notification.CATEGORY_SERVICE ||
+            notif.category == Notification.CATEGORY_SYSTEM
+        val noisyPackage = sbn.packageName == "android" || sbn.packageName == "com.android.systemui"
+        if (notif.category != Notification.CATEGORY_CALL) {
+            if (noisyPackage || noisyCategory) return
+            if (isOngoing && notif.actions.isNullOrEmpty()) return
+        }
+
         val appLabel = try {
             val pm = packageManager
             pm.getApplicationLabel(pm.getApplicationInfo(sbn.packageName, 0)).toString()
@@ -216,13 +228,8 @@ class OmalexyNotificationListener : NotificationListenerService() {
             return
         }
 
-        // Filter noisy ongoing/media/progress/system background notifications
-        val isOngoing = (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0
-        val noisyCategory = notif.category == Notification.CATEGORY_TRANSPORT ||
-            notif.category == Notification.CATEGORY_PROGRESS ||
-            notif.category == Notification.CATEGORY_SERVICE ||
-            notif.category == Notification.CATEGORY_SYSTEM
-        val noisyPackage = sbn.packageName == "android" || sbn.packageName == "com.android.systemui"
+        // Filter remaining ongoing/system notifications that were allowed through above
+        // solely to reach action-based call detection.
         if (isOngoing || noisyCategory || noisyPackage) return
 
         // Deduplicate rapid identical updates for the same notification key
