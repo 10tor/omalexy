@@ -1921,14 +1921,12 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
 
     auto sendBridgePlay = [this, sockPath, urlMatch, query, callback, peerUidOk]() {
         auto *sock = new QLocalSocket(this);
-        auto *buf = new QByteArray();
-        auto *done = new bool(false);
-        auto finish = [sock, buf, done, callback](bool ok, const QString &detail) {
+        auto buf = std::make_shared<QByteArray>();
+        auto done = std::make_shared<bool>(false);
+        auto finish = [sock, done, callback](bool ok, const QString &detail) {
             if (*done)
                 return;
             *done = true;
-            delete buf;
-            delete done;
             sock->deleteLater();
             callback(ok, detail);
         };
@@ -1941,8 +1939,8 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
         });
         connect(sock, &QLocalSocket::connected, sock, [sock, urlMatch, query, peerUidOk, finish]() {
             if (!peerUidOk(sock)) {
-                sock->abort();
                 finish(false, QStringLiteral("Untrusted bridge socket peer UID"));
+                sock->abort();
                 return;
             }
             const QJsonObject req{
@@ -1953,7 +1951,9 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
             sock->write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
             sock->flush();
         });
-        connect(sock, &QLocalSocket::readyRead, sock, [sock, buf, finish]() {
+        connect(sock, &QLocalSocket::readyRead, sock, [sock, buf, done, finish]() {
+            if (*done)
+                return;
             buf->append(sock->readAll());
             const int nl = buf->indexOf('\n');
             if (nl < 0)
@@ -1984,41 +1984,42 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
     if (workspaceId > 0 || !urlToOpen.isEmpty()) {
         // First ask the live extension if a matching tab already exists; if so reuse it, else open on target workspace.
         auto *probe = new QLocalSocket(this);
-        auto *pbuf = new QByteArray();
-        auto *probeDone = new bool(false);
-        auto cleanupProbe = [probe, pbuf, probeDone]() -> bool {
+        auto pbuf = std::make_shared<QByteArray>();
+        auto probeDone = std::make_shared<bool>(false);
+        auto claimProbe = [probe, probeDone]() -> bool {
             if (*probeDone)
                 return false;
             *probeDone = true;
-            delete pbuf;
-            delete probeDone;
             probe->deleteLater();
             return true;
         };
-        connect(probe, &QLocalSocket::errorOccurred, probe, [this, urlToOpen, workspaceId, sendBridgePlay, cleanupProbe](QLocalSocket::LocalSocketError) {
-            if (!cleanupProbe())
+        connect(probe, &QLocalSocket::errorOccurred, probe, [this, urlToOpen, workspaceId, sendBridgePlay, claimProbe](QLocalSocket::LocalSocketError) {
+            if (!claimProbe())
                 return;
             if (!urlToOpen.isEmpty())
                 openUrlOnWorkspace(urlToOpen, workspaceId);
             QTimer::singleShot(1100, this, sendBridgePlay);
         });
-        connect(probe, &QLocalSocket::connected, probe, [probe, peerUidOk, callback, cleanupProbe]() {
+        connect(probe, &QLocalSocket::connected, probe, [probe, peerUidOk, callback, claimProbe]() {
             if (!peerUidOk(probe)) {
-                probe->abort();
-                if (cleanupProbe())
+                if (claimProbe()) {
+                    probe->abort();
                     callback(false, QStringLiteral("Untrusted bridge socket peer UID"));
+                }
                 return;
             }
             probe->write("{\"cmd\":\"list_tabs\"}\n");
             probe->flush();
         });
-        connect(probe, &QLocalSocket::readyRead, probe, [this, probe, pbuf, urlMatch, urlToOpen, workspaceId, sendBridgePlay, cleanupProbe]() {
+        connect(probe, &QLocalSocket::readyRead, probe, [this, probe, pbuf, probeDone, urlMatch, urlToOpen, workspaceId, sendBridgePlay, claimProbe]() {
+            if (*probeDone)
+                return;
             pbuf->append(probe->readAll());
             const int nl = pbuf->indexOf('\n');
             if (nl < 0)
                 return;
             const QJsonObject obj = QJsonDocument::fromJson(pbuf->left(nl).trimmed()).object();
-            if (!cleanupProbe())
+            if (!claimProbe())
                 return;
 
             bool hasMatchingTab = false;
