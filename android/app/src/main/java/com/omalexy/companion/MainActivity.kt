@@ -241,7 +241,6 @@ class MainActivity : AppCompatActivity() {
         val unlocked by LinkState.unlocked.collectAsState()
         val authPending by LinkState.authPending.collectAsState()
         val authError by LinkState.authError.collectAsState()
-        val terminalRevision by LinkState.terminalRevision.collectAsState()
         val ptyOpen by LinkState.ptyOpen.collectAsState()
         val ptyMode by LinkState.ptyMode.collectAsState()
         val ptyHerdrSession by LinkState.ptyHerdrSession.collectAsState()
@@ -249,7 +248,7 @@ class MainActivity : AppCompatActivity() {
         val herdrSessions by LinkState.herdrSessions.collectAsState()
         val omarchyTermVisible by LinkState.omarchyTermVisible.collectAsState()
         val omarchyTermTitle by LinkState.omarchyTermTitle.collectAsState()
-        val omarchyTermOutput by LinkState.omarchyTermOutput.collectAsState()
+        val omarchyTermOutputState = LinkState.omarchyTermOutput.collectAsState()
         val laptopTheme by LinkState.laptopTheme.collectAsState()
         val laptopStats by LinkState.laptopStats.collectAsState()
         val mediaState by LinkState.mediaState.collectAsState()
@@ -257,14 +256,14 @@ class MainActivity : AppCompatActivity() {
         val laptopScreenshot by LinkState.laptopScreenshot.collectAsState()
         val customCommands by LinkState.customCommands.collectAsState()
         val liveScreenActive by LinkState.liveScreenActive.collectAsState()
-        val liveScreenBitmap by LinkState.liveScreenBitmap.collectAsState()
+        val liveScreenBitmapState = LinkState.liveScreenBitmap.collectAsState()
         val liveScreenError by LinkState.liveScreenError.collectAsState()
         val watchConnected by LinkState.watchConnected.collectAsState()
         val watchName by LinkState.watchName.collectAsState()
         val watchBattery by LinkState.watchBattery.collectAsState()
         val watchBridgeEnabled by LinkState.watchBridgeEnabled.collectAsState()
         val watchScreenActive by LinkState.watchScreenActive.collectAsState()
-        val watchScreenBitmap by LinkState.watchScreenBitmap.collectAsState()
+        val watchScreenBitmapState = LinkState.watchScreenBitmap.collectAsState()
         val watchScreenError by LinkState.watchScreenError.collectAsState()
         val omarchyMenuItems by LinkState.omarchyMenuItems.collectAsState()
         val omarchyMenuParent by LinkState.omarchyMenuParent.collectAsState()
@@ -697,7 +696,7 @@ class MainActivity : AppCompatActivity() {
                                             onToggleTouchClick = { touchClickEnabledState.value = !touchClickEnabledState.value },
                                             liveScreenActive = liveScreenActive,
                                             liveScreenError = liveScreenError,
-                                            liveScreenBitmap = liveScreenBitmap,
+                                            liveScreenBitmapState = liveScreenBitmapState,
                                             onToggleLiveScreen = { toggleLiveScreen(!liveScreenActive) },
                                             onScreenTap = { nx, ny, btn, moveOnly ->
                                                 LinkService.instance?.sendPrivilegedPacket(
@@ -749,7 +748,7 @@ class MainActivity : AppCompatActivity() {
                                             watchBattery = watchBattery,
                                             watchBridgeEnabled = watchBridgeEnabled,
                                             watchScreenActive = watchScreenActive,
-                                            watchScreenBitmap = watchScreenBitmap,
+                                            watchScreenBitmapState = watchScreenBitmapState,
                                             watchScreenError = watchScreenError,
                                             onToggleWatchScreen = {
                                                 val next = !watchScreenActive
@@ -938,7 +937,6 @@ class MainActivity : AppCompatActivity() {
                                             herdrAvailable = herdrAvailable,
                                             herdrSessions = herdrSessions,
                                             terminalBuffer = LinkState.terminalBuffer,
-                                            terminalRevision = terminalRevision,
                                             onOpenSession = { mode, herdrSess ->
                                                 LinkState.clearTerminal()
                                                 openPtySession(mode = mode, herdrSession = herdrSess)
@@ -979,7 +977,7 @@ class MainActivity : AppCompatActivity() {
                                             noticeText = omarchyMenuNotice,
                                             errorText = omarchyMenuError,
                                             midiAvailable = midiAvailable,
-                                            hasActivePtyTask = omarchyTermOutput.isNotBlank(),
+                                            hasActivePtyTask = { omarchyTermOutputState.value.isNotBlank() },
                                             onToggleLaptopMenu = {
                                                 LinkService.instance?.sendPrivilegedPacket(
                                                     JSONObject().put("type", "omarchy.menu_laptop").put("verb", "toggle").put("route", "root")
@@ -1068,7 +1066,7 @@ class MainActivity : AppCompatActivity() {
                             getSharedPreferences("omalexy_prefs", Context.MODE_PRIVATE)
                                 .edit().putBoolean("fs_overlay_enabled", next).apply()
                         },
-                        liveScreenBitmap = liveScreenBitmap,
+                        liveScreenBitmapState = liveScreenBitmapState,
                         activeModifiers = activeModifiers.toSet(),
                         onToggleModifier = { mod ->
                             if (activeModifiers.contains(mod)) activeModifiers.remove(mod) else activeModifiers.add(mod)
@@ -1127,7 +1125,7 @@ class MainActivity : AppCompatActivity() {
                 if (omarchyTermVisible) {
                     OmarchyLiveOutputSheet(
                         title = omarchyTermTitle,
-                        output = omarchyTermOutput,
+                        output = { omarchyTermOutputState.value },
                         onSendInput = { txt -> sendPtyBytes(txt.toByteArray(Charsets.UTF_8), "omarchy") },
                         onSendCtrlC = { sendPtyBytes(byteArrayOf(0x03), "omarchy") },
                         onClose = { LinkState.omarchyTermVisible.value = false },

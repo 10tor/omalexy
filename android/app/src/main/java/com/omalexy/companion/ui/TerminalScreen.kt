@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.omalexy.companion.HerdrSessionInfo
+import com.omalexy.companion.LinkState
 import com.omalexy.companion.LocalOmalexyPalette
 import com.omalexy.companion.OmalexyShapes
 import com.omalexy.companion.OmalexyTypographyTokens
@@ -76,7 +77,6 @@ fun TerminalScreen(
     herdrAvailable: Boolean,
     herdrSessions: List<HerdrSessionInfo>,
     terminalBuffer: VtTerminalBuffer,
-    terminalRevision: Long,
     onOpenSession: (mode: String, herdrSession: String) -> Unit,
     onRefreshHerdrSessions: () -> Unit,
     onResizePty: (cols: Int, rows: Int) -> Unit,
@@ -107,8 +107,13 @@ fun TerminalScreen(
         )
     }
 
-    LaunchedEffect(terminalRevision) {
-        canvasViewRef?.refreshFromBuffer()
+    LaunchedEffect(Unit) {
+        // Collect the terminal revision here instead of at the root of the app,
+        // so PTY output only redraws the terminal view rather than recomposing
+        // the whole companion UI on every chunk.
+        LinkState.terminalRevision.collect {
+            canvasViewRef?.refreshFromBuffer()
+        }
     }
 
     Column(

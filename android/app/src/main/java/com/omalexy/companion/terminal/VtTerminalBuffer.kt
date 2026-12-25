@@ -8,12 +8,12 @@ import kotlin.math.min
  * Compact row storage using primitive arrays so rendering a 60x160 grid on
  * Android Canvas allocates zero per-cell objects.
  */
-class TermRow(cols: Int) {
+class TermRow(cols: Int, initFg: Int = 0, initBg: Int = 0) {
     var chars = IntArray(cols) { ' '.code }
         private set
-    var fgs = IntArray(cols)
+    var fgs = if (initFg == 0) IntArray(cols) else IntArray(cols) { initFg }
         private set
-    var bgs = IntArray(cols)
+    var bgs = if (initBg == 0) IntArray(cols) else IntArray(cols) { initBg }
         private set
     var attrs = IntArray(cols)
         private set
@@ -59,6 +59,8 @@ class TermRow(cols: Int) {
 data class TermSnapshot(
     val cols: Int,
     val rows: Int,
+    val scrollbackSize: Int,
+    val scrollbackStart: Int,
     val scrollback: List<TermRow>,
     val screen: List<TermRow>,
     val cursorX: Int,
@@ -72,7 +74,12 @@ data class TermSnapshot(
     val sgrMouse: Boolean,
     val title: String,
     val revision: Long,
-)
+) {
+    fun scrollbackRow(globalIndex: Int): TermRow? {
+        val local = globalIndex - scrollbackStart
+        return if (local in scrollback.indices) scrollback[local] else null
+    }
+}
 
 /**
  * Stateful VT100/xterm-256color/truecolor terminal emulator supporting primary +
@@ -265,23 +272,51 @@ class VtTerminalBuffer(
     }
 
     @Synchronized
-    fun snapshot(): TermSnapshot = TermSnapshot(
-        cols = cols,
-        rows = rows,
-        scrollback = scrollback.map { it.clone() },
-        screen = activeScreen().map { it.clone() },
-        cursorX = cursorX,
-        cursorY = cursorY,
-        cursorVisible = cursorVisible,
-        cursorStyle = cursorStyle,
-        usingAltScreen = usingAlt,
-        appCursorKeys = appCursorKeys,
-        bracketedPaste = bracketedPaste,
-        mouseEnabled = mouseMode != 0,
-        sgrMouse = sgrMouse,
-        title = title,
-        revision = revision,
-    )
+    fun currentRevision(): Long = revision
+
+    @Synchronized
+    fun scrollbackSize(): Int = scrollback.size
+
+    @Synchronized
+    fun usingAltScreen(): Boolean = usingAlt
+
+    @Synchronized
+    fun snapshot(scrollOffsetRows: Int = 0): TermSnapshot {
+        val sbSize = scrollback.size
+        val clampedScroll = if (usingAlt) 0 else scrollOffsetRows.coerceIn(0, sbSize)
+        val totalRows = sbSize + rows
+        val firstVisibleGlobalRow = max(0, totalRows - rows - clampedScroll)
+        val windowStart = min(sbSize, firstVisibleGlobalRow)
+        val windowEnd = min(sbSize, firstVisibleGlobalRow + rows)
+        val sbWindow = ArrayList<TermRow>(max(0, windowEnd - windowStart))
+        if (windowStart < windowEnd) {
+            var index = 0
+            for (row in scrollback) {
+                if (index >= windowEnd) break
+                if (index >= windowStart) sbWindow.add(row.clone())
+                index++
+            }
+        }
+        return TermSnapshot(
+            cols = cols,
+            rows = rows,
+            scrollbackSize = sbSize,
+            scrollbackStart = windowStart,
+            scrollback = sbWindow,
+            screen = activeScreen().map { it.clone() },
+            cursorX = cursorX,
+            cursorY = cursorY,
+            cursorVisible = cursorVisible,
+            cursorStyle = cursorStyle,
+            usingAltScreen = usingAlt,
+            appCursorKeys = appCursorKeys,
+            bracketedPaste = bracketedPaste,
+            mouseEnabled = mouseMode != 0,
+            sgrMouse = sgrMouse,
+            title = title,
+            revision = revision,
+        )
+    }
 
     @Synchronized
     fun currentAppCursorKeys(): Boolean = appCursorKeys
@@ -536,7 +571,7 @@ class VtTerminalBuffer(
             if (!usingAlt && top == 0 && bottom == rows - 1) {
                 pushScrollback(removed)
             }
-            screen.add(bottom, TermRow(cols).apply { clear(0, cols, curFg, curBg, 0) })
+            screen.add(bottom, TermRow(cols, curFg, curBg))
         }
     }
 
@@ -546,7 +581,7 @@ class VtTerminalBuffer(
         if (n <= 0) return
         for (i in 0 until n) {
             screen.removeAt(bottom)
-            screen.add(top, TermRow(cols).apply { clear(0, cols, curFg, curBg, 0) })
+            screen.add(top, TermRow(cols, curFg, curBg))
         }
     }
 

@@ -431,9 +431,10 @@ fun RemoteScreen(
             }
 
             if (screenshot != null) {
+                val screenshotBitmap = remember(screenshot) { screenshot.asImageBitmap() }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Image(
-                        bitmap = screenshot.asImageBitmap(),
+                        bitmap = screenshotBitmap,
                         contentDescription = "Laptop Screenshot",
                         contentScale = ContentScale.FillWidth,
                         modifier = Modifier

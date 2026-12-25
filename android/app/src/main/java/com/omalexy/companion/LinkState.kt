@@ -110,21 +110,23 @@ object LinkState {
     val laptopBtName = MutableStateFlow("")
 
     private val omarchyTermBuilder = StringBuilder()
+    private val ansiCsiRegex = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
+    private val ansiOscRegex = Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)")
 
     private fun cleanAnsi(chunk: String): String = chunk
-        .replace(Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]"), "")
-        .replace(Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)"), "")
+        .replace(ansiCsiRegex, "")
+        .replace(ansiOscRegex, "")
         .replace("\r\n", "\n")
         .replace("\r", "")
 
     fun feedTerminalBytes(bytes: ByteArray, onReply: ((ByteArray) -> Unit)? = null) {
         terminalBuffer.feed(bytes, onReply)
-        terminalRevision.value = terminalBuffer.snapshot().revision
+        terminalRevision.value = terminalBuffer.currentRevision()
     }
 
     fun clearTerminal() {
         terminalBuffer.reset()
-        terminalRevision.value = terminalBuffer.snapshot().revision
+        terminalRevision.value = terminalBuffer.currentRevision()
     }
 
     @Synchronized

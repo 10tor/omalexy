@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
@@ -49,7 +50,19 @@ class TouchpadView @JvmOverloads constructor(
     private var totalMove = 0f
     private var maxPointers = 0
 
+    private var glowShaderAccent = 0
+    private var glowShaderDirty = true
+    private val glowMatrix = Matrix()
+
     fun applyPalette(p: ResolvedPalette) {
+        if (accentColor == p.accent
+            && surfaceTop == p.surfaceHigh
+            && surfaceBottom == p.surface
+            && borderPaint.color == p.outline
+            && hintPaint.color == p.textSecondary
+        ) {
+            return
+        }
         accentColor = p.accent
         surfaceTop = p.surfaceHigh
         surfaceBottom = p.surface
@@ -58,6 +71,7 @@ class TouchpadView @JvmOverloads constructor(
         if (height > 0) {
             bgPaint.shader = LinearGradient(0f, 0f, 0f, height.toFloat(), surfaceTop, surfaceBottom, Shader.TileMode.CLAMP)
         }
+        glowShaderDirty = true
         invalidate()
     }
 
@@ -78,12 +92,20 @@ class TouchpadView @JvmOverloads constructor(
         canvas.drawRoundRect(3f, 3f, width - 3f, height - 3f, r, r, borderPaint)
 
         if (touching && touchX >= 0f) {
-            glowPaint.shader = RadialGradient(
-                touchX, touchY, 150f,
-                ColorUtils.setAlphaComponent(accentColor, 85),
-                Color.TRANSPARENT,
-                Shader.TileMode.CLAMP
-            )
+            var shader = glowPaint.shader
+            if (shader == null || glowShaderDirty || glowShaderAccent != accentColor) {
+                shader = RadialGradient(
+                    0f, 0f, 150f,
+                    ColorUtils.setAlphaComponent(accentColor, 85),
+                    Color.TRANSPARENT,
+                    Shader.TileMode.CLAMP
+                )
+                glowPaint.shader = shader
+                glowShaderAccent = accentColor
+                glowShaderDirty = false
+            }
+            glowMatrix.setTranslate(touchX, touchY)
+            shader.setLocalMatrix(glowMatrix)
             canvas.drawCircle(touchX, touchY, 150f, glowPaint)
         }
 
