@@ -31,6 +31,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
@@ -861,21 +863,22 @@ fun ClipboardHistoryScreen(
                 }
             }
 
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(bottom = 24.dp),
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 24.dp),
             ) {
                 if (filtered.isEmpty()) {
-                    Text(
-                        text = if (items.isEmpty()) "Tap Refresh to load recent laptop clipboard items." else "No matching snippets.",
-                        style = OmalexyTypographyTokens.bodySm,
-                        color = p.mute,
-                        modifier = Modifier.padding(vertical = 20.dp),
-                    )
+                    item(key = "empty") {
+                        Text(
+                            text = if (items.isEmpty()) "Tap Refresh to load recent laptop clipboard items." else "No matching snippets.",
+                            style = OmalexyTypographyTokens.bodySm,
+                            color = p.mute,
+                            modifier = Modifier.padding(vertical = 20.dp),
+                        )
+                    }
                 } else {
-                    filtered.forEach { entry ->
+                    items(filtered) { entry ->
+                        val preview = remember(entry) { entry.replace("\n", " ").trim() }
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Row(
                                 modifier = Modifier
@@ -890,7 +893,7 @@ fun ClipboardHistoryScreen(
                                     verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
                                     Text(
-                                        text = entry.replace("\n", " ").trim(),
+                                        text = preview,
                                         style = OmalexyTypographyTokens.codeTerminal,
                                         color = p.ink,
                                         maxLines = 2,

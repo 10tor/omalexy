@@ -607,7 +607,6 @@ private fun BlackBerryTrackballPuck(
     var lastPulseDir by remember { mutableStateOf<TrackDirection?>(null) }
     val scope = rememberCoroutineScope()
     val puckAnim = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
-    val puckOffset = puckAnim.value
 
     val holdDir = remember(rawOffset, isDragging) {
         if (!isDragging) null
@@ -663,6 +662,7 @@ private fun BlackBerryTrackballPuck(
                     var accumX = 0f
                     var accumY = 0f
                     var emittedAnyStep = false
+                    var lastSnapNs = 0L
                     var lastPos = down.position
                     rawOffset = Offset.Zero
                     lastPulseDir = null
@@ -683,7 +683,11 @@ private fun BlackBerryTrackballPuck(
                             candidate
                         }
                         val snapped = rawOffset
-                        scope.launch { puckAnim.snapTo(snapped) }
+                        val nowNs = System.nanoTime()
+                        if (nowNs - lastSnapNs >= 16_000_000L) {
+                            lastSnapNs = nowNs
+                            scope.launch { puckAnim.snapTo(snapped) }
+                        }
 
                         // Deliberate 1-char incremental stepping on gentle roll
                         accumX += delta.x
@@ -754,7 +758,8 @@ private fun BlackBerryTrackballPuck(
             )
 
             // Tactile trackball sphere with center highlight
-            val puckCenter = c + puckOffset
+            // Read Animatable.value in draw phase so spring/drag frames skip recomposition.
+            val puckCenter = c + puckAnim.value
             val puckRadius = size.minDimension * 0.235f
             drawCircle(
                 color = if (isDragging) p.primary else p.tonal,

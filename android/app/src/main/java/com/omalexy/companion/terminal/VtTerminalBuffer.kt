@@ -118,8 +118,27 @@ class VtTerminalBuffer(
 
     private var primaryScreen = MutableList(rows) { TermRow(cols) }
     private var altScreen = MutableList(rows) { TermRow(cols) }
-    private val scrollback = ArrayDeque<TermRow>()
+    // Ring buffer of scrollback rows: O(1) indexed access in snapshot() and
+    // row recycling when capacity is reached.
+    private var scrollbackRing = arrayOfNulls<TermRow>(maxScrollback.coerceAtLeast(1))
+    private var sbHead = 0
+    private var sbCount = 0
+    private var recycledRow: TermRow? = null
+    private var csiParamInts = IntArray(16)
+    private var csiParamHasValue = BooleanArray(16)
     private var usingAlt = false
+
+    private fun clearScrollback() {
+        java.util.Arrays.fill(scrollbackRing, null)
+        sbHead = 0
+        sbCount = 0
+    }
+
+    private fun scrollbackRowAt(index: Int): TermRow {
+        val cap = scrollbackRing.size
+        val slot = (sbHead + index) % cap
+        return scrollbackRing[slot]!!
+    }
 
     private var cursorX = 0
     private var cursorY = 0
@@ -179,7 +198,7 @@ class VtTerminalBuffer(
     fun reset() {
         primaryScreen = MutableList(rows) { TermRow(cols) }
         altScreen = MutableList(rows) { TermRow(cols) }
-        scrollback.clear()
+        clearScrollback()
         usingAlt = false
         cursorX = 0
         cursorY = 0
@@ -275,27 +294,22 @@ class VtTerminalBuffer(
     fun currentRevision(): Long = revision
 
     @Synchronized
-    fun scrollbackSize(): Int = scrollback.size
+    fun scrollbackSize(): Int = sbCount
 
     @Synchronized
     fun usingAltScreen(): Boolean = usingAlt
 
     @Synchronized
     fun snapshot(scrollOffsetRows: Int = 0): TermSnapshot {
-        val sbSize = scrollback.size
+        val sbSize = sbCount
         val clampedScroll = if (usingAlt) 0 else scrollOffsetRows.coerceIn(0, sbSize)
         val totalRows = sbSize + rows
         val firstVisibleGlobalRow = max(0, totalRows - rows - clampedScroll)
         val windowStart = min(sbSize, firstVisibleGlobalRow)
         val windowEnd = min(sbSize, firstVisibleGlobalRow + rows)
         val sbWindow = ArrayList<TermRow>(max(0, windowEnd - windowStart))
-        if (windowStart < windowEnd) {
-            var index = 0
-            for (row in scrollback) {
-                if (index >= windowEnd) break
-                if (index >= windowStart) sbWindow.add(row.clone())
-                index++
-            }
+        for (index in windowStart until windowEnd) {
+            sbWindow.add(scrollbackRowAt(index).clone())
         }
         return TermSnapshot(
             cols = cols,
@@ -562,6 +576,16 @@ class VtTerminalBuffer(
         }
     }
 
+    private fun obtainClearedRow(): TermRow {
+        val reuse = recycledRow
+        recycledRow = null
+        if (reuse != null && reuse.chars.size == cols) {
+            reuse.clear(0, cols, curFg, curBg, 0)
+            return reuse
+        }
+        return TermRow(cols, curFg, curBg)
+    }
+
     private fun scrollUp(top: Int, bottom: Int, count: Int) {
         val screen = activeScreen()
         val n = min(count, bottom - top + 1)
@@ -570,8 +594,10 @@ class VtTerminalBuffer(
             val removed = screen.removeAt(top)
             if (!usingAlt && top == 0 && bottom == rows - 1) {
                 pushScrollback(removed)
+            } else {
+                recycledRow = removed
             }
-            screen.add(bottom, TermRow(cols, curFg, curBg))
+            screen.add(bottom, obtainClearedRow())
         }
     }
 
@@ -580,15 +606,22 @@ class VtTerminalBuffer(
         val n = min(count, bottom - top + 1)
         if (n <= 0) return
         for (i in 0 until n) {
-            screen.removeAt(bottom)
-            screen.add(top, TermRow(cols, curFg, curBg))
+            val removed = screen.removeAt(bottom)
+            recycledRow = removed
+            screen.add(top, obtainClearedRow())
         }
     }
 
     private fun pushScrollback(row: TermRow) {
-        scrollback.addLast(row)
-        while (scrollback.size > maxScrollback) {
-            scrollback.removeFirst()
+        val cap = scrollbackRing.size
+        if (sbCount < cap) {
+            scrollbackRing[(sbHead + sbCount) % cap] = row
+            sbCount++
+        } else {
+            val evicted = scrollbackRing[sbHead]
+            scrollbackRing[sbHead] = row
+            sbHead = (sbHead + 1) % cap
+            recycledRow = evicted
         }
     }
 
@@ -611,42 +644,81 @@ class VtTerminalBuffer(
     }
 
     private fun handleCsi(raw: String, finalChar: Char, onReply: ((ByteArray) -> Unit)?) {
-        var prefix = ""
-        var suffix = ""
-        var body = raw
-
-        if (body.isNotEmpty() && (body[0] == '?' || body[0] == '>' || body[0] == '=')) {
-            prefix = body.substring(0, 1)
-            body = body.substring(1)
+        var start = 0
+        var end = raw.length
+        val prefixChar = if (start < end && (raw[start] == '?' || raw[start] == '>' || raw[start] == '=')) {
+            raw[start++]
+        } else {
+            '\u0000'
         }
-        while (body.isNotEmpty() && body.last() in ' '..'/') {
-            suffix = body.last() + suffix
-            body = body.dropLast(1)
+        val suffixEnd = end
+        while (end > start && raw[end - 1] in ' '..'/') {
+            end--
         }
+        val hasSpaceSuffix = (suffixEnd - end == 1 && raw[end] == ' ')
+        val body = if (start == 0 && end == raw.length) raw else raw.substring(start, end)
 
-        val params = if (body.isEmpty()) emptyList() else body.split(';')
+        // Parse numeric CSI parameters into reusable scratch arrays (zero alloc for common escapes).
+        var paramCount = 0
+        if (body.isNotEmpty()) {
+            val needed = max(1, body.count { it == ';' } + 1)
+            if (csiParamInts.size < needed) {
+                csiParamInts = IntArray(needed)
+                csiParamHasValue = BooleanArray(needed)
+            }
+            var idx = 0
+            while (idx <= body.length) {
+                val semi = body.indexOf(';', idx)
+                val tokEnd = if (semi < 0) body.length else semi
+                var valAcc = 0
+                var overflow = false
+                var k = idx
+                while (k < tokEnd) {
+                    val ch = body[k]
+                    if (ch in '0'..'9') {
+                        val digit = ch - '0'
+                        if (valAcc > (Int.MAX_VALUE - digit) / 10) {
+                            overflow = true
+                        } else {
+                            valAcc = valAcc * 10 + digit
+                        }
+                        k++
+                    } else {
+                        break
+                    }
+                }
+                val validInt = (k == tokEnd && k > idx && !overflow)
+                csiParamInts[paramCount] = if (validInt) valAcc else 0
+                csiParamHasValue[paramCount] = validInt
+                paramCount++
+                if (semi < 0) break
+                idx = semi + 1
+            }
+        }
         fun p(idx: Int, default: Int): Int {
-            val s = params.getOrNull(idx)?.takeWhile { it.isDigit() } ?: ""
-            return if (s.isEmpty()) default else (s.toIntOrNull() ?: default).let { if (it == 0 && default > 0) default else it }
+            if (idx >= paramCount || !csiParamHasValue[idx]) return default
+            val v = csiParamInts[idx]
+            return if (v == 0 && default > 0) default else v
         }
         fun pZero(idx: Int, default: Int = 0): Int {
-            val s = params.getOrNull(idx)?.takeWhile { it.isDigit() } ?: ""
-            return if (s.isEmpty()) default else (s.toIntOrNull() ?: default)
+            if (idx >= paramCount || !csiParamHasValue[idx]) return default
+            return csiParamInts[idx]
         }
 
-        if (prefix == "?") {
-            for (item in params.ifEmpty { listOf("0") }) {
-                val mode = item.toIntOrNull() ?: continue
-                val set = finalChar == 'h'
-                if (finalChar == 'h' || finalChar == 'l') {
-                    handleDecPrivateMode(mode, set)
+        if (prefixChar == '?') {
+            val count = if (paramCount == 0) 1 else paramCount
+            val set = finalChar == 'h'
+            if (finalChar == 'h' || finalChar == 'l') {
+                for (i in 0 until count) {
+                    if (paramCount > 0 && !csiParamHasValue[i]) continue
+                    handleDecPrivateMode(if (paramCount == 0) 0 else csiParamInts[i], set)
                 }
             }
             return
         }
-        if (prefix.isNotEmpty()) return
+        if (prefixChar != '\u0000') return
 
-        if (suffix == " " && finalChar == 'q') {
+        if (hasSpaceSuffix && finalChar == 'q') {
             cursorStyle = pZero(0, 1).coerceIn(0, 6)
             return
         }
@@ -715,7 +787,7 @@ class VtTerminalBuffer(
                     }
                     2, 3 -> {
                         for (y in 0 until rows) screen[y].clear(0, cols, curFg, curBg, 0)
-                        if (mode == 3 && !usingAlt) scrollback.clear()
+                        if (mode == 3 && !usingAlt) clearScrollback()
                     }
                 }
             }
@@ -884,6 +956,86 @@ class VtTerminalBuffer(
             curFg = COLOR_DEFAULT
             curBg = COLOR_DEFAULT
             curAttr = 0
+            return
+        }
+        // Fast path: avoid split() allocations when no colon sub-parameters exist.
+        if (body.indexOf(':') < 0) {
+            val len = body.length
+            var idx = 0
+            fun peekCodeAt(pos: Int): Pair<Int, Int> {
+                if (pos > len) return Pair(-1, pos)
+                val semi = body.indexOf(';', pos)
+                val tokEnd = if (semi < 0) len else semi
+                val nextIdx = if (semi < 0) len + 1 else semi + 1
+                if (tokEnd == pos) return Pair(0, nextIdx)
+                var value = 0
+                var overflow = false
+                var k = pos
+                while (k < tokEnd) {
+                    val ch = body[k]
+                    if (ch in '0'..'9') {
+                        val digit = ch - '0'
+                        if (value > (Int.MAX_VALUE - digit) / 10) {
+                            overflow = true
+                        } else {
+                            value = value * 10 + digit
+                        }
+                        k++
+                    } else {
+                        break
+                    }
+                }
+                val parsed = if (k == tokEnd && !overflow) value else 0
+                return Pair(parsed, nextIdx)
+            }
+            while (idx <= len) {
+                val (code, nextIdx) = peekCodeAt(idx)
+                idx = nextIdx
+                if (code == -1) break
+                when (code) {
+                    0 -> {
+                        curFg = COLOR_DEFAULT
+                        curBg = COLOR_DEFAULT
+                        curAttr = 0
+                    }
+                    1 -> curAttr = curAttr or ATTR_BOLD
+                    2 -> curAttr = curAttr or ATTR_DIM
+                    3 -> curAttr = curAttr or ATTR_ITALIC
+                    4 -> curAttr = curAttr or ATTR_UNDERLINE
+                    7 -> curAttr = curAttr or ATTR_INVERSE
+                    9 -> curAttr = curAttr or ATTR_STRIKE
+                    22 -> curAttr = curAttr and (ATTR_BOLD or ATTR_DIM).inv()
+                    23 -> curAttr = curAttr and ATTR_ITALIC.inv()
+                    24 -> curAttr = curAttr and ATTR_UNDERLINE.inv()
+                    27 -> curAttr = curAttr and ATTR_INVERSE.inv()
+                    29 -> curAttr = curAttr and ATTR_STRIKE.inv()
+                    in 30..37 -> curFg = indexedColor(code - 30)
+                    39 -> curFg = COLOR_DEFAULT
+                    in 40..47 -> curBg = indexedColor(code - 40)
+                    49 -> curBg = COLOR_DEFAULT
+                    in 90..97 -> curFg = indexedColor(code - 90 + 8)
+                    in 100..107 -> curBg = indexedColor(code - 100 + 8)
+                    38, 48 -> {
+                        val isFg = code == 38
+                        val (kind, afterKind) = peekCodeAt(idx)
+                        if (kind == 5) {
+                            val (c, afterC) = peekCodeAt(afterKind)
+                            if (c >= 0) {
+                                idx = afterC
+                                if (isFg) curFg = indexedColor(c) else curBg = indexedColor(c)
+                            }
+                        } else if (kind == 2) {
+                            val (r, afterR) = peekCodeAt(afterKind)
+                            val (g, afterG) = peekCodeAt(afterR)
+                            val (b, afterB) = peekCodeAt(afterG)
+                            if (r >= 0 && g >= 0 && b >= 0) {
+                                idx = afterB
+                                if (isFg) curFg = rgbColor(r, g, b) else curBg = rgbColor(r, g, b)
+                            }
+                        }
+                    }
+                }
+            }
             return
         }
         val tokens = body.split(';')
