@@ -8,6 +8,7 @@ import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.CancellationSignal
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.core.content.ContextCompat
@@ -102,9 +103,14 @@ object BiometricAuthHelper {
         password: String,
         onResult: (Boolean, String?) -> Unit
     ) {
+        if (hostKey.isBlank()) {
+            onResult(false, "Missing host identity")
+            return
+        }
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            cipher.updateAAD(hostKey.toByteArray(Charsets.UTF_8))
             showPrompt(
                 activity = activity,
                 title = "Enable Fingerprint Unlock",
@@ -126,8 +132,11 @@ object BiometricAuthHelper {
                 },
                 onError = { msg -> onResult(false, msg) }
             )
-        } catch (e: Exception) {
+        } catch (e: KeyPermanentlyInvalidatedException) {
             deleteKeyAndData(activity)
+            onResult(false, e.message ?: "Biometric key invalidated")
+        } catch (e: Exception) {
+            clearEnrollment(activity, hostKey)
             onResult(false, e.message ?: "Biometric key unavailable")
         }
     }
@@ -139,6 +148,10 @@ object BiometricAuthHelper {
         subtitle: String,
         onResult: (String?, String?) -> Unit
     ) {
+        if (hostKey.isBlank()) {
+            onResult(null, "Missing host identity")
+            return
+        }
         val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val encB64 = prefs.getString("enc_$hostKey", null)
         val ivB64 = prefs.getString("iv_$hostKey", null)
@@ -151,6 +164,7 @@ object BiometricAuthHelper {
             val enc = Base64.decode(encB64, Base64.NO_WRAP)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+            cipher.updateAAD(hostKey.toByteArray(Charsets.UTF_8))
             showPrompt(
                 activity = activity,
                 title = title,
@@ -161,7 +175,8 @@ object BiometricAuthHelper {
                         val plain = String(authedCipher.doFinal(enc), Charsets.UTF_8)
                         onResult(plain, null)
                     } catch (e: Exception) {
-                        onResult(null, e.message ?: "Decryption failed")
+                        clearEnrollment(activity, hostKey)
+                        onResult(null, "Fingerprint binding changed; unlock once with password to re-enable")
                     }
                 },
                 onError = { msg -> onResult(null, msg) }

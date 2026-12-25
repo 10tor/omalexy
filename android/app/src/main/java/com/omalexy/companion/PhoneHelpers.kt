@@ -82,10 +82,10 @@ object PhoneHelpers {
         }
     }
 
-    fun listDirectory(path: String): JSONArray {
-        val target = sanitizeSdcardFile(path) ?: File("/sdcard")
+    fun listDirectoryChecked(path: String): Pair<Boolean, JSONArray> {
+        val target = sanitizeSdcardFile(path) ?: return Pair(false, JSONArray())
         val arr = JSONArray()
-        val children = target.listFiles() ?: return arr
+        val children = target.listFiles() ?: return Pair(true, arr)
         data class EntryMeta(val file: File, val isDir: Boolean, val lowerName: String, val size: Long, val mtimeMs: Long)
         val metas = ArrayList<EntryMeta>(children.size)
         for (f in children) {
@@ -103,8 +103,10 @@ object PhoneHelpers {
                     .put("mtimeMs", m.mtimeMs)
             )
         }
-        return arr
+        return Pair(true, arr)
     }
+
+    fun listDirectory(path: String): JSONArray = listDirectoryChecked(path).second
 
     fun statPath(path: String): JSONObject {
         val f = sanitizeSdcardFile(path)
@@ -392,7 +394,9 @@ object PhoneHelpers {
     }
 
     fun createDownloadOutputStream(context: Context, fileName: String): Pair<OutputStream?, String> {
-        val clean = fileName.replace("/", "_").replace("\\", "_").ifBlank { "transfer.bin" }
+        val raw = fileName.replace("\u0000", "").replace("/", "_").replace("\\", "_")
+            .replace("..", "_").trimStart('.').take(200)
+        val clean = raw.ifBlank { "transfer.bin" }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, clean)
@@ -404,7 +408,11 @@ object PhoneHelpers {
         } else {
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Omalexy")
             dir.mkdirs()
-            val out = File(dir, clean)
+            val dirCanon = dir.canonicalFile
+            val out = File(dirCanon, clean).canonicalFile
+            if (!out.path.startsWith(dirCanon.path + File.separator)) {
+                return Pair(null, "")
+            }
             Pair(FileOutputStream(out), out.absolutePath)
         }
     }
@@ -470,8 +478,6 @@ object PhoneHelpers {
         } catch (_: Exception) {
         }
         var scanned = 0
-        // Keep any already-collected entries consistent on fallback.
-        if (arr.length() == 0) seen.clear()
         try {
             context.contentResolver.query(
                 Telephony.Sms.CONTENT_URI,
