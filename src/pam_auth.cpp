@@ -161,6 +161,11 @@ void PamAuth::verifyAndCreateSession(
     const QString &deviceName,
     const QString &password,
     std::function<void(bool, const QString &, const QString &)> callback) {
+    if (m_lockoutUntil.isValid() && !lockedOut()) {
+        m_failedAttempts = 0;
+        m_lockoutUntil = QDateTime();
+        emit failedAttemptsChanged();
+    }
     if (lockedOut() || (m_failedAttempts + m_inFlightAttempts) >= kMaxFailures) {
         const int secs = lockedOut() ? lockoutRemainingSeconds() : kLockoutSeconds;
         const QString msg = QStringLiteral("Too many failed attempts. Try again in %1s.").arg(secs);

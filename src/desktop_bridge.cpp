@@ -14,6 +14,8 @@
 #include <QDBusUnixFileDescriptor>
 #include <QDBusVariant>
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -1880,7 +1882,17 @@ bool DesktopBridge::launchAppByNameOnWorkspace(const QString &appQuery, int work
 void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &urlToOpen, int workspaceId,
                                        const QString &query,
                                        std::function<void(bool ok, const QString &detail)> callback) {
-    const QString sockPath = QStringLiteral("/tmp/omalexy-browser-bridge.sock");
+    QString sockPath = QStringLiteral("/tmp/omalexy-%1-browser-bridge.sock").arg(::geteuid());
+    const QString xdg = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (!xdg.isEmpty()) {
+        struct stat st{};
+        if (::stat(QFile::encodeName(xdg).constData(), &st) == 0
+            && S_ISDIR(st.st_mode)
+            && st.st_uid == ::geteuid()
+            && (st.st_mode & 0022) == 0) {
+            sockPath = xdg + QStringLiteral("/omalexy-browser-bridge.sock");
+        }
+    }
     const bool bridgeLive = QFileInfo::exists(sockPath);
 
     auto sendBridgePlay = [this, sockPath, urlMatch, query, callback]() {

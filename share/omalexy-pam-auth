@@ -17,10 +17,7 @@ fi
 
 runtime_dir="/run/user/$uid"
 sock_path="$runtime_dir/omalexy-instance"
-if [ ! -S "$sock_path" ]; then
-    sock_path="/tmp/omalexy-${uid}-instance"
-fi
-if [ ! -S "$sock_path" ]; then
+if [ ! -S "$sock_path" ] || [ "$(stat -c %u "$sock_path" 2>/dev/null || echo x)" != "$uid" ]; then
     exit 1
 fi
 

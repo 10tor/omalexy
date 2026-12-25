@@ -33,9 +33,13 @@ namespace {
 QString instanceServerName() {
     const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
     if (!runtimeDir.isEmpty()) {
-        QFileInfo ri(runtimeDir);
-        if (ri.exists() && ri.isDir() && ri.ownerId() == ::geteuid())
+        struct stat st{};
+        if (::stat(QFile::encodeName(runtimeDir).constData(), &st) == 0
+            && S_ISDIR(st.st_mode)
+            && st.st_uid == ::geteuid()
+            && (st.st_mode & 0022) == 0) {
             return runtimeDir + QStringLiteral("/omalexy-instance");
+        }
     }
     return QStringLiteral("/tmp/omalexy-%1-instance").arg(::geteuid());
 }
@@ -137,6 +141,10 @@ int main(int argc, char *argv[]) {
         QLocalSocket reqSock;
         reqSock.connectToServer(instanceServerName());
         if (reqSock.waitForConnected(400)) {
+            if (!peerMatchesCurrentUid(&reqSock)) {
+                reqSock.abort();
+                return 1;
+            }
             reqSock.write(ipcAction.toUtf8() + '\n');
             reqSock.flush();
             if (reqSock.waitForReadyRead(ipcTimeoutMs)) {
@@ -163,6 +171,11 @@ int main(int argc, char *argv[]) {
         QLocalSocket probe;
         probe.connectToServer(instanceServerName());
         if (probe.waitForConnected(250)) {
+            if (!peerMatchesCurrentUid(&probe)) {
+                probe.abort();
+                qWarning("Refusing IPC connection to peer with unexpected UID");
+                return 1;
+            }
             if (daemonMode) {
                 // GUI or daemon already active; keep existing instance running.
                 probe.disconnectFromServer();
@@ -238,6 +251,13 @@ int main(int argc, char *argv[]) {
 
     if (!lookMode) {
         const QString sockPath = instanceServerName();
+        struct stat existingSt{};
+        if (::lstat(QFile::encodeName(sockPath).constData(), &existingSt) == 0
+            && existingSt.st_uid != ::geteuid()) {
+            qWarning("Refusing to use IPC socket path not owned by current user: %s",
+                     qPrintable(sockPath));
+            return 1;
+        }
         instanceServer.setSocketOptions(QLocalServer::UserAccessOption);
         QLocalServer::removeServer(sockPath);
         if (instanceServer.listen(sockPath)) {

@@ -16,6 +16,7 @@
 #include <QThreadPool>
 #include <QUrl>
 #include <QWindow>
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -440,11 +441,16 @@ void Backend::init(const Options &opts) {
         const VoiceAgent::VoiceCheck chk = m_voiceAgent->verifyVoice(wavBytes);
         m_voiceLastScore = chk.score;
         emit voiceChanged();
-        if (chk.enrolled && m_voiceAgent->voiceMatchEnabled() && !chk.matched) {
-            pushLog(tr("Rejected watch voice (similarity %1 < %2)")
-                        .arg(QString::number(chk.score, 'f', 2), QString::number(chk.threshold, 'f', 2)),
-                    true);
-            speakOnWatch(tr("Voice not recognized"));
+        if (m_voiceAgent->voiceMatchEnabled() && !chk.matched) {
+            if (!chk.enrolled) {
+                pushLog(tr("Rejected watch voice: no voiceprint enrolled"), true);
+                speakOnWatch(tr("Enroll your voice first"));
+            } else {
+                pushLog(tr("Rejected watch voice (similarity %1 < %2)")
+                            .arg(QString::number(chk.score, 'f', 2), QString::number(chk.threshold, 'f', 2)),
+                        true);
+                speakOnWatch(tr("Voice not recognized"));
+            }
             return;
         }
 
@@ -526,10 +532,24 @@ void Backend::init(const Options &opts) {
         const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd >= 0) {
             ::fchmod(fd, 0600);
-            const ssize_t written = ::write(fd, payload.constData(), static_cast<size_t>(payload.size()));
+            const char *ptr = payload.constData();
+            qsizetype remaining = payload.size();
+            bool writeOk = true;
+            while (remaining > 0) {
+                const ssize_t w = ::write(fd, ptr, static_cast<size_t>(remaining));
+                if (w < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    writeOk = false;
+                    break;
+                }
+                ptr += w;
+                remaining -= w;
+            }
+            if (writeOk && ::fsync(fd) != 0)
+                writeOk = false;
             ::close(fd);
-            if (written == payload.size()
-                && ::rename(tmpPath.constData(), QFile::encodeName(finalPath).constData()) == 0) {
+            if (writeOk && ::rename(tmpPath.constData(), QFile::encodeName(finalPath).constData()) == 0) {
                 m_lastContinuityJson = payload;
             } else {
                 ::unlink(tmpPath.constData());

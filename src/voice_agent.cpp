@@ -19,6 +19,7 @@
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
+#include <cerrno>
 #include <fcntl.h>
 #include <memory>
 #include <sys/stat.h>
@@ -244,11 +245,24 @@ void VoiceAgent::saveVoiceprint() const {
     const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd >= 0) {
         ::fchmod(fd, 0600);
-        const ssize_t w = ::write(fd, data.constData(), static_cast<size_t>(data.size()));
+        const char *ptr = data.constData();
+        qsizetype remaining = data.size();
+        bool writeOk = true;
+        while (remaining > 0) {
+            const ssize_t w = ::write(fd, ptr, static_cast<size_t>(remaining));
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                writeOk = false;
+                break;
+            }
+            ptr += w;
+            remaining -= w;
+        }
+        if (writeOk && ::fsync(fd) != 0)
+            writeOk = false;
         ::close(fd);
-        if (w == data.size())
-            ::rename(tmpPath.constData(), QFile::encodeName(vpPath).constData());
-        else
+        if (!writeOk || ::rename(tmpPath.constData(), QFile::encodeName(vpPath).constData()) != 0)
             ::unlink(tmpPath.constData());
     }
 }
