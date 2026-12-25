@@ -92,8 +92,8 @@ class WatchBridgeService : Service() {
         const val EXTRA_FP = "fp"
     }
 
-    private val controlTxQueue = LinkedBlockingQueue<JSONObject>()
-    private val bulkTxQueue = LinkedBlockingQueue<JSONObject>()
+    private val controlTxQueue = LinkedBlockingQueue<JSONObject>(256)
+    private val bulkTxQueue = LinkedBlockingQueue<JSONObject>(16)
     private val txSignal = Object()
     private val writeLock = Any()
     @Volatile private var txRunning = true
@@ -130,15 +130,20 @@ class WatchBridgeService : Service() {
 
     @Volatile private var voiceRecording = false
     private var voiceThread: Thread? = null
+    private val voiceSessionSeq = AtomicLong(0L)
+    private val lastDiscoverMs = AtomicLong(0L)
     private val speechSeq = AtomicLong(0L)
     @Volatile private var activeAudioTrack: AudioTrack? = null
 
     @Volatile private var projResultCode = 0
     @Volatile private var projResultData: Intent? = null
     private var mediaProjection: MediaProjection? = null
+    private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var screenThread: HandlerThread? = null
+    private var reusableScreenBmp: Bitmap? = null
+    private var reusableScreenCrop: Bitmap? = null
     @Volatile private var lastFrameSentMs = 0L
     @Volatile private var streamFps = 10
     @Volatile private var streamQuality = 55
@@ -182,7 +187,7 @@ class WatchBridgeService : Service() {
             this,
             batteryReceiver,
             IntentFilter(Intent.ACTION_BATTERY_CHANGED),
-            ContextCompat.RECEIVER_EXPORTED
+            ContextCompat.RECEIVER_NOT_EXPORTED
         )
         registerWifiCallback()
         refreshBtDevices()
@@ -231,7 +236,9 @@ class WatchBridgeService : Service() {
             ACTION_DISCONNECT -> {
                 userDisconnected = true
                 connectSeq.incrementAndGet()
+                voiceSessionSeq.incrementAndGet()
                 voiceRecording = false
+                pendingPasswordUnlock = ""
                 pendingStreamStart = false
                 stopScreenCapture()
                 closeSocket()
@@ -342,7 +349,13 @@ class WatchBridgeService : Service() {
         }
     }
 
+    private fun normalizeFp(fp: String): String =
+        fp.filter { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }.lowercase()
+
     fun discoverLaptops() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val prev = lastDiscoverMs.get()
+        if (now - prev < 2000L || !lastDiscoverMs.compareAndSet(prev, now)) return
         Thread {
             var sock: DatagramSocket? = null
             try {
@@ -377,10 +390,14 @@ class WatchBridgeService : Service() {
                         sock.receive(pkt)
                         val obj = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
                         if (obj.optString("type") == "omalexy.beacon" || obj.optString("service") == "omalexy") {
+                            val discoveredPort = obj.optInt("tlsPort", 45921)
+                            if (discoveredPort !in 1..65535) continue
+                            val discoveredFp = normalizeFp(obj.optString("fingerprint", ""))
+                            if (discoveredFp.isNotEmpty() && discoveredFp.length != 64) continue
                             WatchState.discoveredHost = obj.optString("host", "Omarchy")
                             WatchState.discoveredIp = obj.optString("ip", pkt.address.hostAddress ?: "")
-                            WatchState.discoveredPort = obj.optInt("tlsPort", 45921)
-                            WatchState.discoveredFp = obj.optString("fingerprint", "")
+                            WatchState.discoveredPort = discoveredPort
+                            WatchState.discoveredFp = discoveredFp
                             WatchState.statusText = "Found ${WatchState.discoveredHost} (${WatchState.discoveredIp})"
                             WatchState.notifyChanged()
                             break
@@ -397,79 +414,81 @@ class WatchBridgeService : Service() {
     }
 
     fun connectToLaptop(ip: String, port: Int, pairingCode: String, expectedFp: String) {
+        if (ip.isBlank() || port !in 1..65535) {
+            WatchState.statusText = "Invalid laptop address"
+            WatchState.notifyChanged()
+            return
+        }
+        val normExpected = normalizeFp(expectedFp)
         val seq = connectSeq.incrementAndGet()
         WatchState.statusText = "Connecting to $ip:$port..."
         WatchState.notifyChanged()
 
         Thread {
+            var ssl: SSLSocket? = null
+            var serverFp = normExpected
             try {
                 closeSocket()
                 val tm = object : X509TrustManager {
                     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
                     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                         val cert = chain?.firstOrNull() ?: throw CertificateException("No server cert")
-                        if (expectedFp.isNotEmpty()) {
-                            val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
-                            val hex = digest.joinToString(":") { "%02X".format(it) }
-                            if (!hex.equals(expectedFp, ignoreCase = true)) {
+                        val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+                        val hex = digest.joinToString("") { "%02x".format(it) }
+                        if (normExpected.isNotEmpty()) {
+                            if (!MessageDigest.isEqual(hex.toByteArray(Charsets.UTF_8), normExpected.toByteArray(Charsets.UTF_8))) {
                                 throw CertificateException("Fingerprint mismatch")
                             }
+                        } else if (pairingCode.isBlank()) {
+                            throw CertificateException("Missing pinned certificate fingerprint")
                         }
+                        serverFp = hex
                     }
                     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
                 }
                 val sslCtx = SSLContext.getInstance("TLS")
                 sslCtx.init(null, arrayOf<TrustManager>(tm), null)
-                val ssl = sslCtx.socketFactory.createSocket() as SSLSocket
-                ssl.connect(InetSocketAddress(ip, port), 5000)
-                ssl.tcpNoDelay = true
-                ssl.soTimeout = 0
-                ssl.startHandshake()
+                val s = sslCtx.socketFactory.createSocket() as SSLSocket
+                val allowedProtos = s.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
+                if (allowedProtos.isNotEmpty()) s.enabledProtocols = allowedProtos
+                s.connect(InetSocketAddress(ip, port), 5000)
+                s.tcpNoDelay = true
+                s.soTimeout = 0
+                s.startHandshake()
+                ssl = s
 
                 if (seq != connectSeq.get()) {
-                    ssl.close()
+                    try { s.close() } catch (_: Exception) {}
                     return@Thread
                 }
 
-                synchronized(writeLock) {
+                val published = synchronized(writeLock) {
                     if (seq != connectSeq.get()) {
-                        try { ssl.close() } catch (_: Exception) {}
-                        return@Thread
+                        false
+                    } else {
+                        socket = s
+                        outStream = DataOutputStream(BufferedOutputStream(s.outputStream, 16 * 1024))
+                        true
                     }
-                    socket = ssl
-                    outStream = DataOutputStream(BufferedOutputStream(ssl.outputStream, 16 * 1024))
                 }
-                if (seq != connectSeq.get()) {
-                    synchronized(writeLock) {
-                        if (socket === ssl) {
-                            socket = null
-                            outStream = null
-                            controlTxQueue.clear()
-                            bulkTxQueue.clear()
-                        }
-                    }
-                    try { ssl.close() } catch (_: Exception) {}
+                if (!published) {
+                    try { s.close() } catch (_: Exception) {}
                     return@Thread
                 }
                 acquireLocks()
                 if (seq != connectSeq.get()) {
-                    synchronized(writeLock) {
-                        if (socket === ssl) {
-                            socket = null
-                            outStream = null
-                            controlTxQueue.clear()
-                            bulkTxQueue.clear()
-                            releaseLocks()
-                        }
-                    }
-                    try { ssl.close() } catch (_: Exception) {}
+                    discardSocket(s)
+                    releaseLocks()
                     return@Thread
                 }
-                val input = DataInputStream(BufferedInputStream(ssl.inputStream, 32 * 1024))
+                val input = DataInputStream(BufferedInputStream(s.inputStream, 32 * 1024))
 
                 val p = prefs()
-                val savedDeviceToken = p.getString("device_token", "").orEmpty()
-                val savedAuthToken = p.getString("auth_token", "").orEmpty()
+                val savedFp = normalizeFp(p.getString("fp", "").orEmpty())
+                val fpMatchesSaved = savedFp.isNotEmpty() &&
+                    MessageDigest.isEqual(serverFp.toByteArray(Charsets.UTF_8), savedFp.toByteArray(Charsets.UTF_8))
+                val savedDeviceToken = if (fpMatchesSaved) p.getString("device_token", "").orEmpty() else ""
+                val savedAuthToken = if (fpMatchesSaved) p.getString("auth_token", "").orEmpty() else ""
                 val pairReq = JSONObject()
                     .put("type", "pair.request")
                     .put("role", "watch")
@@ -481,21 +500,30 @@ class WatchBridgeService : Service() {
                 if (savedAuthToken.isNotEmpty()) pairReq.put("authToken", savedAuthToken)
                 sendPacketDirect(pairReq)
 
-                while (seq == connectSeq.get() && !ssl.isClosed) {
+                while (seq == connectSeq.get() && !s.isClosed) {
                     val len = input.readInt()
                     if (len <= 0 || len > 16 * 1024 * 1024) break
                     val payload = ByteArray(len)
                     input.readFully(payload)
-                    val obj = JSONObject(String(payload, Charsets.UTF_8))
-                    handlePacket(ip, port, expectedFp, obj)
+                    try {
+                        val obj = JSONObject(String(payload, Charsets.UTF_8))
+                        handlePacket(ip, port, serverFp, obj)
+                    } catch (_: Exception) {
+                    }
                 }
             } catch (e: Exception) {
                 if (seq == connectSeq.get()) {
                     WatchState.statusText = "Link offline: ${e.message}"
                 }
             } finally {
+                val activeSsl = ssl
+                if (activeSsl != null) {
+                    discardSocket(activeSsl)
+                }
                 if (seq == connectSeq.get()) {
-                    closeSocket()
+                    pendingPasswordUnlock = ""
+                    voiceSessionSeq.incrementAndGet()
+                    voiceRecording = false
                     releaseLocks()
                     WatchState.connected = false
                     WatchState.unlocked = false
@@ -524,12 +552,32 @@ class WatchBridgeService : Service() {
         }, delay)
     }
 
+    private fun discardSocket(expected: SSLSocket) {
+        val toClose: SSLSocket?
+        synchronized(writeLock) {
+            if (socket === expected) {
+                toClose = socket
+                socket = null
+                outStream = null
+                controlTxQueue.clear()
+                bulkTxQueue.clear()
+            } else {
+                toClose = expected
+            }
+        }
+        try { toClose?.close() } catch (_: Exception) {}
+    }
+
     private fun closeSocket() {
-        try { socket?.close() } catch (_: Exception) {}
-        socket = null
-        outStream = null
-        controlTxQueue.clear()
-        bulkTxQueue.clear()
+        val old: SSLSocket?
+        synchronized(writeLock) {
+            old = socket
+            socket = null
+            outStream = null
+            controlTxQueue.clear()
+            bulkTxQueue.clear()
+        }
+        try { old?.close() } catch (_: Exception) {}
     }
 
     fun sendPacket(obj: JSONObject) {
@@ -626,15 +674,17 @@ class WatchBridgeService : Service() {
                     val host = obj.optString("host", "Omarchy")
                     val restored = obj.optBoolean("unlocked", false)
                     val authTok = obj.optString("authToken", "")
-                    prefs().edit()
+                    val ed = prefs().edit()
                         .putString("ip", ip)
                         .putInt("port", port)
-                        .putString("fp", fp)
-                        .putString("device_token", token)
-                        .apply()
+                    if (fp.isNotBlank()) ed.putString("fp", fp)
+                    if (token.isNotBlank()) ed.putString("device_token", token)
                     if (restored && authTok.isNotEmpty()) {
-                        prefs().edit().putString("auth_token", authTok).apply()
+                        ed.putString("auth_token", authTok)
+                    } else {
+                        ed.remove("auth_token")
                     }
+                    ed.apply()
                     reconnectBackoffMs = 2000L
                     WatchState.connected = true
                     WatchState.unlocked = restored
@@ -648,14 +698,20 @@ class WatchBridgeService : Service() {
                     refreshBtDevices()
                     sendPacket(buildTelemetry())
                     val pw = pendingPasswordUnlock
+                    pendingPasswordUnlock = ""
                     if (!restored && pw.isNotEmpty()) {
-                        pendingPasswordUnlock = ""
                         sendPacket(JSONObject().put("type", "auth.login").put("password", pw))
                     }
                 } else {
+                    pendingPasswordUnlock = ""
+                    prefs().edit().remove("device_token").remove("auth_token").apply()
                     WatchState.connected = false
+                    WatchState.unlocked = false
                     WatchState.statusText = obj.optString("error", "Pair rejected")
                     WatchState.notifyChanged()
+                    stopScreenCapture()
+                    closeSocket()
+                    releaseLocks()
                 }
             }
             "auth.result" -> {
@@ -669,14 +725,23 @@ class WatchBridgeService : Service() {
                     WatchState.notifyChanged()
                     updateNotification(WatchState.statusText)
                     chimeFeedback(1)
+                } else {
+                    pendingPasswordUnlock = ""
+                    WatchState.unlocked = false
+                    prefs().edit().remove("auth_token").apply()
+                    WatchState.statusText = obj.optString("error", "Auth rejected")
+                    WatchState.notifyChanged()
                 }
             }
             "auth.required" -> {
+                pendingPasswordUnlock = ""
                 WatchState.unlocked = false
+                prefs().edit().remove("auth_token").apply()
                 WatchState.statusText = "Input locked — authorize on laptop"
                 WatchState.notifyChanged()
             }
             "watch.screen_stream" -> {
+                if (!WatchState.connected || !WatchState.unlocked) return
                 val active = obj.optBoolean("active", false)
                 val fps = obj.optInt("fps", 10).coerceIn(1, 20)
                 val quality = obj.optInt("quality", 55).coerceIn(25, 85)
@@ -688,12 +753,14 @@ class WatchBridgeService : Service() {
                 }
             }
             "watch.tap" -> {
+                if (!WatchState.connected || !WatchState.unlocked) return
                 WatchAccessibilityService.instance?.performTap(
                     obj.optDouble("normX", 0.5),
                     obj.optDouble("normY", 0.5)
                 )
             }
             "watch.swipe" -> {
+                if (!WatchState.connected || !WatchState.unlocked) return
                 WatchAccessibilityService.instance?.performSwipe(
                     obj.optDouble("startX", 0.5),
                     obj.optDouble("startY", 0.8),
@@ -703,24 +770,30 @@ class WatchBridgeService : Service() {
                 )
             }
             "watch.action" -> {
+                if (!WatchState.connected || !WatchState.unlocked) return
                 WatchAccessibilityService.instance?.performNavAction(obj.optString("action"))
             }
             "watch.text" -> {
+                if (!WatchState.connected || !WatchState.unlocked) return
                 WatchAccessibilityService.instance?.injectText(obj.optString("text"))
             }
             "watch.bridge_set" -> {
+                if (!WatchState.connected || !WatchState.unlocked) return
                 setBridgeEnabled(obj.optBoolean("enabled", true), notifyServer = true)
             }
             "watch.ring" -> {
+                if (!WatchState.connected) return
                 chimeFeedback(3)
             }
             "watch.speak" -> {
+                if (!WatchState.connected) return
                 val txt = obj.optString("text").trim()
                 if (txt.isNotEmpty() && !voiceRecording) {
                     speakText(txt)
                 }
             }
             "watch.speak_audio" -> {
+                if (!WatchState.connected) return
                 val b64 = obj.optString("wavBase64")
                 val txt = obj.optString("text").trim()
                 if (txt.isNotEmpty()) {
@@ -728,16 +801,18 @@ class WatchBridgeService : Service() {
                     WatchState.notifyChanged()
                 }
                 if (b64.isNotEmpty() && !voiceRecording) {
-                    val wav = Base64.decode(b64, Base64.DEFAULT)
-                    playWavBytes(wav)
+                    val wav = try { Base64.decode(b64, Base64.DEFAULT) } catch (_: Exception) { null }
+                    if (wav != null) playWavBytes(wav)
                 }
             }
             "watch.voice_record" -> {
+                if (!WatchState.connected) return
                 val active = obj.optBoolean("active", true)
                 val enrollOnly = obj.optBoolean("enrollOnly", false)
                 if (active) {
                     if (!voiceRecording) startVoiceRecord(enrollOnly)
                 } else {
+                    voiceSessionSeq.incrementAndGet()
                     voiceRecording = false
                 }
             }
@@ -788,8 +863,14 @@ class WatchBridgeService : Service() {
             screenThread = thread
             val handler = Handler(thread.looper)
 
-            var reusableBmp: Bitmap? = null
-            var reusableCropped: Bitmap? = null
+            val cb = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    stopScreenCapture()
+                }
+            }
+            mediaProjectionCallback = cb
+            proj.registerCallback(cb, handler)
+
             val jpegOut = ByteArrayOutputStream(32 * 1024)
 
             val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
@@ -811,19 +892,19 @@ class WatchBridgeService : Service() {
                     val rowStride = plane.rowStride
                     val rowPadding = rowStride - pixelStride * w
                     val bmpW = w + rowPadding / pixelStride
-                    var bmp = reusableBmp
+                    var bmp = reusableScreenBmp
                     if (bmp == null || bmp.isRecycled || bmp.width != bmpW || bmp.height != h) {
                         bmp?.recycle()
                         bmp = Bitmap.createBitmap(bmpW, h, Bitmap.Config.ARGB_8888)
-                        reusableBmp = bmp
+                        reusableScreenBmp = bmp
                     }
                     bmp.copyPixelsFromBuffer(buffer)
                     val target = if (rowPadding > 0) {
-                        var crop = reusableCropped
+                        var crop = reusableScreenCrop
                         if (crop == null || crop.isRecycled || crop.width != w || crop.height != h) {
                             crop?.recycle()
                             crop = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                            reusableCropped = crop
+                            reusableScreenCrop = crop
                         }
                         val c = android.graphics.Canvas(crop)
                         c.drawBitmap(bmp, 0f, 0f, null)
@@ -870,14 +951,24 @@ class WatchBridgeService : Service() {
     private fun stopScreenCapture(notifyStopped: Boolean = true) {
         WatchState.screenStreaming = false
         lastFrameSentMs = 0L
+        try { imageReader?.setOnImageAvailableListener(null, null) } catch (_: Exception) {}
         try { virtualDisplay?.release() } catch (_: Exception) {}
         virtualDisplay = null
         try { imageReader?.close() } catch (_: Exception) {}
         imageReader = null
+        try {
+            val cb = mediaProjectionCallback
+            if (cb != null) mediaProjection?.unregisterCallback(cb)
+        } catch (_: Exception) {}
+        mediaProjectionCallback = null
         try { mediaProjection?.stop() } catch (_: Exception) {}
         mediaProjection = null
         try { screenThread?.quitSafely() } catch (_: Exception) {}
         screenThread = null
+        try { reusableScreenBmp?.recycle() } catch (_: Exception) {}
+        reusableScreenBmp = null
+        try { reusableScreenCrop?.recycle() } catch (_: Exception) {}
+        reusableScreenCrop = null
         WatchState.notifyChanged()
         if (notifyStopped && WatchState.connected) {
             sendPacket(JSONObject().put("type", "watch.screen_status").put("active", false))
@@ -1043,12 +1134,13 @@ class WatchBridgeService : Service() {
                 var pos = 12
                 while (pos + 8 <= wav.size) {
                     val id = String(wav, pos, 4, Charsets.US_ASCII)
-                    val sz = (wav[pos + 4].toInt() and 0xff) or
-                        ((wav[pos + 5].toInt() and 0xff) shl 8) or
-                        ((wav[pos + 6].toInt() and 0xff) shl 16) or
-                        ((wav[pos + 7].toInt() and 0xff) shl 24)
+                    val sz = (wav[pos + 4].toLong() and 0xffL) or
+                        ((wav[pos + 5].toLong() and 0xffL) shl 8) or
+                        ((wav[pos + 6].toLong() and 0xffL) shl 16) or
+                        ((wav[pos + 7].toLong() and 0xffL) shl 24)
                     pos += 8
-                    if (id == "fmt " && sz >= 16 && pos + 16 <= wav.size) {
+                    if (sz < 0L || pos.toLong() + sz > wav.size.toLong()) break
+                    if (id == "fmt " && sz >= 16L && pos + 16 <= wav.size) {
                         channels = (wav[pos + 2].toInt() and 0xff) or ((wav[pos + 3].toInt() and 0xff) shl 8)
                         sampleRate = (wav[pos + 4].toInt() and 0xff) or
                             ((wav[pos + 5].toInt() and 0xff) shl 8) or
@@ -1056,11 +1148,14 @@ class WatchBridgeService : Service() {
                             ((wav[pos + 7].toInt() and 0xff) shl 24)
                     } else if (id == "data") {
                         dataOffset = pos
-                        dataSize = sz.coerceAtMost(wav.size - pos)
+                        dataSize = sz.toInt().coerceAtMost(wav.size - pos)
                         break
                     }
-                    pos += sz + (sz and 1)
+                    val step = sz + (sz and 1L)
+                    if (pos.toLong() + step > wav.size.toLong()) break
+                    pos += step.toInt()
                 }
+                if (sampleRate !in 8000..96000 || channels !in 1..2 || dataSize <= 0) return@Thread
                 val chMask = if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
                 val minBuf = AudioTrack.getMinBufferSize(
                     sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT
@@ -1106,14 +1201,25 @@ class WatchBridgeService : Service() {
                 mainHandler.postDelayed({
                     val targetIp = ip.ifEmpty { WatchState.discoveredIp }.ifEmpty { prefs().getString("ip", "").orEmpty() }
                     if (targetIp.isNotEmpty()) {
-                        val fp = if (targetIp == WatchState.discoveredIp) WatchState.discoveredFp else ""
+                        val savedFp = prefs().getString("fp", "").orEmpty()
+                        val savedIp = prefs().getString("ip", "").orEmpty()
+                        val fp = when {
+                            targetIp == WatchState.discoveredIp && WatchState.discoveredFp.isNotEmpty() -> WatchState.discoveredFp
+                            targetIp == savedIp -> savedFp
+                            else -> ""
+                        }
+                        if (fp.isEmpty() && code.isEmpty()) {
+                            discoverLaptops()
+                            return@postDelayed
+                        }
                         connectToLaptop(targetIp, 45921, code, fp)
                     } else {
                         discoverLaptops()
                     }
                 }, delayMs)
             },
-            onDiscoverRequest = { discoverLaptops() }
+            onDiscoverRequest = { discoverLaptops() },
+            isAlreadyPaired = { WatchState.connected || !prefs().getString("device_token", "").isNullOrEmpty() }
         ).also { mgr ->
             mgr.start()
             WatchState.watchIp = mgr.localIpAddress()
@@ -1122,6 +1228,7 @@ class WatchBridgeService : Service() {
 
     fun toggleVoiceRecord(enrollOnly: Boolean = false) {
         if (voiceRecording) {
+            voiceSessionSeq.incrementAndGet()
             voiceRecording = false
             return
         }
@@ -1136,6 +1243,7 @@ class WatchBridgeService : Service() {
             return
         }
         stopSpeaking()
+        val myVoiceSeq = voiceSessionSeq.incrementAndGet()
         voiceRecording = true
         WatchState.recordingVoice = true
         WatchState.statusText = if (enrollOnly) "Listening (enroll voice)..." else "Listening for AI request..."
@@ -1167,7 +1275,7 @@ class WatchBridgeService : Service() {
                 val startMs = System.currentTimeMillis()
                 var speechStarted = false
                 var lastLoudMs = startMs
-                while (voiceRecording) {
+                while (voiceRecording && voiceSessionSeq.get() == myVoiceSeq) {
                     val elapsed = System.currentTimeMillis() - startMs
                     if (elapsed > 15000L) break
                     val n = recorder.read(buf, 0, buf.size)
@@ -1190,6 +1298,7 @@ class WatchBridgeService : Service() {
                         }
                     }
                 }
+                if (voiceSessionSeq.get() != myVoiceSeq) return@Thread
                 val wavBytes = wavOut.toByteArray()
                 val pcmSize = (wavBytes.size - 44).coerceAtLeast(0)
                 val minBytes = (sampleRate * 2 * 65) / 100
@@ -1207,12 +1316,16 @@ class WatchBridgeService : Service() {
                     WatchState.statusText = "Cancelled short press"
                 }
             } catch (e: Exception) {
-                WatchState.statusText = "Mic error: ${e.message}"
+                if (voiceSessionSeq.get() == myVoiceSeq) {
+                    WatchState.statusText = "Mic error: ${e.message}"
+                }
             } finally {
-                voiceRecording = false
-                WatchState.recordingVoice = false
-                WatchState.notifyChanged()
-                chimeFeedback(1)
+                if (voiceSessionSeq.get() == myVoiceSeq) {
+                    voiceRecording = false
+                    WatchState.recordingVoice = false
+                    WatchState.notifyChanged()
+                    chimeFeedback(1)
+                }
                 try { recorder?.stop() } catch (_: Exception) {}
                 try { recorder?.release() } catch (_: Exception) {}
             }

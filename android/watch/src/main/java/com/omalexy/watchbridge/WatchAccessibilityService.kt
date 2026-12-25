@@ -100,28 +100,40 @@ class WatchAccessibilityService : AccessibilityService() {
     }
 
     fun performTap(normX: Double, normY: Double) {
+        if (!normX.isFinite() || !normY.isFinite()) return
         wakeScreen()
         val dm = resources.displayMetrics
-        val x = (normX.coerceIn(0.0, 1.0) * dm.widthPixels).toFloat()
-        val y = (normY.coerceIn(0.0, 1.0) * dm.heightPixels).toFloat()
+        val maxX = (dm.widthPixels - 1).coerceAtLeast(0).toDouble()
+        val maxY = (dm.heightPixels - 1).coerceAtLeast(0).toDouble()
+        val x = (normX.coerceIn(0.0, 1.0) * maxX).toFloat()
+        val y = (normY.coerceIn(0.0, 1.0) * maxY).toFloat()
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        try {
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        } catch (_: Exception) {
+        }
     }
 
     fun performSwipe(startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) {
+        if (!startX.isFinite() || !startY.isFinite() || !endX.isFinite() || !endY.isFinite()) return
         wakeScreen()
         val dm = resources.displayMetrics
-        val sx = (startX.coerceIn(0.0, 1.0) * dm.widthPixels).toFloat()
-        val sy = (startY.coerceIn(0.0, 1.0) * dm.heightPixels).toFloat()
-        val ex = (endX.coerceIn(0.0, 1.0) * dm.widthPixels).toFloat()
-        val ey = (endY.coerceIn(0.0, 1.0) * dm.heightPixels).toFloat()
+        val maxX = (dm.widthPixels - 1).coerceAtLeast(0).toDouble()
+        val maxY = (dm.heightPixels - 1).coerceAtLeast(0).toDouble()
+        val sx = (startX.coerceIn(0.0, 1.0) * maxX).toFloat()
+        val sy = (startY.coerceIn(0.0, 1.0) * maxY).toFloat()
+        val ex = (endX.coerceIn(0.0, 1.0) * maxX).toFloat()
+        val ey = (endY.coerceIn(0.0, 1.0) * maxY).toFloat()
         val path = Path().apply {
             moveTo(sx, sy)
             lineTo(ex, ey)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.toLong().coerceIn(60L, 1500L))
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        try {
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        } catch (_: Exception) {
+        }
     }
 
     fun performNavAction(action: String) {
@@ -136,13 +148,16 @@ class WatchAccessibilityService : AccessibilityService() {
 
     @Suppress("DEPRECATION")
     fun injectText(text: String) {
+        if (text.isEmpty()) return
+        val safeText = text.take(512)
         val root = rootInActiveWindow ?: return
         try {
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
             try {
-                val current = focused.text?.toString().orEmpty()
+                if (!focused.isEditable || focused.isPassword) return
+                val current = if (focused.isShowingHintText) "" else focused.text?.toString().orEmpty()
                 val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + text)
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + safeText)
                 }
                 focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             } finally {
