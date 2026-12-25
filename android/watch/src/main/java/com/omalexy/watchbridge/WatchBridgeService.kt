@@ -254,7 +254,7 @@ class WatchBridgeService : Service() {
 
     private val wakeRenewRunnable = object : Runnable {
         override fun run() {
-            if (WatchState.connected && socket != null && !userDisconnected) {
+            if (socket != null && !userDisconnected) {
                 renewWakeLock()
                 mainHandler.postDelayed(this, 10 * 60 * 1000L)
             }
@@ -440,13 +440,29 @@ class WatchBridgeService : Service() {
                     outStream = DataOutputStream(BufferedOutputStream(ssl.outputStream, 16 * 1024))
                 }
                 if (seq != connectSeq.get()) {
-                    closeSocket()
+                    synchronized(writeLock) {
+                        if (socket === ssl) {
+                            socket = null
+                            outStream = null
+                            controlTxQueue.clear()
+                            bulkTxQueue.clear()
+                        }
+                    }
+                    try { ssl.close() } catch (_: Exception) {}
                     return@Thread
                 }
                 acquireLocks()
                 if (seq != connectSeq.get()) {
-                    closeSocket()
-                    releaseLocks()
+                    synchronized(writeLock) {
+                        if (socket === ssl) {
+                            socket = null
+                            outStream = null
+                            controlTxQueue.clear()
+                            bulkTxQueue.clear()
+                            releaseLocks()
+                        }
+                    }
+                    try { ssl.close() } catch (_: Exception) {}
                     return@Thread
                 }
                 val input = DataInputStream(BufferedInputStream(ssl.inputStream, 32 * 1024))
