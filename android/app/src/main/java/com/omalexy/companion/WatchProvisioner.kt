@@ -79,7 +79,7 @@ object WatchProvisioner {
                             try { gatt.close() } catch (_: Exception) {}
                             return
                         }
-                        if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_DISCONNECTED) {
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
                             finish("Watch BLE connection error ($status)", gatt)
                             return
                         }

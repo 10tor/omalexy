@@ -501,11 +501,15 @@ class MainActivity : AppCompatActivity() {
                             filePasswordEnabled = filePwEnabled,
                             onSetFilePassword = { pw ->
                                 Thread {
-                                    PhoneHelpers.setFilePassword(this@MainActivity, pw)
+                                    val saved = runCatching {
+                                        PhoneHelpers.setFilePassword(this@MainActivity, pw)
+                                    }
                                     LinkState.fileAccessUnlocked.value = false
                                     runOnUiThread {
-                                        filePwEnabled = true
-                                        Toast.makeText(this@MainActivity, "Device file password saved", Toast.LENGTH_SHORT).show()
+                                        filePwEnabled = PhoneHelpers.isFilePasswordEnabled(this@MainActivity)
+                                        val msg = if (saved.isSuccess) "Device file password saved"
+                                        else "Failed to save password: ${saved.exceptionOrNull()?.message ?: "error"}"
+                                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                                     }
                                 }.start()
                             },
@@ -1512,7 +1516,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (intent.action == Intent.ACTION_VIEW) {
-            intent.data?.let { handlePairUri(it, fromExternalIntent = true) }
+            val data = intent.data
+            intent.data = null
+            intent.action = null
+            data?.let { handlePairUri(it, fromExternalIntent = true) }
         } else if (intent.action == Intent.ACTION_SEND) {
             @Suppress("DEPRECATION")
             val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
@@ -1596,7 +1603,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val fpLine = if (fp.isNotEmpty()) {
-            "Fingerprint: ${fp.take(24)}..."
+            "Fingerprint:\n${fp.chunked(8).joinToString(" ")}"
         } else {
             "WARNING: No certificate fingerprint pinned!"
         }

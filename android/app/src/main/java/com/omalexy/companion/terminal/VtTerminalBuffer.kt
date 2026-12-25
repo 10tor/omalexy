@@ -802,12 +802,12 @@ class VtTerminalBuffer(
             }
             'L' -> { // IL
                 if (cursorY in scrollTop..scrollBottom) {
-                    scrollDown(cursorY, scrollBottom, p(0, 1))
+                    scrollDown(cursorY, scrollBottom, p(0, 1).coerceAtMost(rows))
                 }
             }
             'M' -> { // DL
                 if (cursorY in scrollTop..scrollBottom) {
-                    scrollUp(cursorY, scrollBottom, p(0, 1))
+                    scrollUp(cursorY, scrollBottom, p(0, 1).coerceAtMost(rows))
                 }
             }
             'P' -> { // DCH
@@ -991,7 +991,7 @@ class VtTerminalBuffer(
             while (idx <= len) {
                 val (code, nextIdx) = peekCodeAt(idx)
                 idx = nextIdx
-                if (code == -2) break
+                // -1 = malformed/overflow token (skip); -2 = EOF (only returned past len for 38/48 sub-peeks).
                 if (code == -1) continue
                 when (code) {
                     0 -> {
@@ -1062,7 +1062,7 @@ class VtTerminalBuffer(
                 continue
             }
 
-            val code = if (tok.isEmpty()) 0 else (tok.toIntOrNull() ?: 0)
+            val code = if (tok.isEmpty()) 0 else (tok.toIntOrNull() ?: run { i++; continue })
             when (code) {
                 0 -> {
                     curFg = COLOR_DEFAULT
