@@ -60,8 +60,6 @@ private:
     void applyTelephonyManagedObjects(const QDBusMessage &reply);
     void updateHfpConnectedFlag();
     void activateTransportIfNeeded();
-    bool findScoNodes(QString *sourceNodeOut, QString *sinkNodeOut, bool *nativeStreamOut = nullptr) const;
-    int findTxStreamNodeId() const;
     void startScoLoopbacksFromNodes(const QString &scoSource, const QString &scoSink, bool nativeStream);
     void applyMicMuteToPipeWire(bool muted);
     void stopLoopbackProcesses();
@@ -104,7 +102,9 @@ private:
     QProcess *m_rxLoopback = nullptr;
     QProcess *m_txLoopback = nullptr;
     bool m_bluezRefreshInFlight = false;
+    bool m_bluezRefreshPending = false;
     bool m_telephonyRefreshInFlight = false;
+    bool m_telephonyRefreshPending = false;
     bool m_scoProbeInFlight = false;
     bool m_txNodeProbeInFlight = false;
     int m_cachedTxNodeId = -1;
