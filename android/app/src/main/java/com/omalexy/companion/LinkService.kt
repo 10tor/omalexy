@@ -68,7 +68,10 @@ import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
@@ -100,7 +103,42 @@ class LinkService : Service() {
         const val EXTRA_WIDGET_CMD = "widget_cmd"
     }
 
-    private val txExecutor = Executors.newSingleThreadExecutor()
+    private val bulkRxExecutor = Executors.newSingleThreadExecutor()
+    private val screenDecodeExecutor = Executors.newSingleThreadExecutor()
+    private val watchDecodeExecutor = Executors.newSingleThreadExecutor()
+    private val controlTxQueue = LinkedBlockingQueue<JSONObject>()
+    private val bulkTxQueue = LinkedBlockingQueue<JSONObject>()
+    private val txSignal = Object()
+    @Volatile
+    private var txRunning = true
+    private val txThread = Thread({
+        while (txRunning) {
+            val next = controlTxQueue.poll() ?: bulkTxQueue.poll()
+            if (next != null) {
+                try {
+                    writeFrameSync(next)
+                } catch (_: Exception) {
+                }
+                continue
+            }
+            synchronized(txSignal) {
+                if (txRunning && controlTxQueue.isEmpty() && bulkTxQueue.isEmpty()) {
+                    try {
+                        txSignal.wait(250L)
+                    } catch (_: InterruptedException) {
+                    }
+                }
+            }
+        }
+    }, "omalexy-tx").apply { isDaemon = true; start() }
+    private val pendingScreenFrame = AtomicReference<String?>(null)
+    private val pendingWatchFrame = AtomicReference<String?>(null)
+    private val screenDecodeScheduled = AtomicBoolean(false)
+    private val watchDecodeScheduled = AtomicBoolean(false)
+    private val autoReconnectRunning = AtomicBoolean(false)
+    private val discoverLock = Any()
+    @Volatile
+    private var cachedSavedLaptops: JSONArray? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var socket: SSLSocket? = null
@@ -237,22 +275,22 @@ class LinkService : Service() {
                             val ratio = minOf(1920f / bmp.width, 1920f / bmp.height)
                             Bitmap.createScaledBitmap(bmp, (bmp.width * ratio).toInt().coerceAtLeast(1), (bmp.height * ratio).toInt().coerceAtLeast(1), true)
                         } else bmp
-                        val out = ByteArrayOutputStream()
-                        scaled.compress(Bitmap.CompressFormat.PNG, 90, out)
+                        val out = ByteArrayOutputStream(64 * 1024)
+                        scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
                         if (scaled !== bmp) bmp.recycle()
                         scaled.recycle()
-                        val pngBytes = out.toByteArray()
-                        if (pngBytes.size <= 4 * 1024 * 1024) {
-                            val hash = MessageDigest.getInstance("SHA-256").digest(pngBytes)
+                        val imgBytes = out.toByteArray()
+                        if (imgBytes.size <= 4 * 1024 * 1024) {
+                            val hash = MessageDigest.getInstance("SHA-256").digest(imgBytes)
                                 .joinToString("") { "%02x".format(it) }
                             if (hash != lastClipImageHash) {
                                 lastClipImageHash = hash
-                                sendPacket(
+                                sendBulkPacket(
                                     JSONObject()
                                         .put("type", "clipboard.image")
-                                        .put("mime", "image/png")
+                                        .put("mime", "image/jpeg")
                                         .put("hash", hash)
-                                        .put("dataBase64", Base64.encodeToString(pngBytes, Base64.NO_WRAP))
+                                        .put("dataBase64", Base64.encodeToString(imgBytes, Base64.NO_WRAP))
                                 )
                             }
                         }
@@ -382,6 +420,13 @@ class LinkService : Service() {
         }
         clipboardManager?.removePrimaryClipChangedListener(clipListener)
         disconnect()
+        txRunning = false
+        synchronized(txSignal) { txSignal.notifyAll() }
+        txThread.interrupt()
+        bulkRxExecutor.shutdownNow()
+        screenDecodeExecutor.shutdownNow()
+        watchDecodeExecutor.shutdownNow()
+        PhoneHelpers.closeCachedFiles()
         super.onDestroy()
     }
 
@@ -527,12 +572,15 @@ class LinkService : Service() {
     }
 
     private fun loadSavedLaptops(): JSONArray {
+        cachedSavedLaptops?.let { return it }
         val raw = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("saved_laptops", null)
-        return try {
+        val parsed = try {
             if (raw.isNullOrBlank()) JSONArray() else JSONArray(raw)
         } catch (_: Exception) {
             JSONArray()
         }
+        cachedSavedLaptops = parsed
+        return parsed
     }
 
     private fun saveLaptopRecord(host: String, ip: String, port: Int, token: String, fp: String) {
@@ -562,6 +610,7 @@ class LinkService : Service() {
             .putString("fingerprint", fp)
             .putString("saved_laptops", updated.toString())
             .apply()
+        cachedSavedLaptops = updated
         LinkState.savedHostHint.value = host
     }
 
@@ -581,6 +630,7 @@ class LinkService : Service() {
             ed.remove("device_token")
         }
         ed.apply()
+        cachedSavedLaptops = kept
         LinkState.savedHostHint.value = lastSavedHost()
     }
 
@@ -654,7 +704,7 @@ class LinkService : Service() {
         }, delay)
     }
 
-    private fun scanLanBeaconsSync(): List<DiscoveredHost> {
+    private fun scanLanBeaconsSync(): List<DiscoveredHost> = synchronized(discoverLock) {
         val seen = HashSet<String>()
         val found = ArrayList<DiscoveredHost>()
         val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -725,11 +775,13 @@ class LinkService : Service() {
             } catch (_: Exception) {
             }
         }
-        return found
+        return@synchronized found
     }
 
     private fun attemptAutoReconnectOnce() {
         if (LinkState.connected.value || connectingNow || userDisconnected) return
+        if (!autoReconnectRunning.compareAndSet(false, true)) return
+        try {
         LinkState.reconnecting.value = true
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val lastIp = prefs.getString("last_ip", null)
@@ -769,6 +821,9 @@ class LinkService : Service() {
             }
         }
         LinkState.reconnecting.value = false
+        } finally {
+            autoReconnectRunning.set(false)
+        }
     }
 
     fun discoverOnLan() {
@@ -849,7 +904,7 @@ class LinkService : Service() {
                     val buf = ByteArray(len)
                     input.readFully(buf)
                     val obj = JSONObject(String(buf, Charsets.UTF_8))
-                    handlePacket(ip, port, serverFp, obj)
+                    dispatchIncomingPacket(ip, port, serverFp, obj)
                 }
             } catch (e: Exception) {
                 if (connectAttemptSeq.get() == myAttempt) {
@@ -894,6 +949,11 @@ class LinkService : Service() {
         val old = socket
         socket = null
         outStream = null
+        controlTxQueue.clear()
+        bulkTxQueue.clear()
+        pendingScreenFrame.set(null)
+        pendingWatchFrame.set(null)
+        PhoneHelpers.closeCachedFiles()
         try {
             old?.close()
         } catch (_: Exception) {
@@ -965,21 +1025,91 @@ class LinkService : Service() {
         }
     }
 
-    @Synchronized
+    private val writeLock = Any()
+
     private fun writeFrameSync(obj: JSONObject) {
-        val os = outStream ?: return
         val bytes = obj.toString().toByteArray(Charsets.UTF_8)
-        os.writeInt(bytes.size)
-        os.write(bytes)
-        os.flush()
+        synchronized(writeLock) {
+            val os = outStream ?: return
+            os.writeInt(bytes.size)
+            os.write(bytes)
+            os.flush()
+        }
     }
 
     fun sendPacket(obj: JSONObject) {
-        txExecutor.execute {
-            try {
-                writeFrameSync(obj)
-            } catch (_: Exception) {
+        controlTxQueue.offer(obj)
+        synchronized(txSignal) { txSignal.notify() }
+    }
+
+    fun sendBulkPacket(obj: JSONObject) {
+        bulkTxQueue.offer(obj)
+        synchronized(txSignal) { txSignal.notify() }
+    }
+
+    private fun scheduleFrameDecode(
+        pending: AtomicReference<String?>,
+        scheduled: AtomicBoolean,
+        executor: java.util.concurrent.ExecutorService,
+        onBitmap: (Bitmap) -> Unit,
+    ) {
+        if (!scheduled.compareAndSet(false, true)) return
+        executor.execute {
+            while (true) {
+                try {
+                    while (true) {
+                        val next = pending.getAndSet(null) ?: break
+                        val bytes = Base64.decode(next, Base64.DEFAULT)
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bmp != null) onBitmap(bmp)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    scheduled.set(false)
+                }
+                if (pending.get() == null || !scheduled.compareAndSet(false, true)) {
+                    break
+                }
             }
+        }
+    }
+
+    private fun dispatchIncomingPacket(ip: String, port: Int, fingerprint: String, obj: JSONObject) {
+        val type = obj.optString("type")
+        when (type) {
+            "screen.frame" -> {
+                val b64 = obj.optString("jpegBase64")
+                if (b64.isNotEmpty()) {
+                    pendingScreenFrame.set(b64)
+                    scheduleFrameDecode(pendingScreenFrame, screenDecodeScheduled, screenDecodeExecutor) { bmp ->
+                        LinkState.liveScreenBitmap.value = bmp
+                        LinkState.liveScreenActive.value = true
+                    }
+                }
+            }
+            "watch.screen_frame" -> {
+                val b64 = obj.optString("jpegBase64")
+                if (b64.isNotEmpty()) {
+                    pendingWatchFrame.set(b64)
+                    scheduleFrameDecode(pendingWatchFrame, watchDecodeScheduled, watchDecodeExecutor) { bmp ->
+                        LinkState.watchScreenBitmap.value = bmp
+                        LinkState.watchScreenActive.value = true
+                    }
+                }
+            }
+            "file.offer", "file.chunk", "file.complete",
+            "fs.list", "fs.stat", "fs.read", "fs.write", "fs.mkdir",
+            "fs.unlink", "fs.rmdir", "fs.rename", "fs.truncate", "fs.download", "fs.unlock", "fs.lock",
+            "camera.unlock", "camera.lock", "camera.stream", "clipboard.image", "system.screenshot_resp",
+            "sms.threads", "sms.messages", "events.list", "contacts.list" -> {
+                bulkRxExecutor.execute {
+                    try {
+                        handlePacket(ip, port, fingerprint, obj)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            else -> handlePacket(ip, port, fingerprint, obj)
         }
     }
 
@@ -1042,21 +1172,35 @@ class LinkService : Service() {
                 try {
                     val (name, size) = PhoneHelpers.queryDisplayNameAndSize(this, uri)
                     val id = UUID.randomUUID().toString()
-                    sendPacket(
+                    sendBulkPacket(
                         JSONObject()
                             .put("type", "file.offer")
                             .put("id", id)
                             .put("name", name)
                             .put("size", if (size >= 0) size else 0L)
                     )
+                    val mySock = socket ?: break
+                    var transferAborted = false
                     contentResolver.openInputStream(uri)?.use { stream ->
                         val buf = ByteArray(192 * 1024)
                         while (true) {
                             val n = stream.read(buf)
                             if (n <= 0) break
-                            val slice = if (n == buf.size) buf else buf.copyOf(n)
+                            val slice = if (n == buf.size) buf.copyOf() else buf.copyOf(n)
                             val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
-                            writeFrameSync(
+                            val waitStartMs = System.currentTimeMillis()
+                            while (bulkTxQueue.size > 4 && socket === mySock && txRunning && outStream != null) {
+                                if (System.currentTimeMillis() - waitStartMs > 5000L) {
+                                    transferAborted = true
+                                    break
+                                }
+                                Thread.sleep(10L)
+                            }
+                            if (transferAborted || socket !== mySock || !txRunning || outStream == null) {
+                                transferAborted = true
+                                break
+                            }
+                            sendBulkPacket(
                                 JSONObject()
                                     .put("type", "file.chunk")
                                     .put("id", id)
@@ -1064,7 +1208,9 @@ class LinkService : Service() {
                             )
                         }
                     }
-                    sendPacket(JSONObject().put("type", "file.complete").put("id", id))
+                    if (!transferAborted && socket === mySock && txRunning) {
+                        sendBulkPacket(JSONObject().put("type", "file.complete").put("id", id))
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -1279,17 +1425,6 @@ class LinkService : Service() {
                 LinkState.liveScreenActive.value = obj.optBoolean("active", false)
                 LinkState.liveScreenError.value = obj.optString("error", "")
             }
-            "screen.frame" -> {
-                val b64 = obj.optString("jpegBase64")
-                if (b64.isNotEmpty()) {
-                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (bmp != null) {
-                        LinkState.liveScreenBitmap.value = bmp
-                        LinkState.liveScreenActive.value = true
-                    }
-                }
-            }
             "watch.status" -> {
                 val conn = obj.optBoolean("connected", false)
                 LinkState.watchConnected.value = conn
@@ -1304,17 +1439,6 @@ class LinkService : Service() {
             "watch.screen_status" -> {
                 LinkState.watchScreenActive.value = obj.optBoolean("active", false)
                 LinkState.watchScreenError.value = obj.optString("error", "")
-            }
-            "watch.screen_frame" -> {
-                val b64 = obj.optString("jpegBase64")
-                if (b64.isNotEmpty()) {
-                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (bmp != null) {
-                        LinkState.watchScreenBitmap.value = bmp
-                        LinkState.watchScreenActive.value = true
-                    }
-                }
             }
             "omarchy.menu_resp" -> {
                 if (obj.optBoolean("ok")) {
@@ -1574,7 +1698,7 @@ class LinkService : Service() {
                 }
                 val offset = obj.optLong("offset", 0L)
                 val length = obj.optInt("length", 128 * 1024)
-                sendPacket(PhoneHelpers.readFileRange(path, offset, length).put("type", "fs.read_resp").put("reqId", reqId))
+                sendBulkPacket(PhoneHelpers.readFileRange(path, offset, length).put("type", "fs.read_resp").put("reqId", reqId))
             }
             "fs.write" -> {
                 val reqId = obj.optString("reqId")
@@ -1664,6 +1788,7 @@ class LinkService : Service() {
             }
             "fs.lock" -> {
                 LinkState.fileAccessUnlocked.value = false
+                PhoneHelpers.closeCachedFiles()
                 sendPacket(
                     JSONObject()
                         .put("type", "fs.locked")
@@ -1691,7 +1816,7 @@ class LinkService : Service() {
                 OmalexyNotificationListener.reply(obj.optString("key"), obj.optString("text"))
             }
             "sms.threads" -> {
-                sendPacket(
+                sendBulkPacket(
                     JSONObject()
                         .put("type", "sms.threads_resp")
                         .put("threads", PhoneHelpers.readSmsThreads(this))
@@ -1699,7 +1824,7 @@ class LinkService : Service() {
             }
             "sms.messages" -> {
                 val tid = obj.optString("threadId")
-                sendPacket(
+                sendBulkPacket(
                     JSONObject()
                         .put("type", "sms.messages_resp")
                         .put("threadId", tid)
@@ -1710,7 +1835,7 @@ class LinkService : Service() {
                 PhoneHelpers.sendSms(this, obj.optString("address"), obj.optString("body"))
             }
             "events.list" -> {
-                sendPacket(
+                sendBulkPacket(
                     JSONObject()
                         .put("type", "events.list_resp")
                         .put("events", PhoneHelpers.readCalendarEvents(this))
@@ -1852,7 +1977,7 @@ class LinkService : Service() {
                 )
             }
             "contacts.list" -> {
-                sendPacket(
+                sendBulkPacket(
                     JSONObject()
                         .put("type", "contacts.list_resp")
                         .put("contacts", PhoneHelpers.readContactsSummary(this))
