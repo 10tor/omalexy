@@ -1099,8 +1099,8 @@ class LinkService : Service() {
             }
             "file.offer", "file.chunk", "file.complete",
             "fs.list", "fs.stat", "fs.read", "fs.write", "fs.mkdir",
-            "fs.unlink", "fs.rmdir", "fs.rename", "fs.truncate", "fs.download", "fs.unlock",
-            "camera.unlock", "clipboard.image", "system.screenshot_resp",
+            "fs.unlink", "fs.rmdir", "fs.rename", "fs.truncate", "fs.download", "fs.unlock", "fs.lock",
+            "camera.unlock", "camera.lock", "camera.stream", "clipboard.image", "system.screenshot_resp",
             "sms.threads", "sms.messages", "events.list", "contacts.list" -> {
                 bulkRxExecutor.execute {
                     try {
@@ -1180,6 +1180,7 @@ class LinkService : Service() {
                             .put("size", if (size >= 0) size else 0L)
                     )
                     val mySock = socket ?: break
+                    var transferAborted = false
                     contentResolver.openInputStream(uri)?.use { stream ->
                         val buf = ByteArray(192 * 1024)
                         while (true) {
@@ -1188,11 +1189,17 @@ class LinkService : Service() {
                             val slice = if (n == buf.size) buf.copyOf() else buf.copyOf(n)
                             val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
                             val waitStartMs = System.currentTimeMillis()
-                            while (bulkTxQueue.size > 4 && socket === mySock && txRunning) {
-                                if (System.currentTimeMillis() - waitStartMs > 5000L) break
+                            while (bulkTxQueue.size > 4 && socket === mySock && txRunning && outStream != null) {
+                                if (System.currentTimeMillis() - waitStartMs > 5000L) {
+                                    transferAborted = true
+                                    break
+                                }
                                 Thread.sleep(10L)
                             }
-                            if (socket !== mySock || !txRunning) break
+                            if (transferAborted || socket !== mySock || !txRunning || outStream == null) {
+                                transferAborted = true
+                                break
+                            }
                             sendBulkPacket(
                                 JSONObject()
                                     .put("type", "file.chunk")
@@ -1201,7 +1208,9 @@ class LinkService : Service() {
                             )
                         }
                     }
-                    sendBulkPacket(JSONObject().put("type", "file.complete").put("id", id))
+                    if (!transferAborted && socket === mySock && txRunning) {
+                        sendBulkPacket(JSONObject().put("type", "file.complete").put("id", id))
+                    }
                 } catch (_: Exception) {
                 }
             }

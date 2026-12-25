@@ -198,7 +198,11 @@ object PhoneHelpers {
                 }
             }
             var cached = rafCache[key]
-            if (cached != null && (currentKey == null || cached.fileKey == null || cached.fileKey != currentKey)) {
+            if (cached != null && currentKey != null && cached.fileKey != null && cached.fileKey != currentKey) {
+                toClose.add(cached)
+                rafCache.remove(key)
+                cached = null
+            } else if (cached != null && !f.exists()) {
                 toClose.add(cached)
                 rafCache.remove(key)
                 cached = null
@@ -211,7 +215,13 @@ object PhoneHelpers {
                         eldest.remove()
                     }
                 }
-                val raf = RandomAccessFile(canonical, mode)
+                val raf = try {
+                    RandomAccessFile(canonical, mode)
+                } catch (e: Throwable) {
+                    toClose.forEach { closeRafQuietly(it) }
+                    toClose.clear()
+                    throw e
+                }
                 val openedKey = readFileKey(File(canonical))
                 cached = CachedRaf(raf, mode, openedKey, now)
                 rafCache[key] = cached
@@ -224,13 +234,11 @@ object PhoneHelpers {
         for (old in toClose) {
             closeRafQuietly(old)
         }
-        var failed = false
         try {
             return synchronized(entry.ioLock) {
                 block(entry.raf)
             }
-        } catch (e: Exception) {
-            failed = true
+        } catch (e: Throwable) {
             synchronized(rafCacheLock) {
                 if (rafCache[key] === entry) rafCache.remove(key)
                 entry.doomed = true
@@ -240,7 +248,7 @@ object PhoneHelpers {
             var closeNow = false
             synchronized(rafCacheLock) {
                 entry.refCount--
-                if (entry.refCount == 0 && (entry.doomed || failed) && !entry.closed) {
+                if (entry.refCount == 0 && entry.doomed && !entry.closed) {
                     entry.closed = true
                     closeNow = true
                 }
@@ -432,7 +440,7 @@ object PhoneHelpers {
             )?.use { cursor ->
                 while (cursor.moveToNext() && arr.length() < 40) {
                     val tid = cursor.getString(0) ?: continue
-                    if (!seen.add(tid)) continue
+                    if (seen.contains(tid)) continue
                     val snippet = cursor.getString(1) ?: ""
                     var address = ""
                     var dateMs = 0L
@@ -455,12 +463,15 @@ object PhoneHelpers {
                             .put("snippet", snippet)
                             .put("dateMs", dateMs)
                     )
+                    seen.add(tid)
                 }
             }
             if (arr.length() > 0) return arr
         } catch (_: Exception) {
         }
         var scanned = 0
+        // Keep any already-collected entries consistent on fallback.
+        if (arr.length() == 0) seen.clear()
         try {
             context.contentResolver.query(
                 Telephony.Sms.CONTENT_URI,
