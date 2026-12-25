@@ -7,6 +7,7 @@
 #include <QObject>
 #include <QProcess>
 #include <QSet>
+#include <QThreadPool>
 #include <QString>
 #include <QTimer>
 #include <QVariantList>
@@ -119,6 +120,7 @@ public:
     bool startVirtualWebcam();
     void stopVirtualWebcam();
     void feedVirtualWebcamFrame(const QByteArray &jpegBytes);
+    void feedVirtualWebcamFrame(const QImage &frame);
     bool startWifiPhoneMic(int sampleRate = 48000, int channels = 1);
     void stopWifiPhoneMic();
     void feedWifiPhoneMicPcm(const QByteArray &pcmBytes);
@@ -261,6 +263,8 @@ private:
     bool m_suppressNextClipboard = false;
     QString m_lastClipboardText;
     QString m_lastClipboardImageHash;
+    std::atomic<quint64> m_clipboardEncodeSeq{0};
+    QThreadPool m_clipboardPool;
     bool m_desktopDnd = false;
 
     quint64 m_prevCpuTotal = 0;

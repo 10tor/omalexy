@@ -2,12 +2,13 @@
 
 CameraProvider::CameraProvider() : QQuickImageProvider(QQuickImageProvider::Image) {}
 
-void CameraProvider::setFrame(const QByteArray &jpegBytes) {
+QImage CameraProvider::setFrame(const QByteArray &jpegBytes) {
     QImage img = QImage::fromData(jpegBytes, "JPEG");
     if (img.isNull())
-        return;
+        return {};
     QMutexLocker lock(&m_mutex);
-    m_latest = std::move(img);
+    m_latest = img;
+    return img;
 }
 
 QImage CameraProvider::requestImage(const QString &, QSize *size, const QSize &requestedSize) {
