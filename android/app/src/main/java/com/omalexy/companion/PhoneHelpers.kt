@@ -41,6 +41,8 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.security.SecureRandom
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
 object PhoneHelpers {
     private var alarmPlayer: MediaPlayer? = null
@@ -116,6 +118,71 @@ object PhoneHelpers {
             .put("mtimeMs", f.lastModified())
     }
 
+    private data class CachedRaf(val raf: RandomAccessFile, val mode: String, var lastUsedMs: Long)
+    private val rafCacheLock = Any()
+    private val rafCache = LinkedHashMap<String, CachedRaf>(8, 0.75f, true)
+    private const val MAX_CACHED_RAFS = 4
+    private const val RAF_IDLE_TTL_MS = 10_000L
+
+    fun closeCachedFiles(path: String? = null) {
+        synchronized(rafCacheLock) {
+            if (path == null) {
+                for (entry in rafCache.values) {
+                    try { entry.raf.close() } catch (_: Exception) {}
+                }
+                rafCache.clear()
+                return
+            }
+            val it = rafCache.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.key.startsWith("$path|")) {
+                    try { e.value.raf.close() } catch (_: Exception) {}
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    private fun <T> withCachedRaf(f: File, mode: String, block: (RandomAccessFile) -> T): T {
+        val canonical = f.canonicalPath
+        val key = "$canonical|$mode"
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(rafCacheLock) {
+            // Evict expired descriptors first.
+            val iter = rafCache.entries.iterator()
+            while (iter.hasNext()) {
+                val e = iter.next()
+                if (now - e.value.lastUsedMs > RAF_IDLE_TTL_MS) {
+                    try { e.value.raf.close() } catch (_: Exception) {}
+                    iter.remove()
+                }
+            }
+            var entry = rafCache[key]
+            if (entry == null) {
+                if (rafCache.size >= MAX_CACHED_RAFS) {
+                    val eldest = rafCache.entries.iterator()
+                    if (eldest.hasNext()) {
+                        val old = eldest.next()
+                        try { old.value.raf.close() } catch (_: Exception) {}
+                        eldest.remove()
+                    }
+                }
+                entry = CachedRaf(RandomAccessFile(canonical, mode), mode, now)
+                rafCache[key] = entry
+            } else {
+                entry.lastUsedMs = now
+            }
+            return try {
+                block(entry.raf)
+            } catch (e: Exception) {
+                rafCache.remove(key)
+                try { entry.raf.close() } catch (_: Exception) {}
+                throw e
+            }
+        }
+    }
+
     fun readFileRange(path: String, offset: Long, length: Int): JSONObject {
         val f = sanitizeSdcardFile(path)
             ?: return JSONObject().put("ok", false).put("error", "Permission denied")
@@ -123,10 +190,10 @@ object PhoneHelpers {
         if (f.isDirectory) return JSONObject().put("ok", false).put("error", "Is a directory")
         return try {
             val want = length.coerceIn(0, 512 * 1024)
-            RandomAccessFile(f, "r").use { raf ->
+            withCachedRaf(f, "r") { raf ->
                 val total = raf.length()
                 if (offset >= total || want == 0) {
-                    return JSONObject().put("ok", true).put("dataBase64", "").put("eof", true)
+                    return@withCachedRaf JSONObject().put("ok", true).put("dataBase64", "").put("eof", true)
                 }
                 raf.seek(offset.coerceAtLeast(0L))
                 val toRead = minOf(want.toLong(), total - offset).toInt()
@@ -156,7 +223,8 @@ object PhoneHelpers {
             if (!f.exists() && !create) {
                 return JSONObject().put("ok", false).put("error", "Not found")
             }
-            RandomAccessFile(f, "rw").use { raf ->
+            if (truncate) closeCachedFiles(f.canonicalPath)
+            withCachedRaf(f, "rw") { raf ->
                 if (truncate) raf.setLength(0L)
                 raf.seek(offset.coerceAtLeast(0L))
                 if (data.isNotEmpty()) raf.write(data)
@@ -179,6 +247,7 @@ object PhoneHelpers {
             ?: return JSONObject().put("ok", false).put("error", "Permission denied")
         if (!f.exists()) return JSONObject().put("ok", false).put("error", "Not found")
         if (f.isDirectory) return JSONObject().put("ok", false).put("error", "Is a directory")
+        closeCachedFiles(f.canonicalPath)
         return if (f.delete()) JSONObject().put("ok", true) else JSONObject().put("ok", false).put("error", "Delete failed")
     }
 
@@ -191,6 +260,7 @@ object PhoneHelpers {
         if (children != null && children.isNotEmpty()) {
             return JSONObject().put("ok", false).put("error", "Directory not empty")
         }
+        closeCachedFiles(f.canonicalPath)
         return if (f.delete()) JSONObject().put("ok", true) else JSONObject().put("ok", false).put("error", "rmdir failed")
     }
 
@@ -199,6 +269,8 @@ object PhoneHelpers {
         val to = sanitizeSdcardFile(toPath)
         if (from == null || to == null) return JSONObject().put("ok", false).put("error", "Permission denied")
         if (!from.exists()) return JSONObject().put("ok", false).put("error", "Not found")
+        closeCachedFiles(from.canonicalPath)
+        closeCachedFiles(to.canonicalPath)
         return if (from.renameTo(to)) JSONObject().put("ok", true) else JSONObject().put("ok", false).put("error", "Rename failed")
     }
 
@@ -207,7 +279,8 @@ object PhoneHelpers {
             ?: return JSONObject().put("ok", false).put("error", "Permission denied")
         if (!f.exists()) return JSONObject().put("ok", false).put("error", "Not found")
         return try {
-            RandomAccessFile(f, "rw").use { it.setLength(size.coerceAtLeast(0L)) }
+            closeCachedFiles(f.canonicalPath)
+            withCachedRaf(f, "rw") { it.setLength(size.coerceAtLeast(0L)) }
             JSONObject().put("ok", true)
         } catch (e: Exception) {
             JSONObject().put("ok", false).put("error", e.message ?: "Truncate failed")
@@ -279,25 +352,30 @@ object PhoneHelpers {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
             return arr
         }
-        val seen = HashSet<String>()
-        context.contentResolver.query(
-            Telephony.Sms.CONTENT_URI,
-            arrayOf(Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
-            null,
-            null,
-            Telephony.Sms.DATE + " DESC"
-        )?.use { cursor ->
-            while (cursor.moveToNext() && arr.length() < 40) {
-                val tid = cursor.getString(0) ?: continue
-                if (!seen.add(tid)) continue
-                arr.put(
-                    JSONObject()
-                        .put("threadId", tid)
-                        .put("address", cursor.getString(1) ?: "")
-                        .put("snippet", cursor.getString(2) ?: "")
-                        .put("dateMs", cursor.getLong(3))
-                )
+        val seen = HashSet<String>(64)
+        var scanned = 0
+        try {
+            context.contentResolver.query(
+                Telephony.Sms.CONTENT_URI,
+                arrayOf(Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
+                null,
+                null,
+                Telephony.Sms.DATE + " DESC"
+            )?.use { cursor ->
+                while (cursor.moveToNext() && arr.length() < 40 && scanned < 4000) {
+                    scanned++
+                    val tid = cursor.getString(0) ?: continue
+                    if (!seen.add(tid)) continue
+                    arr.put(
+                        JSONObject()
+                            .put("threadId", tid)
+                            .put("address", cursor.getString(1) ?: "")
+                            .put("snippet", cursor.getString(2) ?: "")
+                            .put("dateMs", cursor.getLong(3))
+                    )
+                }
             }
+        } catch (_: Exception) {
         }
         return arr
     }
@@ -391,13 +469,24 @@ object PhoneHelpers {
     }
 
     private const val FILE_LOCK_PREFS = "omalexy_file_lock"
+    private const val PBKDF2_ITERATIONS = 100_000
+    private const val PBKDF2_PREFIX = "pbkdf2:"
 
-    private fun hashFilePassword(saltHex: String, password: String): String {
+    private fun hashFilePasswordLegacySha256(saltHex: String, password: String): String {
         val md = MessageDigest.getInstance("SHA-256")
         md.update(saltHex.toByteArray(Charsets.UTF_8))
         md.update(":".toByteArray(Charsets.UTF_8))
         md.update(password.toByteArray(Charsets.UTF_8))
         return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun hashFilePassword(saltHex: String, password: String, iterations: Int = PBKDF2_ITERATIONS): String {
+        val spec = PBEKeySpec(password.toCharArray(), saltHex.toByteArray(Charsets.UTF_8), iterations, 256)
+        val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val derived = skf.generateSecret(spec).encoded
+        spec.clearPassword()
+        val hex = derived.joinToString("") { "%02x".format(it) }
+        return "$PBKDF2_PREFIX$iterations:$hex"
     }
 
     fun isFilePasswordEnabled(context: Context): Boolean {
@@ -429,8 +518,21 @@ object PhoneHelpers {
         val prefs = context.getSharedPreferences(FILE_LOCK_PREFS, Context.MODE_PRIVATE)
         val salt = prefs.getString("salt", null) ?: return false
         val expected = prefs.getString("hash", null) ?: return false
-        val actual = hashFilePassword(salt, password)
-        return MessageDigest.isEqual(actual.toByteArray(), expected.toByteArray())
+        if (expected.startsWith(PBKDF2_PREFIX)) {
+            val parts = expected.split(":")
+            if (parts.size != 3) return false
+            val iterations = parts[1].toIntOrNull()?.coerceIn(10_000, 1_000_000) ?: return false
+            val actual = hashFilePassword(salt, password, iterations)
+            return MessageDigest.isEqual(actual.toByteArray(Charsets.UTF_8), expected.toByteArray(Charsets.UTF_8))
+        }
+        val legacyActual = hashFilePasswordLegacySha256(salt, password)
+        val ok = MessageDigest.isEqual(legacyActual.toByteArray(Charsets.UTF_8), expected.toByteArray(Charsets.UTF_8))
+        if (ok) {
+            // Transparently upgrade legacy single-round SHA-256 hash to PBKDF2.
+            val upgraded = hashFilePassword(salt, password)
+            prefs.edit().putString("hash", upgraded).apply()
+        }
+        return ok
     }
 
     fun sendSms(context: Context, address: String, body: String): Boolean {
