@@ -4,6 +4,7 @@
 #include <QDBusConnection>
 #include <QDBusObjectPath>
 #include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
 #include <QDBusVariant>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -13,6 +14,63 @@
 #include <QVariantMap>
 
 namespace {
+
+struct PwDumpNodesResult {
+    QString scoSource;
+    QString scoSink;
+    bool nativeStream = false;
+    int txNodeId = -1;
+};
+
+PwDumpNodesResult parsePwDumpNodes(const QByteArray &out) {
+    PwDumpNodesResult res;
+    const QJsonDocument doc = QJsonDocument::fromJson(out);
+    if (!doc.isArray())
+        return res;
+    int scoFallbackId = -1;
+    const QJsonArray arr = doc.array();
+    for (const QJsonValue &v : arr) {
+        const QJsonObject obj = v.toObject();
+        if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Node"))
+            continue;
+        const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
+                                      .value(QStringLiteral("props")).toObject();
+        const QString name = props.value(QStringLiteral("node.name")).toString();
+        const QString factory = props.value(QStringLiteral("factory.name")).toString();
+        const QString deviceApi = props.value(QStringLiteral("device.api")).toString();
+        if (name == QLatin1String("input.omalexy.call.tx"))
+            res.txNodeId = obj.value(QStringLiteral("id")).toInt(-1);
+        else if (deviceApi == QLatin1String("bluez5") && factory == QLatin1String("api.bluez5.sco.sink"))
+            scoFallbackId = obj.value(QStringLiteral("id")).toInt(-1);
+
+        if (deviceApi != QLatin1String("bluez5"))
+            continue;
+        const QString profile = props.value(QStringLiteral("api.bluez5.profile")).toString();
+        const bool isScoFactory = (factory == QLatin1String("api.bluez5.sco.source")
+                                   || factory == QLatin1String("api.bluez5.sco.sink"));
+        if (!isScoFactory && profile != QLatin1String("headset-audio-gateway"))
+            continue;
+        const QString mediaClass = props.value(QStringLiteral("media.class")).toString();
+        if ((mediaClass == QLatin1String("Stream/Output/Audio") || factory == QLatin1String("api.bluez5.sco.source"))
+            && res.scoSource.isEmpty()) {
+            res.scoSource = name;
+            if (mediaClass == QLatin1String("Stream/Output/Audio"))
+                res.nativeStream = true;
+        } else if ((mediaClass == QLatin1String("Stream/Input/Audio") || factory == QLatin1String("api.bluez5.sco.sink"))
+                   && res.scoSink.isEmpty()) {
+            res.scoSink = name;
+            if (mediaClass == QLatin1String("Stream/Input/Audio"))
+                res.nativeStream = true;
+        } else if (mediaClass == QLatin1String("Audio/Source") && res.scoSource.isEmpty()) {
+            res.scoSource = name;
+        } else if (mediaClass == QLatin1String("Audio/Sink") && res.scoSink.isEmpty()) {
+            res.scoSink = name;
+        }
+    }
+    if (res.txNodeId <= 0)
+        res.txNodeId = scoFallbackId;
+    return res;
+}
 
 constexpr auto kHfpAgUuid = "0000111f-0000-1000-8000-00805f9b34fb";
 
@@ -164,13 +222,34 @@ void CallBridge::onBluezChanged(const QDBusMessage &) {
 }
 
 void CallBridge::refreshBluezState() {
+    if (m_bluezRefreshInFlight) {
+        m_bluezRefreshPending = true;
+        return;
+    }
     QDBusConnection sysBus = QDBusConnection::systemBus();
     if (!sysBus.isConnected())
         return;
+    m_bluezRefreshInFlight = true;
+    m_bluezRefreshPending = false;
     QDBusMessage call = QDBusMessage::createMethodCall(
         QStringLiteral("org.bluez"), QStringLiteral("/"),
         QStringLiteral("org.freedesktop.DBus.ObjectManager"), QStringLiteral("GetManagedObjects"));
-    const QDBusMessage reply = sysBus.call(call, QDBus::Block, 400);
+    QDBusPendingCall pending = sysBus.asyncCall(call, 400);
+    auto *watcher = new QDBusPendingCallWatcher(pending, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+        m_bluezRefreshInFlight = false;
+        const QDBusMessage reply = w->reply();
+        w->deleteLater();
+        applyBluezManagedObjects(reply);
+        if (m_bluezRefreshPending) {
+            m_bluezRefreshPending = false;
+            refreshBluezState();
+        }
+    });
+}
+
+void CallBridge::applyBluezManagedObjects(const QDBusMessage &reply) {
+    QDBusConnection sysBus = QDBusConnection::systemBus();
     const ManagedObjectMap objs = parseManagedObjects(reply);
 
     QString adapterPath;
@@ -248,13 +327,33 @@ void CallBridge::refreshBluezState() {
 }
 
 void CallBridge::refreshTelephonyState() {
+    if (m_telephonyRefreshInFlight) {
+        m_telephonyRefreshPending = true;
+        return;
+    }
     QDBusConnection sessionBus = QDBusConnection::sessionBus();
     if (!sessionBus.isConnected())
         return;
+    m_telephonyRefreshInFlight = true;
+    m_telephonyRefreshPending = false;
     QDBusMessage call = QDBusMessage::createMethodCall(
         QStringLiteral("org.pipewire.Telephony"), QStringLiteral("/org/pipewire/Telephony"),
         QStringLiteral("org.freedesktop.DBus.ObjectManager"), QStringLiteral("GetManagedObjects"));
-    const QDBusMessage reply = sessionBus.call(call, QDBus::Block, 400);
+    QDBusPendingCall pending = sessionBus.asyncCall(call, 400);
+    auto *watcher = new QDBusPendingCallWatcher(pending, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+        m_telephonyRefreshInFlight = false;
+        const QDBusMessage reply = w->reply();
+        w->deleteLater();
+        applyTelephonyManagedObjects(reply);
+        if (m_telephonyRefreshPending) {
+            m_telephonyRefreshPending = false;
+            refreshTelephonyState();
+        }
+    });
+}
+
+void CallBridge::applyTelephonyManagedObjects(const QDBusMessage &reply) {
     const ManagedObjectMap objs = parseManagedObjects(reply);
 
     QString agPath;
@@ -458,18 +557,61 @@ void CallBridge::tryStartScoLoopbacks() {
         m_scoRetryTimer.stop();
         return;
     }
-
-    QString scoSource;
-    QString scoSink;
-    bool nativeStream = false;
-    if (!findScoNodes(&scoSource, &scoSink, &nativeStream)) {
-        if (++m_scoRetryCount >= 18)
-            m_scoRetryTimer.stop();
-        else if (m_scoRetryCount % 4 == 0)
-            activateTransportIfNeeded();
+    if (m_pwDumpPath.isEmpty()) {
+        m_scoRetryTimer.stop();
         return;
     }
+    if (m_scoProbeInFlight)
+        return;
 
+    m_scoProbeInFlight = true;
+    auto *proc = new QProcess(this);
+    auto *timeout = new QTimer(proc);
+    timeout->setSingleShot(true);
+    connect(timeout, &QTimer::timeout, proc, [proc]() {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+    });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart)
+            return;
+        m_scoProbeInFlight = false;
+        proc->deleteLater();
+        if (++m_scoRetryCount >= 18)
+            m_scoRetryTimer.stop();
+    });
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc, timeout](int exitCode, QProcess::ExitStatus status) {
+                timeout->stop();
+                m_scoProbeInFlight = false;
+                const QByteArray out = (status == QProcess::NormalExit && exitCode == 0)
+                    ? proc->readAllStandardOutput()
+                    : QByteArray();
+                proc->deleteLater();
+
+                if (!m_wantAudioBridge || !m_hfpConnected || m_pwLoopbackPath.isEmpty()) {
+                    m_scoRetryTimer.stop();
+                    return;
+                }
+
+                const PwDumpNodesResult parsed = parsePwDumpNodes(out);
+                if (parsed.txNodeId > 0)
+                    m_cachedTxNodeId = parsed.txNodeId;
+
+                if (parsed.scoSource.isEmpty() || parsed.scoSink.isEmpty()) {
+                    if (++m_scoRetryCount >= 18)
+                        m_scoRetryTimer.stop();
+                    else if (m_scoRetryCount % 4 == 0)
+                        activateTransportIfNeeded();
+                    return;
+                }
+                startScoLoopbacksFromNodes(parsed.scoSource, parsed.scoSink, parsed.nativeStream);
+            });
+    timeout->start(700);
+    proc->start(m_pwDumpPath, {});
+}
+
+void CallBridge::startScoLoopbacksFromNodes(const QString &scoSource, const QString &scoSink, bool nativeStream) {
     m_scoRetryTimer.stop();
 
     if (nativeStream) {
@@ -559,6 +701,7 @@ void CallBridge::stopLoopbackProcesses() {
     stopOwnedLoopback(m_txLoopback, this);
     m_activeScoSource.clear();
     m_activeScoSink.clear();
+    m_cachedTxNodeId = -1;
 }
 
 void CallBridge::stopCallAudioBridge() {
@@ -573,111 +716,54 @@ void CallBridge::stopCallAudioBridge() {
     }
 }
 
-bool CallBridge::findScoNodes(QString *sourceNodeOut, QString *sinkNodeOut, bool *nativeStreamOut) const {
-    if (m_pwDumpPath.isEmpty())
-        return false;
-    QProcess proc;
-    proc.start(m_pwDumpPath, {});
-    if (!proc.waitForFinished(700)) {
-        proc.kill();
-        proc.waitForFinished(100);
-        return false;
-    }
-    const QJsonDocument doc = QJsonDocument::fromJson(proc.readAllStandardOutput());
-    if (!doc.isArray())
-        return false;
-
-    QString src;
-    QString sink;
-    bool nativeStream = false;
-    const QJsonArray arr = doc.array();
-    for (const QJsonValue &v : arr) {
-        const QJsonObject obj = v.toObject();
-        if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Node"))
-            continue;
-        const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
-                                      .value(QStringLiteral("props")).toObject();
-        if (props.value(QStringLiteral("device.api")).toString() != QLatin1String("bluez5"))
-            continue;
-        const QString factory = props.value(QStringLiteral("factory.name")).toString();
-        const QString profile = props.value(QStringLiteral("api.bluez5.profile")).toString();
-        const bool isScoFactory = (factory == QLatin1String("api.bluez5.sco.source")
-                                   || factory == QLatin1String("api.bluez5.sco.sink"));
-        if (!isScoFactory && profile != QLatin1String("headset-audio-gateway"))
-            continue;
-        const QString name = props.value(QStringLiteral("node.name")).toString();
-        const QString mediaClass = props.value(QStringLiteral("media.class")).toString();
-        if ((mediaClass == QLatin1String("Stream/Output/Audio") || factory == QLatin1String("api.bluez5.sco.source"))
-            && src.isEmpty()) {
-            src = name;
-            if (mediaClass == QLatin1String("Stream/Output/Audio"))
-                nativeStream = true;
-        } else if ((mediaClass == QLatin1String("Stream/Input/Audio") || factory == QLatin1String("api.bluez5.sco.sink"))
-                   && sink.isEmpty()) {
-            sink = name;
-            if (mediaClass == QLatin1String("Stream/Input/Audio"))
-                nativeStream = true;
-        } else if (mediaClass == QLatin1String("Audio/Source") && src.isEmpty()) {
-            src = name;
-        } else if (mediaClass == QLatin1String("Audio/Sink") && sink.isEmpty()) {
-            sink = name;
-        }
-    }
-    if (src.isEmpty() || sink.isEmpty())
-        return false;
-    if (sourceNodeOut)
-        *sourceNodeOut = src;
-    if (sinkNodeOut)
-        *sinkNodeOut = sink;
-    if (nativeStreamOut)
-        *nativeStreamOut = nativeStream;
-    return true;
-}
-
-int CallBridge::findTxStreamNodeId() const {
-    if (m_pwDumpPath.isEmpty())
-        return -1;
-    QProcess proc;
-    proc.start(m_pwDumpPath, {});
-    if (!proc.waitForFinished(700)) {
-        proc.kill();
-        proc.waitForFinished(100);
-        return -1;
-    }
-    const QJsonDocument doc = QJsonDocument::fromJson(proc.readAllStandardOutput());
-    if (!doc.isArray())
-        return -1;
-
-    int scoFallbackId = -1;
-    const QJsonArray arr = doc.array();
-    for (const QJsonValue &v : arr) {
-        const QJsonObject obj = v.toObject();
-        if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Node"))
-            continue;
-        const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
-                                      .value(QStringLiteral("props")).toObject();
-        const QString name = props.value(QStringLiteral("node.name")).toString();
-        if (name == QLatin1String("input.omalexy.call.tx"))
-            return obj.value(QStringLiteral("id")).toInt(-1);
-        if (props.value(QStringLiteral("device.api")).toString() == QLatin1String("bluez5")
-            && props.value(QStringLiteral("factory.name")).toString() == QLatin1String("api.bluez5.sco.sink")) {
-            scoFallbackId = obj.value(QStringLiteral("id")).toInt(-1);
-        }
-    }
-    return scoFallbackId;
-}
-
 void CallBridge::applyMicMuteToPipeWire(bool muted) {
+    m_pendingMicMute = muted;
     if (m_wpctlPath.isEmpty())
         return;
-    const int nodeId = findTxStreamNodeId();
-    if (nodeId > 0) {
+    if (m_cachedTxNodeId > 0) {
         QProcess::startDetached(m_wpctlPath, {
             QStringLiteral("set-mute"),
-            QString::number(nodeId),
+            QString::number(m_cachedTxNodeId),
             muted ? QStringLiteral("1") : QStringLiteral("0"),
         });
+        return;
     }
+    if (m_pwDumpPath.isEmpty() || m_txNodeProbeInFlight)
+        return;
+    m_txNodeProbeInFlight = true;
+    auto *proc = new QProcess(this);
+    auto *timeout = new QTimer(proc);
+    timeout->setSingleShot(true);
+    connect(timeout, &QTimer::timeout, proc, [proc]() {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+    });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart)
+            return;
+        m_txNodeProbeInFlight = false;
+        proc->deleteLater();
+    });
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc, timeout](int exitCode, QProcess::ExitStatus status) {
+                timeout->stop();
+                m_txNodeProbeInFlight = false;
+                const QByteArray out = (status == QProcess::NormalExit && exitCode == 0)
+                    ? proc->readAllStandardOutput()
+                    : QByteArray();
+                proc->deleteLater();
+                const PwDumpNodesResult parsed = parsePwDumpNodes(out);
+                if (parsed.txNodeId > 0) {
+                    m_cachedTxNodeId = parsed.txNodeId;
+                    QProcess::startDetached(m_wpctlPath, {
+                        QStringLiteral("set-mute"),
+                        QString::number(parsed.txNodeId),
+                        m_pendingMicMute ? QStringLiteral("1") : QStringLiteral("0"),
+                    });
+                }
+            });
+    timeout->start(700);
+    proc->start(m_pwDumpPath, {});
 }
 
 bool CallBridge::toggleLaptopMicMute() {
@@ -753,7 +839,18 @@ QString CallBridge::enableLaptopCallAudio(QString *btAddressOut,
     if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
         return tr("Bluetooth call audio ready");
 
-    refreshBluezState();
+    // Populate synchronously only if the initial startup refresh has not completed yet.
+    if (m_adapterPath.isEmpty()) {
+        QDBusConnection sysBusInit = QDBusConnection::systemBus();
+        if (sysBusInit.isConnected()) {
+            QDBusMessage call = QDBusMessage::createMethodCall(
+                QStringLiteral("org.bluez"), QStringLiteral("/"),
+                QStringLiteral("org.freedesktop.DBus.ObjectManager"), QStringLiteral("GetManagedObjects"));
+            applyBluezManagedObjects(sysBusInit.call(call, QDBus::Block, 400));
+        }
+    } else {
+        refreshBluezState();
+    }
     refreshTelephonyState();
 
     if (m_adapterPath.isEmpty())
