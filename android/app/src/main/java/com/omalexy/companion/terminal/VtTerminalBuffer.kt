@@ -120,7 +120,7 @@ class VtTerminalBuffer(
     private var altScreen = MutableList(rows) { TermRow(cols) }
     // Ring buffer of scrollback rows: O(1) indexed access in snapshot() and
     // row recycling when capacity is reached.
-    private var scrollbackRing = arrayOfNulls<TermRow>(maxScrollback.coerceAtLeast(1))
+    private val scrollbackRing = arrayOfNulls<TermRow>(maxScrollback.coerceAtLeast(1))
     private var sbHead = 0
     private var sbCount = 0
     private var recycledRow: TermRow? = null
@@ -727,30 +727,30 @@ class VtTerminalBuffer(
             'A' -> { // CUU
                 pendingWrap = false
                 val minRow = if (originMode) scrollTop else 0
-                cursorY = max(minRow, cursorY - p(0, 1))
+                cursorY = max(minRow, cursorY - p(0, 1).coerceAtMost(rows))
             }
             'B' -> { // CUD
                 pendingWrap = false
                 val maxRow = if (originMode) scrollBottom else rows - 1
-                cursorY = min(maxRow, cursorY + p(0, 1))
+                cursorY = min(maxRow, cursorY + p(0, 1).coerceAtMost(rows))
             }
             'C' -> { // CUF
                 pendingWrap = false
-                cursorX = min(cols - 1, cursorX + p(0, 1))
+                cursorX = min(cols - 1, cursorX + p(0, 1).coerceAtMost(cols))
             }
             'D' -> { // CUB
                 pendingWrap = false
-                cursorX = max(0, cursorX - p(0, 1))
+                cursorX = max(0, cursorX - p(0, 1).coerceAtMost(cols))
             }
             'E' -> { // CNL
                 pendingWrap = false
                 cursorX = 0
-                cursorY = min(rows - 1, cursorY + p(0, 1))
+                cursorY = min(rows - 1, cursorY + p(0, 1).coerceAtMost(rows))
             }
             'F' -> { // CPL
                 pendingWrap = false
                 cursorX = 0
-                cursorY = max(0, cursorY - p(0, 1))
+                cursorY = max(0, cursorY - p(0, 1).coerceAtMost(rows))
             }
             'G', '`' -> { // CHA / HPA
                 pendingWrap = false
@@ -767,7 +767,7 @@ class VtTerminalBuffer(
             }
             'I' -> { // CHT
                 pendingWrap = false
-                repeat(p(0, 1)) {
+                repeat(p(0, 1).coerceAtMost(cols)) {
                     var next = cursorX + 1
                     while (next < cols && !tabStops[next]) next++
                     cursorX = min(cols - 1, next)
@@ -811,7 +811,7 @@ class VtTerminalBuffer(
                 }
             }
             'P' -> { // DCH
-                val n = p(0, 1)
+                val n = p(0, 1).coerceAtMost(cols)
                 val row = activeScreen()[cursorY]
                 for (i in cursorX until cols) {
                     val src = i + n
@@ -828,22 +828,22 @@ class VtTerminalBuffer(
                     }
                 }
             }
-            'S' -> scrollUp(scrollTop, scrollBottom, p(0, 1))
-            'T' -> scrollDown(scrollTop, scrollBottom, p(0, 1))
+            'S' -> scrollUp(scrollTop, scrollBottom, p(0, 1).coerceAtMost(rows))
+            'T' -> scrollDown(scrollTop, scrollBottom, p(0, 1).coerceAtMost(rows))
             'X' -> { // ECH
-                val n = p(0, 1)
+                val n = p(0, 1).coerceAtMost(cols)
                 activeScreen()[cursorY].clear(cursorX, min(cols, cursorX + n), curFg, curBg, 0)
             }
             'Z' -> { // CBT
                 pendingWrap = false
-                repeat(p(0, 1)) {
+                repeat(p(0, 1).coerceAtMost(cols)) {
                     var prev = cursorX - 1
                     while (prev > 0 && !tabStops[prev]) prev--
                     cursorX = max(0, prev)
                 }
             }
             '@' -> { // ICH
-                val n = p(0, 1)
+                val n = p(0, 1).coerceAtMost(cols)
                 val row = activeScreen()[cursorY]
                 for (i in cols - 1 downTo cursorX) {
                     val src = i - n
@@ -963,7 +963,7 @@ class VtTerminalBuffer(
             val len = body.length
             var idx = 0
             fun peekCodeAt(pos: Int): Pair<Int, Int> {
-                if (pos > len) return Pair(-1, pos)
+                if (pos > len) return Pair(-2, pos)
                 val semi = body.indexOf(';', pos)
                 val tokEnd = if (semi < 0) len else semi
                 val nextIdx = if (semi < 0) len + 1 else semi + 1
@@ -985,13 +985,14 @@ class VtTerminalBuffer(
                         break
                     }
                 }
-                val parsed = if (k == tokEnd && !overflow) value else 0
+                val parsed = if (k == tokEnd && !overflow) value else -1
                 return Pair(parsed, nextIdx)
             }
             while (idx <= len) {
                 val (code, nextIdx) = peekCodeAt(idx)
                 idx = nextIdx
-                if (code == -1) break
+                if (code == -2) break
+                if (code == -1) continue
                 when (code) {
                     0 -> {
                         curFg = COLOR_DEFAULT

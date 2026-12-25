@@ -500,10 +500,14 @@ class MainActivity : AppCompatActivity() {
                             onAllowStorage = { requestStoragePermission() },
                             filePasswordEnabled = filePwEnabled,
                             onSetFilePassword = { pw ->
-                                PhoneHelpers.setFilePassword(this@MainActivity, pw)
-                                LinkState.fileAccessUnlocked.value = false
-                                filePwEnabled = true
-                                Toast.makeText(this@MainActivity, "Device file password saved", Toast.LENGTH_SHORT).show()
+                                Thread {
+                                    PhoneHelpers.setFilePassword(this@MainActivity, pw)
+                                    LinkState.fileAccessUnlocked.value = false
+                                    runOnUiThread {
+                                        filePwEnabled = true
+                                        Toast.makeText(this@MainActivity, "Device file password saved", Toast.LENGTH_SHORT).show()
+                                    }
+                                }.start()
                             },
                             onDisableFilePassword = {
                                 PhoneHelpers.disableFilePassword(this@MainActivity)
@@ -515,15 +519,22 @@ class MainActivity : AppCompatActivity() {
                             onForgetLaptop = {
                                 BiometricAuthHelper.clearEnrollment(this@MainActivity, currentHostKey())
                                 LinkState.bioSessionTrusted.value = false
-                                LinkService.instance?.disconnect()
-                                getSharedPreferences("omalexy_prefs", Context.MODE_PRIVATE)
-                                    .edit()
-                                    .remove("saved_laptops")
-                                    .remove("device_token")
-                                    .remove("last_ip")
-                                    .remove("fingerprint")
-                                    .apply()
-                                LinkState.savedHostHint.value = ""
+                                val svc = LinkService.instance
+                                svc?.disconnect()
+                                if (svc != null) {
+                                    svc.forgetAllLaptops()
+                                } else {
+                                    getSharedPreferences("omalexy_prefs", Context.MODE_PRIVATE)
+                                        .edit()
+                                        .remove("saved_laptops")
+                                        .remove("device_token")
+                                        .remove("last_ip")
+                                        .remove("last_host")
+                                        .remove("last_port")
+                                        .remove("fingerprint")
+                                        .apply()
+                                    LinkState.savedHostHint.value = ""
+                                }
                                 onboardingDoneState.value = false
                                 ThemeEngine.setOnboardingDone(this@MainActivity, false)
                                 subRouteState.value = SubRoute.PAIR_CONNECT
@@ -1501,12 +1512,16 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (intent.action == Intent.ACTION_VIEW) {
-            intent.data?.let { handlePairUri(it) }
+            intent.data?.let { handlePairUri(it, fromExternalIntent = true) }
         } else if (intent.action == Intent.ACTION_SEND) {
             @Suppress("DEPRECATION")
             val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
             if (uri != null) {
-                LinkService.instance?.sendUriFiles(listOf(uri))
+                if (isAllowedShareUri(uri)) {
+                    LinkService.instance?.sendUriFiles(listOf(uri))
+                } else {
+                    Toast.makeText(this, "Blocked unsupported file URI", Toast.LENGTH_SHORT).show()
+                }
             } else {
                 val txt = intent.getStringExtra(Intent.EXTRA_TEXT)
                 if (!txt.isNullOrEmpty()) {
@@ -1527,35 +1542,70 @@ class MainActivity : AppCompatActivity() {
         } else if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
             @Suppress("DEPRECATION")
             val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
-            if (!uris.isNullOrEmpty()) {
-                LinkService.instance?.sendUriFiles(uris)
+            val allowed = uris?.filter { isAllowedShareUri(it) }.orEmpty()
+            if (allowed.isNotEmpty()) {
+                LinkService.instance?.sendUriFiles(allowed)
+            } else if (!uris.isNullOrEmpty()) {
+                Toast.makeText(this, "Blocked unsupported file URI", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
-    private fun handlePairUri(uri: Uri) {
+    private fun isAllowedShareUri(uri: Uri): Boolean {
+        val scheme = uri.scheme.orEmpty()
+        val authority = uri.authority.orEmpty()
+        return !scheme.equals("file", ignoreCase = true) &&
+            !authority.equals("$packageName.fileprovider", ignoreCase = true)
+    }
+
+    private fun handlePairUri(uri: Uri, fromExternalIntent: Boolean = false) {
         if (uri.scheme != "omalexy" || uri.host != "pair") return
-        val ip = uri.getQueryParameter("ip").orEmpty()
+        val ip = uri.getQueryParameter("ip").orEmpty().trim()
         val port = uri.getQueryParameter("port")?.toIntOrNull() ?: 45921
-        val code = uri.getQueryParameter("code").orEmpty()
-        val fp = uri.getQueryParameter("fp").orEmpty()
-        manualIpState.value = ip
-        manualPortState.value = port.toString()
-        manualCodeState.value = code
-        val svc = LinkService.instance
-        if (svc != null) {
-            svc.connectAndPair(ip, port, code, fp)
-        } else {
-            startForegroundService(
-                Intent(this, LinkService::class.java).apply {
-                    action = LinkService.ACTION_CONNECT
-                    putExtra(LinkService.EXTRA_IP, ip)
-                    putExtra(LinkService.EXTRA_PORT, port)
-                    putExtra(LinkService.EXTRA_CODE, code)
-                    putExtra(LinkService.EXTRA_FP, fp)
-                }
-            )
+        val code = uri.getQueryParameter("code").orEmpty().trim()
+        val fp = uri.getQueryParameter("fp").orEmpty().trim()
+        if (ip.isEmpty() || port !in 1..65535) {
+            Toast.makeText(this, "Invalid pairing link", Toast.LENGTH_SHORT).show()
+            return
         }
+        if (fromExternalIntent && fp.isEmpty() && code.isEmpty()) {
+            Toast.makeText(this, "Pairing link missing fingerprint and code", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val connect = {
+            manualIpState.value = ip
+            manualPortState.value = port.toString()
+            manualCodeState.value = code
+            val svc = LinkService.instance
+            if (svc != null) {
+                svc.connectAndPair(ip, port, code, fp)
+            } else {
+                startForegroundService(
+                    Intent(this, LinkService::class.java).apply {
+                        action = LinkService.ACTION_CONNECT
+                        putExtra(LinkService.EXTRA_IP, ip)
+                        putExtra(LinkService.EXTRA_PORT, port)
+                        putExtra(LinkService.EXTRA_CODE, code)
+                        putExtra(LinkService.EXTRA_FP, fp)
+                    }
+                )
+            }
+        }
+        if (!fromExternalIntent) {
+            connect()
+            return
+        }
+        val fpLine = if (fp.isNotEmpty()) {
+            "Fingerprint: ${fp.take(24)}..."
+        } else {
+            "WARNING: No certificate fingerprint pinned!"
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Pair with Laptop?")
+            .setMessage("Host: $ip:$port\n$fpLine\nPairing code: ${if (code.isNotEmpty()) "included" else "none"}")
+            .setPositiveButton("Pair") { _, _ -> connect() }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun pushCurrentPhoneClipboard() {
