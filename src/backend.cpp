@@ -47,7 +47,8 @@ Backend::Backend(const Options &opts, QObject *parent) : QObject(parent) {
 
 Backend::~Backend() {
     m_voiceStatsPool.clear();
-    m_voiceStatsPool.waitForDone(2000);
+    // Drain completely before m_bridge and this are destroyed (readSystemStats is bounded by 400ms).
+    m_voiceStatsPool.waitForDone();
 }
 
 QString Backend::defaultApkPath() {
@@ -1115,13 +1116,13 @@ bool Backend::tryFastVoiceIntent(const QString &prompt) {
         || low.contains("battery") || (low.contains("cpu") && low.contains("ram"))
         || low.contains("how is my laptop")) {
         QPointer<Backend> guard(this);
-        QPointer<DesktopBridge> bridgeGuard(m_bridge.get());
+        DesktopBridge *bridge = m_bridge.get();
         const quint64 voiceSeq = m_voiceSeq;
         const int watchBat = m_watchBattery;
-        m_voiceStatsPool.start([guard, this, bridgeGuard, voiceSeq, watchBat]() {
-            if (!bridgeGuard)
-                return;
-            const QVariantMap st = bridgeGuard->readSystemStats();
+        // Lifetime invariant: ~Backend() calls m_voiceStatsPool.waitForDone()
+        // before m_bridge or this are destroyed.
+        m_voiceStatsPool.start([guard, bridge, voiceSeq, watchBat]() {
+            const QVariantMap st = bridge->readSystemStats();
             const int cpu = st.value("cpuPercent", -1).toInt();
             const int mem = st.value("memPercent", -1).toInt();
             const int bat = st.value("batteryPercent", -1).toInt();
@@ -1141,7 +1142,9 @@ bool Backend::tryFastVoiceIntent(const QString &prompt) {
             if (parts.isEmpty())
                 return;
             const QString msg = parts.join(QStringLiteral(", ")) + QStringLiteral(".");
-            QMetaObject::invokeMethod(this, [guard, voiceSeq, msg]() {
+            if (!guard)
+                return;
+            QMetaObject::invokeMethod(guard.data(), [guard, voiceSeq, msg]() {
                 if (!guard || voiceSeq != guard->m_voiceSeq)
                     return;
                 guard->m_voiceLastReply = msg;

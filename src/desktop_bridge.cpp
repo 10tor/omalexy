@@ -225,7 +225,7 @@ DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
 DesktopBridge::~DesktopBridge() {
     ++m_clipboardEncodeSeq;
     m_clipboardPool.clear();
-    m_clipboardPool.waitForDone(2000);
+    m_clipboardPool.waitForDone();
     closeIncomingCallNotification();
     stopCallRing();
     stopLiveScreen();
