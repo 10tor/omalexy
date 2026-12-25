@@ -6,7 +6,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import wave
 
 BASE = os.path.expanduser("~/.local/share/omalexy")
@@ -39,30 +38,37 @@ async def synth_edge_async(text: str, out_wav: str) -> bool:
     if _edge_tts is None:
         import edge_tts as et
         _edge_tts = et
-    fd, mp3_path = tempfile.mkstemp(prefix="omalexy_edge_", suffix=".mp3")
-    os.close(fd)
+    comm = _edge_tts.Communicate(text, "en-US-AvaMultilingualNeural", rate="+6%")
+    proc = subprocess.Popen(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-i", "pipe:0",
+            "-ar", "24000", "-ac", "1",
+            "-af", "highpass=f=200,acompressor=threshold=-16dB:ratio=3,volume=2.0",
+            out_wav,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    total_bytes = 0
     try:
-        comm = _edge_tts.Communicate(text, "en-US-AvaMultilingualNeural", rate="+6%")
-        await comm.save(mp3_path)
-        if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) < 256:
-            return False
-        res = subprocess.run(
-            [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-i", mp3_path,
-                "-ar", "24000", "-ac", "1",
-                "-af", "highpass=f=200,acompressor=threshold=-16dB:ratio=3,volume=2.0",
-                out_wav,
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return res.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 44
-    finally:
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio":
+                data = chunk.get("data") or b""
+                if data:
+                    proc.stdin.write(data)
+                    total_bytes += len(data)
+        proc.stdin.close()
+        rc = proc.wait(timeout=15)
+        return rc == 0 and total_bytes >= 256 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 44
+    except Exception:
         try:
-            os.remove(mp3_path)
-        except OSError:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
             pass
+        return False
 
 
 def handle_request(req: dict) -> dict:
