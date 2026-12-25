@@ -494,12 +494,16 @@ void Backend::init(const Options &opts) {
     auto writeContinuityFile = [this]() {
         if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
             return;
+        const QByteArray payload = QJsonDocument(QJsonObject::fromVariantMap(continuitySnapshot())).toJson(QJsonDocument::Compact);
+        if (payload == m_lastContinuityJson)
+            return;
         const QString dirPath = QDir::homePath() + QStringLiteral("/.local/state/omalexy");
         QDir().mkpath(dirPath);
         QSaveFile f(dirPath + QStringLiteral("/continuity.json"));
         if (f.open(QIODevice::WriteOnly)) {
-            f.write(QJsonDocument(QJsonObject::fromVariantMap(continuitySnapshot())).toJson(QJsonDocument::Compact));
-            f.commit();
+            f.write(payload);
+            if (f.commit())
+                m_lastContinuityJson = payload;
         }
     };
     connect(this, &Backend::continuityChanged, this, writeContinuityFile);
