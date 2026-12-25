@@ -12,6 +12,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.core.content.ContextCompat
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -135,9 +136,11 @@ object BiometricAuthHelper {
         } catch (e: KeyPermanentlyInvalidatedException) {
             deleteKeyAndData(activity)
             onResult(false, e.message ?: "Biometric key invalidated")
-        } catch (e: Exception) {
+        } catch (e: GeneralSecurityException) {
             clearEnrollment(activity, hostKey)
             onResult(false, e.message ?: "Biometric key unavailable")
+        } catch (e: Exception) {
+            onResult(false, e.message ?: "Biometric prompt unavailable")
         }
     }
 
@@ -181,9 +184,14 @@ object BiometricAuthHelper {
                 },
                 onError = { msg -> onResult(null, msg) }
             )
-        } catch (e: Exception) {
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            deleteKeyAndData(activity)
+            onResult(null, "Biometrics changed; unlock once with password to re-enable")
+        } catch (e: GeneralSecurityException) {
             clearEnrollment(activity, hostKey)
             onResult(null, "Fingerprint key reset; unlock once with password to re-enable")
+        } catch (e: Exception) {
+            onResult(null, e.message ?: "Biometric prompt unavailable")
         }
     }
 
