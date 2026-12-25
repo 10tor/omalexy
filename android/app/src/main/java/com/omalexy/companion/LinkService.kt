@@ -104,7 +104,8 @@ class LinkService : Service() {
     }
 
     private val bulkRxExecutor = Executors.newSingleThreadExecutor()
-    private val frameDecodeExecutor = Executors.newSingleThreadExecutor()
+    private val screenDecodeExecutor = Executors.newSingleThreadExecutor()
+    private val watchDecodeExecutor = Executors.newSingleThreadExecutor()
     private val controlTxQueue = LinkedBlockingQueue<JSONObject>()
     private val bulkTxQueue = LinkedBlockingQueue<JSONObject>()
     private val txSignal = Object()
@@ -423,7 +424,8 @@ class LinkService : Service() {
         synchronized(txSignal) { txSignal.notifyAll() }
         txThread.interrupt()
         bulkRxExecutor.shutdownNow()
-        frameDecodeExecutor.shutdownNow()
+        screenDecodeExecutor.shutdownNow()
+        watchDecodeExecutor.shutdownNow()
         PhoneHelpers.closeCachedFiles()
         super.onDestroy()
     }
@@ -1045,6 +1047,33 @@ class LinkService : Service() {
         synchronized(txSignal) { txSignal.notify() }
     }
 
+    private fun scheduleFrameDecode(
+        pending: AtomicReference<String?>,
+        scheduled: AtomicBoolean,
+        executor: java.util.concurrent.ExecutorService,
+        onBitmap: (Bitmap) -> Unit,
+    ) {
+        if (!scheduled.compareAndSet(false, true)) return
+        executor.execute {
+            while (true) {
+                try {
+                    while (true) {
+                        val next = pending.getAndSet(null) ?: break
+                        val bytes = Base64.decode(next, Base64.DEFAULT)
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bmp != null) onBitmap(bmp)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    scheduled.set(false)
+                }
+                if (pending.get() == null || !scheduled.compareAndSet(false, true)) {
+                    break
+                }
+            }
+        }
+    }
+
     private fun dispatchIncomingPacket(ip: String, port: Int, fingerprint: String, obj: JSONObject) {
         val type = obj.optString("type")
         when (type) {
@@ -1052,39 +1081,9 @@ class LinkService : Service() {
                 val b64 = obj.optString("jpegBase64")
                 if (b64.isNotEmpty()) {
                     pendingScreenFrame.set(b64)
-                    if (screenDecodeScheduled.compareAndSet(false, true)) {
-                        frameDecodeExecutor.execute {
-                            try {
-                                while (true) {
-                                    val next = pendingScreenFrame.getAndSet(null) ?: break
-                                    val bytes = Base64.decode(next, Base64.DEFAULT)
-                                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                    if (bmp != null) {
-                                        LinkState.liveScreenBitmap.value = bmp
-                                        LinkState.liveScreenActive.value = true
-                                    }
-                                }
-                            } catch (_: Exception) {
-                            } finally {
-                                screenDecodeScheduled.set(false)
-                                if (pendingScreenFrame.get() != null && screenDecodeScheduled.compareAndSet(false, true)) {
-                                    frameDecodeExecutor.execute {
-                                        try {
-                                            val next = pendingScreenFrame.getAndSet(null) ?: return@execute
-                                            val bytes = Base64.decode(next, Base64.DEFAULT)
-                                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                            if (bmp != null) {
-                                                LinkState.liveScreenBitmap.value = bmp
-                                                LinkState.liveScreenActive.value = true
-                                            }
-                                        } catch (_: Exception) {
-                                        } finally {
-                                            screenDecodeScheduled.set(false)
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    scheduleFrameDecode(pendingScreenFrame, screenDecodeScheduled, screenDecodeExecutor) { bmp ->
+                        LinkState.liveScreenBitmap.value = bmp
+                        LinkState.liveScreenActive.value = true
                     }
                 }
             }
@@ -1092,46 +1091,16 @@ class LinkService : Service() {
                 val b64 = obj.optString("jpegBase64")
                 if (b64.isNotEmpty()) {
                     pendingWatchFrame.set(b64)
-                    if (watchDecodeScheduled.compareAndSet(false, true)) {
-                        frameDecodeExecutor.execute {
-                            try {
-                                while (true) {
-                                    val next = pendingWatchFrame.getAndSet(null) ?: break
-                                    val bytes = Base64.decode(next, Base64.DEFAULT)
-                                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                    if (bmp != null) {
-                                        LinkState.watchScreenBitmap.value = bmp
-                                        LinkState.watchScreenActive.value = true
-                                    }
-                                }
-                            } catch (_: Exception) {
-                            } finally {
-                                watchDecodeScheduled.set(false)
-                                if (pendingWatchFrame.get() != null && watchDecodeScheduled.compareAndSet(false, true)) {
-                                    frameDecodeExecutor.execute {
-                                        try {
-                                            val next = pendingWatchFrame.getAndSet(null) ?: return@execute
-                                            val bytes = Base64.decode(next, Base64.DEFAULT)
-                                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                            if (bmp != null) {
-                                                LinkState.watchScreenBitmap.value = bmp
-                                                LinkState.watchScreenActive.value = true
-                                            }
-                                        } catch (_: Exception) {
-                                        } finally {
-                                            watchDecodeScheduled.set(false)
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    scheduleFrameDecode(pendingWatchFrame, watchDecodeScheduled, watchDecodeExecutor) { bmp ->
+                        LinkState.watchScreenBitmap.value = bmp
+                        LinkState.watchScreenActive.value = true
                     }
                 }
             }
             "file.offer", "file.chunk", "file.complete",
             "fs.list", "fs.stat", "fs.read", "fs.write", "fs.mkdir",
-            "fs.unlink", "fs.rmdir", "fs.rename", "fs.truncate", "fs.download",
-            "clipboard.image", "system.screenshot_resp",
+            "fs.unlink", "fs.rmdir", "fs.rename", "fs.truncate", "fs.download", "fs.unlock",
+            "camera.unlock", "clipboard.image", "system.screenshot_resp",
             "sms.threads", "sms.messages", "events.list", "contacts.list" -> {
                 bulkRxExecutor.execute {
                     try {
@@ -1210,6 +1179,7 @@ class LinkService : Service() {
                             .put("name", name)
                             .put("size", if (size >= 0) size else 0L)
                     )
+                    val mySock = socket ?: break
                     contentResolver.openInputStream(uri)?.use { stream ->
                         val buf = ByteArray(192 * 1024)
                         while (true) {
@@ -1217,10 +1187,12 @@ class LinkService : Service() {
                             if (n <= 0) break
                             val slice = if (n == buf.size) buf.copyOf() else buf.copyOf(n)
                             val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
-                            while (bulkTxQueue.size > 4 && socket != null) {
+                            val waitStartMs = System.currentTimeMillis()
+                            while (bulkTxQueue.size > 4 && socket === mySock && txRunning) {
+                                if (System.currentTimeMillis() - waitStartMs > 5000L) break
                                 Thread.sleep(10L)
                             }
-                            if (socket == null) break
+                            if (socket !== mySock || !txRunning) break
                             sendBulkPacket(
                                 JSONObject()
                                     .put("type", "file.chunk")
@@ -1444,17 +1416,6 @@ class LinkService : Service() {
                 LinkState.liveScreenActive.value = obj.optBoolean("active", false)
                 LinkState.liveScreenError.value = obj.optString("error", "")
             }
-            "screen.frame" -> {
-                val b64 = obj.optString("jpegBase64")
-                if (b64.isNotEmpty()) {
-                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (bmp != null) {
-                        LinkState.liveScreenBitmap.value = bmp
-                        LinkState.liveScreenActive.value = true
-                    }
-                }
-            }
             "watch.status" -> {
                 val conn = obj.optBoolean("connected", false)
                 LinkState.watchConnected.value = conn
@@ -1469,17 +1430,6 @@ class LinkService : Service() {
             "watch.screen_status" -> {
                 LinkState.watchScreenActive.value = obj.optBoolean("active", false)
                 LinkState.watchScreenError.value = obj.optString("error", "")
-            }
-            "watch.screen_frame" -> {
-                val b64 = obj.optString("jpegBase64")
-                if (b64.isNotEmpty()) {
-                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (bmp != null) {
-                        LinkState.watchScreenBitmap.value = bmp
-                        LinkState.watchScreenActive.value = true
-                    }
-                }
             }
             "omarchy.menu_resp" -> {
                 if (obj.optBoolean("ok")) {
@@ -1739,7 +1689,7 @@ class LinkService : Service() {
                 }
                 val offset = obj.optLong("offset", 0L)
                 val length = obj.optInt("length", 128 * 1024)
-                sendPacket(PhoneHelpers.readFileRange(path, offset, length).put("type", "fs.read_resp").put("reqId", reqId))
+                sendBulkPacket(PhoneHelpers.readFileRange(path, offset, length).put("type", "fs.read_resp").put("reqId", reqId))
             }
             "fs.write" -> {
                 val reqId = obj.optString("reqId")
@@ -1857,7 +1807,7 @@ class LinkService : Service() {
                 OmalexyNotificationListener.reply(obj.optString("key"), obj.optString("text"))
             }
             "sms.threads" -> {
-                sendPacket(
+                sendBulkPacket(
                     JSONObject()
                         .put("type", "sms.threads_resp")
                         .put("threads", PhoneHelpers.readSmsThreads(this))
@@ -1865,7 +1815,7 @@ class LinkService : Service() {
             }
             "sms.messages" -> {
                 val tid = obj.optString("threadId")
-                sendPacket(
+                sendBulkPacket(
                     JSONObject()
                         .put("type", "sms.messages_resp")
                         .put("threadId", tid)
@@ -1876,7 +1826,7 @@ class LinkService : Service() {
                 PhoneHelpers.sendSms(this, obj.optString("address"), obj.optString("body"))
             }
             "events.list" -> {
-                sendPacket(
+                sendBulkPacket(
                     JSONObject()
                         .put("type", "events.list_resp")
                         .put("events", PhoneHelpers.readCalendarEvents(this))
@@ -2018,7 +1968,7 @@ class LinkService : Service() {
                 )
             }
             "contacts.list" -> {
-                sendPacket(
+                sendBulkPacket(
                     JSONObject()
                         .put("type", "contacts.list_resp")
                         .put("contacts", PhoneHelpers.readContactsSummary(this))

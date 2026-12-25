@@ -39,6 +39,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.SecretKeyFactory
@@ -118,67 +120,133 @@ object PhoneHelpers {
             .put("mtimeMs", f.lastModified())
     }
 
-    private data class CachedRaf(val raf: RandomAccessFile, val mode: String, var lastUsedMs: Long)
+    private data class CachedRaf(
+        val raf: RandomAccessFile,
+        val mode: String,
+        val fileKey: Any?,
+        var lastUsedMs: Long,
+        val ioLock: Any = Any(),
+        var refCount: Int = 0,
+        var closed: Boolean = false,
+        var doomed: Boolean = false,
+    )
     private val rafCacheLock = Any()
     private val rafCache = LinkedHashMap<String, CachedRaf>(8, 0.75f, true)
     private const val MAX_CACHED_RAFS = 4
     private const val RAF_IDLE_TTL_MS = 10_000L
 
+    private fun closeRafQuietly(entry: CachedRaf) {
+        val shouldClose = synchronized(rafCacheLock) {
+            if (entry.closed || entry.refCount > 0) {
+                entry.doomed = true
+                false
+            } else {
+                entry.closed = true
+                true
+            }
+        }
+        if (shouldClose) {
+            try { entry.raf.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun readFileKey(f: File): Any? {
+        return try {
+            Files.readAttributes(f.toPath(), BasicFileAttributes::class.java).fileKey()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun closeCachedFiles(path: String? = null) {
+        val toClose = ArrayList<CachedRaf>()
         synchronized(rafCacheLock) {
             if (path == null) {
-                for (entry in rafCache.values) {
-                    try { entry.raf.close() } catch (_: Exception) {}
-                }
+                toClose.addAll(rafCache.values)
                 rafCache.clear()
-                return
-            }
-            val it = rafCache.entries.iterator()
-            while (it.hasNext()) {
-                val e = it.next()
-                if (e.key.startsWith("$path|")) {
-                    try { e.value.raf.close() } catch (_: Exception) {}
-                    it.remove()
+            } else {
+                val it = rafCache.entries.iterator()
+                while (it.hasNext()) {
+                    val e = it.next()
+                    if (e.key.startsWith("$path|")) {
+                        toClose.add(e.value)
+                        it.remove()
+                    }
                 }
             }
+        }
+        for (entry in toClose) {
+            closeRafQuietly(entry)
         }
     }
 
     private fun <T> withCachedRaf(f: File, mode: String, block: (RandomAccessFile) -> T): T {
         val canonical = f.canonicalPath
         val key = "$canonical|$mode"
+        val currentKey = if (f.exists()) readFileKey(f) else null
         val now = android.os.SystemClock.elapsedRealtime()
+        val toClose = ArrayList<CachedRaf>()
+        val entry: CachedRaf
         synchronized(rafCacheLock) {
             // Evict expired descriptors first.
             val iter = rafCache.entries.iterator()
             while (iter.hasNext()) {
                 val e = iter.next()
                 if (now - e.value.lastUsedMs > RAF_IDLE_TTL_MS) {
-                    try { e.value.raf.close() } catch (_: Exception) {}
+                    toClose.add(e.value)
                     iter.remove()
                 }
             }
-            var entry = rafCache[key]
-            if (entry == null) {
+            var cached = rafCache[key]
+            if (cached != null && (currentKey == null || cached.fileKey == null || cached.fileKey != currentKey)) {
+                toClose.add(cached)
+                rafCache.remove(key)
+                cached = null
+            }
+            if (cached == null) {
                 if (rafCache.size >= MAX_CACHED_RAFS) {
                     val eldest = rafCache.entries.iterator()
                     if (eldest.hasNext()) {
-                        val old = eldest.next()
-                        try { old.value.raf.close() } catch (_: Exception) {}
+                        toClose.add(eldest.next().value)
                         eldest.remove()
                     }
                 }
-                entry = CachedRaf(RandomAccessFile(canonical, mode), mode, now)
-                rafCache[key] = entry
+                val raf = RandomAccessFile(canonical, mode)
+                val openedKey = readFileKey(File(canonical))
+                cached = CachedRaf(raf, mode, openedKey, now)
+                rafCache[key] = cached
             } else {
-                entry.lastUsedMs = now
+                cached.lastUsedMs = now
             }
-            return try {
+            cached.refCount++
+            entry = cached
+        }
+        for (old in toClose) {
+            closeRafQuietly(old)
+        }
+        var failed = false
+        try {
+            return synchronized(entry.ioLock) {
                 block(entry.raf)
-            } catch (e: Exception) {
-                rafCache.remove(key)
+            }
+        } catch (e: Exception) {
+            failed = true
+            synchronized(rafCacheLock) {
+                if (rafCache[key] === entry) rafCache.remove(key)
+                entry.doomed = true
+            }
+            throw e
+        } finally {
+            var closeNow = false
+            synchronized(rafCacheLock) {
+                entry.refCount--
+                if (entry.refCount == 0 && (entry.doomed || failed) && !entry.closed) {
+                    entry.closed = true
+                    closeNow = true
+                }
+            }
+            if (closeNow) {
                 try { entry.raf.close() } catch (_: Exception) {}
-                throw e
             }
         }
     }
@@ -353,6 +421,45 @@ object PhoneHelpers {
             return arr
         }
         val seen = HashSet<String>(64)
+        try {
+            // Prefer the per-thread conversations URI so long threads don't crowd out other threads.
+            context.contentResolver.query(
+                Telephony.Sms.Conversations.CONTENT_URI,
+                arrayOf(Telephony.Sms.Conversations.THREAD_ID, Telephony.Sms.Conversations.SNIPPET),
+                null,
+                null,
+                "${Telephony.Sms.DATE} DESC"
+            )?.use { cursor ->
+                while (cursor.moveToNext() && arr.length() < 40) {
+                    val tid = cursor.getString(0) ?: continue
+                    if (!seen.add(tid)) continue
+                    val snippet = cursor.getString(1) ?: ""
+                    var address = ""
+                    var dateMs = 0L
+                    context.contentResolver.query(
+                        Telephony.Sms.CONTENT_URI,
+                        arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.DATE),
+                        "${Telephony.Sms.THREAD_ID} = ?",
+                        arrayOf(tid),
+                        "${Telephony.Sms.DATE} DESC LIMIT 1"
+                    )?.use { latest ->
+                        if (latest.moveToFirst()) {
+                            address = latest.getString(0) ?: ""
+                            dateMs = latest.getLong(1)
+                        }
+                    }
+                    arr.put(
+                        JSONObject()
+                            .put("threadId", tid)
+                            .put("address", address)
+                            .put("snippet", snippet)
+                            .put("dateMs", dateMs)
+                    )
+                }
+            }
+            if (arr.length() > 0) return arr
+        } catch (_: Exception) {
+        }
         var scanned = 0
         try {
             context.contentResolver.query(
@@ -494,6 +601,7 @@ object PhoneHelpers {
         return prefs.getBoolean("enabled", false) && !prefs.getString("hash", null).isNullOrEmpty()
     }
 
+    /** Uses 100k PBKDF2-HMAC-SHA256 iterations; callers should invoke off the UI/RX thread when possible. */
     fun setFilePassword(context: Context, password: String) {
         val salt = ByteArray(16)
         SecureRandom().nextBytes(salt)
