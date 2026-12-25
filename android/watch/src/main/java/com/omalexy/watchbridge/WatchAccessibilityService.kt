@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Path
 import android.os.Bundle
 import android.os.PowerManager
+import android.util.SparseArray
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
@@ -19,6 +20,8 @@ class WatchAccessibilityService : AccessibilityService() {
     }
 
     private var lastF2PressMs = 0L
+    // Accessed only from AccessibilityService.onKeyEvent on the main thread.
+    private val keyLabelCache = SparseArray<String>()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -95,8 +98,6 @@ class WatchAccessibilityService : AccessibilityService() {
         WatchBridgeService.instance?.sendRawKey(evdev, pressed, label)
         return true
     }
-
-    private val keyLabelCache = android.util.SparseArray<String>()
 
     fun performTap(normX: Double, normY: Double) {
         wakeScreen()

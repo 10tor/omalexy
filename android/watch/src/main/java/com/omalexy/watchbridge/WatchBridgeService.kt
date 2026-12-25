@@ -110,7 +110,7 @@ class WatchBridgeService : Service() {
                 }
             }
         }
-    }, "omalexy-watch-tx").apply { isDaemon = true; start() }
+    }, "omalexy-watch-tx").apply { isDaemon = true }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val connectSeq = AtomicLong(0L)
 
@@ -177,6 +177,7 @@ class WatchBridgeService : Service() {
             WatchState.statusText = "Foreground error: ${e.message}"
         }
 
+        txThread.start()
         ContextCompat.registerReceiver(
             this,
             batteryReceiver,
@@ -251,6 +252,21 @@ class WatchBridgeService : Service() {
         return START_STICKY
     }
 
+    private val wakeRenewRunnable = object : Runnable {
+        override fun run() {
+            if (WatchState.connected && socket != null && !userDisconnected) {
+                renewWakeLock()
+                mainHandler.postDelayed(this, 10 * 60 * 1000L)
+            }
+        }
+    }
+
+    private fun renewWakeLock() {
+        try {
+            wakeLock?.acquire(15 * 60 * 1000L)
+        } catch (_: Exception) {}
+    }
+
     private fun acquireLocks() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -259,8 +275,8 @@ class WatchBridgeService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            // Bounded 15-minute wake lock (renewed while connected/streaming) avoids permanent drain.
-            wakeLock?.acquire(15 * 60 * 1000L)
+            // Bounded 15-minute wake lock, renewed every 10 minutes while connected.
+            renewWakeLock()
         } catch (_: Exception) {}
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -272,9 +288,12 @@ class WatchBridgeService : Service() {
             }
             wifiLock?.let { if (!it.isHeld) it.acquire() }
         } catch (_: Exception) {}
+        mainHandler.removeCallbacks(wakeRenewRunnable)
+        mainHandler.postDelayed(wakeRenewRunnable, 10 * 60 * 1000L)
     }
 
     private fun releaseLocks() {
+        mainHandler.removeCallbacks(wakeRenewRunnable)
         try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
     }
@@ -412,9 +431,24 @@ class WatchBridgeService : Service() {
                     return@Thread
                 }
 
-                socket = ssl
-                outStream = DataOutputStream(BufferedOutputStream(ssl.outputStream, 16 * 1024))
+                synchronized(writeLock) {
+                    if (seq != connectSeq.get()) {
+                        try { ssl.close() } catch (_: Exception) {}
+                        return@Thread
+                    }
+                    socket = ssl
+                    outStream = DataOutputStream(BufferedOutputStream(ssl.outputStream, 16 * 1024))
+                }
+                if (seq != connectSeq.get()) {
+                    closeSocket()
+                    return@Thread
+                }
                 acquireLocks()
+                if (seq != connectSeq.get()) {
+                    closeSocket()
+                    releaseLocks()
+                    return@Thread
+                }
                 val input = DataInputStream(BufferedInputStream(ssl.inputStream, 32 * 1024))
 
                 val p = prefs()
@@ -1153,7 +1187,7 @@ class WatchBridgeService : Service() {
                             .put("enrollOnly", enrollOnly)
                     )
                     WatchState.statusText = if (enrollOnly) "Sent voice sample" else "Sent voice to AI..."
-                } else {
+                } else if (WatchState.connected) {
                     WatchState.statusText = "Cancelled short press"
                 }
             } catch (e: Exception) {
