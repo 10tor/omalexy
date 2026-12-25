@@ -210,27 +210,34 @@ async function handleBridgeCommand(msg) {
     const res = await execInTab(
       tab.id,
       (selectorHint, text, submit) => {
-        function deepFindAll(root, selector) {
-          const out = [...root.querySelectorAll(selector)];
+        function collectRoots(root, out = []) {
+          out.push(root);
           for (const h of root.querySelectorAll("*")) {
-            if (h.shadowRoot) out.push(...deepFindAll(h.shadowRoot, selector));
+            if (h.shadowRoot) collectRoots(h.shadowRoot, out);
           }
+          return out;
+        }
+        function deepFindAll(roots, selector) {
+          const out = [];
+          for (const r of roots) out.push(...r.querySelectorAll(selector));
           return out;
         }
         const isVis = (el) => {
           const r = el.getBoundingClientRect();
+          if (r.width <= 4 || r.height <= 4) return false;
           const st = getComputedStyle(el);
-          return r.width > 4 && r.height > 4 && st.display !== "none" && st.visibility !== "hidden";
+          return st.display !== "none" && st.visibility !== "hidden";
         };
+        const roots = collectRoots(document);
         let target = null;
         if (selectorHint) {
           try {
-            const direct = deepFindAll(document, selectorHint).filter(isVis);
+            const direct = deepFindAll(roots, selectorHint).filter(isVis);
             if (direct.length) target = direct[0];
           } catch (_e) {}
           if (!target) {
             const needle = selectorHint.toLowerCase();
-            const inputs = deepFindAll(document, "input, textarea, [role='searchbox'], [role='textbox'], [contenteditable='true']").filter(isVis);
+            const inputs = deepFindAll(roots, "input, textarea, [role='searchbox'], [role='textbox'], [contenteditable='true']").filter(isVis);
             target = inputs.find((el) =>
               (el.getAttribute("placeholder") || "").toLowerCase().includes(needle) ||
               (el.getAttribute("aria-label") || "").toLowerCase().includes(needle) ||
@@ -240,7 +247,7 @@ async function handleBridgeCommand(msg) {
         }
         if (!target) {
           const searchCandidates = deepFindAll(
-            document,
+            roots,
             "ytmusic-search-box input#input, input#search, input[name='search_query'], input[type='search'], [role='searchbox'], input[placeholder*='Search' i], input[aria-label*='Search' i], input[type='text'], input:not([type])"
           ).filter(isVis);
           target = searchCandidates[0] || null;
@@ -248,12 +255,12 @@ async function handleBridgeCommand(msg) {
         if (!target) {
           // On YouTube Music, search input stays collapsed behind a search icon button on narrow screens.
           const openSearchBtn = deepFindAll(
-            document,
+            roots,
             "ytmusic-search-box button, ytmusic-search-box tp-yt-paper-icon-button, button[aria-label*='Search' i]"
           ).filter(isVis)[0];
           if (openSearchBtn) openSearchBtn.click();
           const retry = deepFindAll(
-            document,
+            collectRoots(document),
             "ytmusic-search-box input#input, input[placeholder*='Search' i], input[type='search']"
           ).filter(isVis);
           target = retry[0] || null;
@@ -295,30 +302,37 @@ async function handleBridgeCommand(msg) {
     const res = await execInTab(
       tab.id,
       async (selectorHint, timeout) => {
-        function deepFindAll(root, selector) {
-          const out = [...root.querySelectorAll(selector)];
+        function collectRoots(root, out = []) {
+          out.push(root);
           for (const h of root.querySelectorAll("*")) {
-            if (h.shadowRoot) out.push(...deepFindAll(h.shadowRoot, selector));
+            if (h.shadowRoot) collectRoots(h.shadowRoot, out);
           }
+          return out;
+        }
+        function deepFindAll(roots, selector) {
+          const out = [];
+          for (const r of roots) out.push(...r.querySelectorAll(selector));
           return out;
         }
         const isVis = (el) => {
           const r = el.getBoundingClientRect();
+          if (r.width <= 4 || r.height <= 4) return false;
           const st = getComputedStyle(el);
-          return r.width > 4 && r.height > 4 && st.display !== "none" && st.visibility !== "hidden";
+          return st.display !== "none" && st.visibility !== "hidden";
         };
         const findOne = () => {
+          const roots = collectRoots(document);
           if (/^\d+$/.test(selectorHint)) {
-            const byIdx = deepFindAll(document, `[data-omalexy-idx='${selectorHint}']`).filter(isVis);
+            const byIdx = deepFindAll(roots, `[data-omalexy-idx='${selectorHint}']`).filter(isVis);
             if (byIdx.length) return byIdx[0];
           }
           try {
-            const direct = deepFindAll(document, selectorHint).filter(isVis);
+            const direct = deepFindAll(roots, selectorHint).filter(isVis);
             if (direct.length) return direct[0];
           } catch (_e) {}
           const needle = selectorHint.toLowerCase();
           const clickables = deepFindAll(
-            document,
+            roots,
             "button, a[href], [role='button'], ytmusic-play-button-renderer, input[type='submit']"
           ).filter(isVis);
           return clickables.find((el) => {
@@ -357,17 +371,23 @@ async function handleBridgeCommand(msg) {
       tab.id,
       async (q) => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-        function deepFindAll(root, selector) {
-          const out = [...root.querySelectorAll(selector)];
+        function collectRoots(root, out = []) {
+          out.push(root);
           for (const h of root.querySelectorAll("*")) {
-            if (h.shadowRoot) out.push(...deepFindAll(h.shadowRoot, selector));
+            if (h.shadowRoot) collectRoots(h.shadowRoot, out);
           }
+          return out;
+        }
+        function deepFindAll(roots, selector) {
+          const out = [];
+          for (const r of roots) out.push(...r.querySelectorAll(selector));
           return out;
         }
         const isVis = (el) => {
           const r = el.getBoundingClientRect();
+          if (r.width <= 4 || r.height <= 4) return false;
           const st = getComputedStyle(el);
-          return r.width > 4 && r.height > 4 && st.display !== "none" && st.visibility !== "hidden";
+          return st.display !== "none" && st.visibility !== "hidden";
         };
         const setAndSubmit = (input) => {
           input.focus();
@@ -392,14 +412,15 @@ async function handleBridgeCommand(msg) {
         if (host.includes("music.youtube.com")) {
           const curSearch = new URLSearchParams(location.search).get("q") || "";
           if (curSearch.toLowerCase() !== q.toLowerCase()) {
-            let input = deepFindAll(document, "ytmusic-search-box input#input, input[placeholder*='Search' i]").filter(isVis)[0];
+            const initialRoots = collectRoots(document);
+            let input = deepFindAll(initialRoots, "ytmusic-search-box input#input, input[placeholder*='Search' i]").filter(isVis)[0];
             if (!input) {
-              const toggleBtn = deepFindAll(document, "ytmusic-search-box button, ytmusic-search-box tp-yt-paper-icon-button, button[aria-label*='Search' i]").filter(isVis)[0];
+              const toggleBtn = deepFindAll(initialRoots, "ytmusic-search-box button, ytmusic-search-box tp-yt-paper-icon-button, button[aria-label*='Search' i]").filter(isVis)[0];
               if (toggleBtn) {
                 toggleBtn.click();
                 await sleep(180);
               }
-              input = deepFindAll(document, "ytmusic-search-box input#input, input[placeholder*='Search' i]").filter(isVis)[0];
+              input = deepFindAll(collectRoots(document), "ytmusic-search-box input#input, input[placeholder*='Search' i]").filter(isVis)[0];
             }
             if (input) {
               setAndSubmit(input);
@@ -419,8 +440,9 @@ async function handleBridgeCommand(msg) {
           const clickYtmPlay = async () => {
             const deadline = Date.now() + 8000;
             while (Date.now() < deadline) {
+              const roots = collectRoots(document);
               const cardBtn = deepFindAll(
-                document,
+                roots,
                 "ytmusic-card-shelf-renderer button[aria-label*='Play' i], ytmusic-card-shelf-renderer ytmusic-play-button-renderer #button, ytmusic-card-shelf-renderer ytmusic-play-button-renderer"
               ).filter(isVis)[0];
               if (cardBtn) {
@@ -430,7 +452,7 @@ async function handleBridgeCommand(msg) {
                 cardBtn.click();
                 return { ok: true, played: title };
               }
-              const row = deepFindAll(document, "ytmusic-shelf-renderer ytmusic-responsive-list-item-renderer, ytmusic-responsive-list-item-renderer").filter(isVis)[0];
+              const row = deepFindAll(roots, "ytmusic-shelf-renderer ytmusic-responsive-list-item-renderer, ytmusic-responsive-list-item-renderer").filter(isVis)[0];
               if (row) {
                 row.scrollIntoView({ block: "center" });
                 row.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
@@ -446,7 +468,7 @@ async function handleBridgeCommand(msg) {
                   return { ok: true, played: title };
                 }
               }
-              await sleep(140);
+              await sleep(200);
             }
             return { ok: false, error: "timed out waiting for YouTube Music results" };
           };
@@ -456,7 +478,7 @@ async function handleBridgeCommand(msg) {
         if (host.includes("youtube.com")) {
           const curQ = new URLSearchParams(location.search).get("search_query") || "";
           if (curQ.toLowerCase() !== q.toLowerCase()) {
-            const input = deepFindAll(document, "input[name='search_query'], input#search").filter(isVis)[0];
+            const input = deepFindAll(collectRoots(document), "input[name='search_query'], input#search").filter(isVis)[0];
             if (input) {
               setAndSubmit(input);
               await sleep(450);
@@ -467,20 +489,20 @@ async function handleBridgeCommand(msg) {
           }
           const deadline = Date.now() + 7000;
           while (Date.now() < deadline) {
-            const firstVid = deepFindAll(document, "ytd-video-renderer a#video-title").filter(isVis)[0];
+            const firstVid = deepFindAll(collectRoots(document), "ytd-video-renderer a#video-title").filter(isVis)[0];
             if (firstVid) {
               const title = (firstVid.textContent || q).trim();
               firstVid.click();
               return { ok: true, played: title };
             }
-            await sleep(140);
+            await sleep(200);
           }
           return { ok: false, error: "timed out waiting for YouTube results" };
         }
 
         // Generic website search + click first result
         const genericInput = deepFindAll(
-          document,
+          collectRoots(document),
           "input[type='search'], [role='searchbox'], input[placeholder*='Search' i], input[aria-label*='Search' i], input[type='text'], input:not([type])"
         ).filter(isVis)[0];
         if (!genericInput) return { ok: false, error: "no search bar found on page" };
@@ -497,22 +519,29 @@ async function handleBridgeCommand(msg) {
         tab.id,
         async (q) => {
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-          function deepFindAll(root, selector) {
-            const out = [...root.querySelectorAll(selector)];
+          function collectRoots(root, out = []) {
+            out.push(root);
             for (const h of root.querySelectorAll("*")) {
-              if (h.shadowRoot) out.push(...deepFindAll(h.shadowRoot, selector));
+              if (h.shadowRoot) collectRoots(h.shadowRoot, out);
             }
+            return out;
+          }
+          function deepFindAll(roots, selector) {
+            const out = [];
+            for (const r of roots) out.push(...r.querySelectorAll(selector));
             return out;
           }
           const isVis = (el) => {
             const r = el.getBoundingClientRect();
+            if (r.width <= 4 || r.height <= 4) return false;
             const st = getComputedStyle(el);
-            return r.width > 4 && r.height > 4 && st.display !== "none" && st.visibility !== "hidden";
+            return st.display !== "none" && st.visibility !== "hidden";
           };
           const deadline = Date.now() + 8000;
           while (Date.now() < deadline) {
+            const roots = collectRoots(document);
             const btn = deepFindAll(
-              document,
+              roots,
               "ytmusic-card-shelf-renderer button[aria-label*='Play' i], ytmusic-card-shelf-renderer ytmusic-play-button-renderer #button, ytmusic-card-shelf-renderer ytmusic-play-button-renderer, ytd-video-renderer a#video-title"
             ).filter(isVis)[0];
             if (btn) {
@@ -524,7 +553,7 @@ async function handleBridgeCommand(msg) {
               btn.click();
               return { ok: true, played: title || q };
             }
-            const row = deepFindAll(document, "ytmusic-shelf-renderer ytmusic-responsive-list-item-renderer, ytmusic-responsive-list-item-renderer").filter(isVis)[0];
+            const row = deepFindAll(roots, "ytmusic-shelf-renderer ytmusic-responsive-list-item-renderer, ytmusic-responsive-list-item-renderer").filter(isVis)[0];
             if (row) {
               row.scrollIntoView({ block: "center" });
               row.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
@@ -535,7 +564,7 @@ async function handleBridgeCommand(msg) {
                 return { ok: true, played: title || q };
               }
             }
-            await sleep(140);
+            await sleep(200);
           }
           return { ok: false, error: "no playable result appeared" };
         },

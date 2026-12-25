@@ -89,6 +89,8 @@ private:
 
     // SCO loopback state
     QTimer m_scoRetryTimer;
+    QTimer m_telephonyRefreshTimer;
+    QTimer m_bluezRefreshTimer;
     int m_scoRetryCount = 0;
     bool m_wantAudioBridge = false;
     bool m_pendingTransferToLaptop = false;

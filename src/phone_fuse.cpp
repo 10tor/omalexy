@@ -303,11 +303,24 @@ void PhoneFuse::invalidatePath(const QString &virtualPath) {
 }
 
 void PhoneFuse::cacheStatLocked(const QString &virtualPath, bool exists, const Entry &entry, qint64 ttlMs) {
+    constexpr int kMaxStatCacheEntries = 2048;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const QString norm = normalizeVirtualPath(virtualPath);
+    if (!m_statCache.contains(norm) && m_statCache.size() >= kMaxStatCacheEntries) {
+        for (auto it = m_statCache.begin(); it != m_statCache.end();) {
+            if (it->expiresAtMs <= now)
+                it = m_statCache.erase(it);
+            else
+                ++it;
+        }
+        if (m_statCache.size() >= kMaxStatCacheEntries)
+            m_statCache.clear();
+    }
     CachedStat cs;
     cs.exists = exists;
     cs.entry = entry;
-    cs.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + ttlMs;
-    m_statCache.insert(normalizeVirtualPath(virtualPath), cs);
+    cs.expiresAtMs = now + ttlMs;
+    m_statCache.insert(norm, cs);
 }
 
 int PhoneFuse::mapRpcError(const QJsonObject &resp) {
@@ -436,9 +449,21 @@ int PhoneFuse::vfsReadDir(const QString &virtualPath, QVector<Entry> *entriesOut
                 : (norm + QStringLiteral("/") + e.name);
             cacheStatLocked(childPath, true, e, kStatCacheTtlMs);
         }
+        constexpr int kMaxDirCacheEntries = 256;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (!m_dirCache.contains(norm) && m_dirCache.size() >= kMaxDirCacheEntries) {
+            for (auto it = m_dirCache.begin(); it != m_dirCache.end();) {
+                if (it->expiresAtMs <= nowMs)
+                    it = m_dirCache.erase(it);
+                else
+                    ++it;
+            }
+            if (m_dirCache.size() >= kMaxDirCacheEntries)
+                m_dirCache.clear();
+        }
         CachedDir cd;
         cd.entries = list;
-        cd.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + kDirCacheTtlMs;
+        cd.expiresAtMs = nowMs + kDirCacheTtlMs;
         m_dirCache.insert(norm, cd);
     }
 

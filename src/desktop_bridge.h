@@ -3,6 +3,7 @@
 #include <QByteArray>
 #include <QDBusMessage>
 #include <QFileSystemWatcher>
+#include <QMutex>
 #include <QObject>
 #include <QProcess>
 #include <QSet>
@@ -10,6 +11,7 @@
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
+#include <atomic>
 #include <functional>
 
 class DesktopBridge : public QObject {
@@ -51,7 +53,7 @@ public:
     QString adbStatus() const { return m_adbStatus; }
     QVariantList adbDevices() const { return m_adbDevices; }
     QVariantList customCommands() const { return m_customCommands; }
-    QString activeMediaSummary() const { return m_activeMediaSummary; }
+    QString activeMediaSummary() const;
 
     void setClipboardSyncEnabled(bool enabled);
     void setClipboardText(const QString &text);
@@ -265,4 +267,14 @@ private:
     quint64 m_prevCpuIdle = 0;
     qint64 m_lastCpuSampleMs = 0;
     int m_lastCpuPercent = 0;
+
+    mutable QList<OmarchyMenuItem> m_omarchyMenuCache;
+    mutable qint64 m_omarchyMenuCacheMs = 0;
+    mutable QVariantList m_monitorsCache;
+    mutable qint64 m_monitorsCacheMs = 0;
+    mutable QMutex m_statsMutex;
+    mutable QMutex m_mediaMutex;
+    std::atomic<bool> m_liveScreenFlag{false};
+    std::atomic<bool> m_omarchyAvailableFlag{false};
+    std::atomic<bool> m_grimAvailableFlag{false};
 };

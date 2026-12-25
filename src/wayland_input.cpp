@@ -235,8 +235,10 @@ bool WaylandInput::ensureVirtualKeyboard() {
 
     if (!m_xkbContext)
         m_xkbContext = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (m_xkbContext && !m_xkbKeymap)
+    if (m_xkbContext && !m_xkbKeymap) {
         m_xkbKeymap = xkb_keymap_new_from_names(m_xkbContext, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
+        m_keymapCache.clear();
+    }
     if (m_xkbKeymap && !m_xkbState)
         m_xkbState = xkb_state_new(m_xkbKeymap);
     if (!m_xkbKeymap || !m_xkbState)
@@ -340,8 +342,139 @@ void WaylandInput::scroll(double dx, double dy) {
     wl_display_flush(m_display);
 }
 
+bool WaylandInput::findKeycodeForKeySym(uint32_t sym, uint32_t *evdevOut, bool *needsShift) const {
+    if (!m_xkbKeymap || sym == 0)
+        return false;
+    auto it = m_keymapCache.constFind(sym);
+    if (it != m_keymapCache.constEnd()) {
+        if (!it->found)
+            return false;
+        *evdevOut = it->evdev;
+        *needsShift = it->needsShift;
+        return true;
+    }
+    const int minKey = xkb_keymap_min_keycode(m_xkbKeymap);
+    const int maxKey = xkb_keymap_max_keycode(m_xkbKeymap);
+    for (int key = minKey; key <= maxKey; ++key) {
+        const int levels = qMin<int>(static_cast<int>(xkb_keymap_num_levels_for_key(m_xkbKeymap, key, 0)), 2);
+        for (int level = 0; level < levels; ++level) {
+            const xkb_keysym_t *syms = nullptr;
+            const int count = xkb_keymap_key_get_syms_by_level(m_xkbKeymap, key, 0, level, &syms);
+            if (count > 0 && syms && static_cast<uint32_t>(syms[0]) == sym) {
+                if (key <= 8) {
+                    m_keymapCache.insert(sym, KeyMapping{0, false, false});
+                    return false;
+                }
+                const KeyMapping mapping{static_cast<uint32_t>(key - 8), level == 1, true};
+                m_keymapCache.insert(sym, mapping);
+                *evdevOut = mapping.evdev;
+                *needsShift = mapping.needsShift;
+                return true;
+            }
+        }
+    }
+    m_keymapCache.insert(sym, KeyMapping{0, false, false});
+    return false;
+}
+
+bool WaylandInput::sendKeyWithVirtualKeyboard(const QString &keyName, const QStringList &modifiers) {
+    ensureConnected();
+    if (!ensureVirtualKeyboard())
+        return false;
+
+    const QString mapped = mapWtypeKey(keyName);
+    uint32_t sym = 0;
+    if (keyName.size() == 1) {
+        const ushort code = keyName[0].unicode();
+        if (code >= 0x20 && code <= 0x7e)
+            sym = code;
+    }
+    if (sym == 0)
+        sym = static_cast<uint32_t>(xkb_keysym_from_name(mapped.toUtf8().constData(), XKB_KEYSYM_NO_FLAGS));
+    if (sym == 0 || sym == XKB_KEY_NoSymbol)
+        return false;
+
+    uint32_t keycode = 0;
+    bool needsShift = false;
+    if (!findKeycodeForKeySym(sym, &keycode, &needsShift))
+        return false;
+
+    QList<uint32_t> pressed;
+    auto press = [&](uint32_t code) {
+        if (m_pressedKeys.contains(code) || pressed.contains(code))
+            return;
+        sendRawKeyInternal(code, true, false);
+        pressed.append(code);
+    };
+    for (const QString &mod : modifiers) {
+        const QString lower = mod.trimmed().toLower();
+        if (lower == QLatin1String("ctrl"))
+            press(29);
+        else if (lower == QLatin1String("alt"))
+            press(56);
+        else if (lower == QLatin1String("shift"))
+            press(42);
+        else if (lower == QLatin1String("super") || lower == QLatin1String("logo"))
+            press(125);
+    }
+    if (needsShift)
+        press(42);
+    sendRawKeyInternal(keycode, true, false);
+    sendRawKeyInternal(keycode, false, false);
+    for (int i = pressed.size() - 1; i >= 0; --i)
+        sendRawKeyInternal(pressed.at(i), false, false);
+    wl_display_flush(m_display);
+    return true;
+}
+
+bool WaylandInput::sendTextWithVirtualKeyboard(const QString &text) {
+    ensureConnected();
+    if (!ensureVirtualKeyboard())
+        return false;
+
+    struct KeyAction {
+        uint32_t keycode;
+        bool shift;
+    };
+    QList<KeyAction> actions;
+    actions.reserve(text.size());
+    for (const QChar ch : text) {
+        uint32_t sym = 0;
+        const ushort code = ch.unicode();
+        if (ch == QLatin1Char('\n') || ch == QLatin1Char('\r'))
+            sym = XKB_KEY_Return;
+        else if (ch == QLatin1Char('\t'))
+            sym = XKB_KEY_Tab;
+        else if (code >= 0x20 && code <= 0x7e)
+            sym = code;
+        else
+            return false;
+
+        uint32_t keycode = 0;
+        bool shift = false;
+        if (!findKeycodeForKeySym(sym, &keycode, &shift))
+            return false;
+        actions.append({keycode, shift});
+    }
+
+    const bool shiftAlreadyHeld = m_pressedKeys.contains(42);
+    for (const KeyAction &action : actions) {
+        const bool toggleShift = action.shift && !shiftAlreadyHeld;
+        if (toggleShift)
+            sendRawKeyInternal(42, true, false);
+        sendRawKeyInternal(action.keycode, true, false);
+        sendRawKeyInternal(action.keycode, false, false);
+        if (toggleShift)
+            sendRawKeyInternal(42, false, false);
+    }
+    wl_display_flush(m_display);
+    return true;
+}
+
 void WaylandInput::sendText(const QString &text) {
     if (text.isEmpty())
+        return;
+    if (sendTextWithVirtualKeyboard(text))
         return;
     const QString &wtype = cachedWtypePath();
     if (wtype.isEmpty())
@@ -349,20 +482,28 @@ void WaylandInput::sendText(const QString &text) {
     auto *proc = new QProcess(this);
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             proc, &QObject::deleteLater);
-    // Read UTF-8 text from stdin (`-`) so leading dashes, spaces, and symbols
-    // are never interpreted as CLI flags.
-    proc->start(wtype, {"-"});
-    if (proc->waitForStarted(200)) {
+    connect(proc, &QProcess::errorOccurred, proc, [proc](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            proc->deleteLater();
+    });
+    // Write from the started() signal instead of blocking the GUI thread in
+    // waitForStarted(), which used to stall remote typing for every chunk.
+    connect(proc, &QProcess::started, proc, [proc, text]() {
+        // Read UTF-8 text from stdin (`-`) so leading dashes, spaces, and symbols
+        // are never interpreted as CLI flags.
         proc->write(text.toUtf8());
         proc->closeWriteChannel();
-    } else {
-        proc->deleteLater();
-    }
+    });
+    proc->start(wtype, {"-"});
 }
 
 void WaylandInput::sendKey(const QString &keyName, const QStringList &modifiers) {
+    if (keyName.isEmpty())
+        return;
+    if (sendKeyWithVirtualKeyboard(keyName, modifiers))
+        return;
     const QString &wtype = cachedWtypePath();
-    if (wtype.isEmpty() || keyName.isEmpty())
+    if (wtype.isEmpty())
         return;
 
     QStringList args;
@@ -393,6 +534,10 @@ void WaylandInput::sendKey(const QString &keyName, const QStringList &modifiers)
 }
 
 void WaylandInput::sendRawKey(uint32_t evdevKeycode, bool pressed) {
+    sendRawKeyInternal(evdevKeycode, pressed, true);
+}
+
+void WaylandInput::sendRawKeyInternal(uint32_t evdevKeycode, bool pressed, bool flush) {
     if (evdevKeycode == 0 || evdevKeycode > 767)
         return;
     ensureConnected();
@@ -415,7 +560,8 @@ void WaylandInput::sendRawKey(uint32_t evdevKeycode, bool pressed) {
     const uint32_t group = xkb_state_serialize_layout(m_xkbState, XKB_STATE_LAYOUT_EFFECTIVE);
     wl_proxy_marshal_flags(m_keyboard, 2, nullptr, ver, 0,
                            depressed, latched, locked, group);
-    wl_display_flush(m_display);
+    if (flush)
+        wl_display_flush(m_display);
 }
 
 void WaylandInput::releaseAllKeys() {
@@ -423,5 +569,6 @@ void WaylandInput::releaseAllKeys() {
         return;
     const QList<uint32_t> held = m_pressedKeys.values();
     for (uint32_t code : held)
-        sendRawKey(code, false);
+        sendRawKeyInternal(code, false, false);
+    wl_display_flush(m_display);
 }

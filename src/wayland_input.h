@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -36,7 +37,17 @@ public:
     void releaseAllKeys();
 
 private:
+    struct KeyMapping {
+        uint32_t evdev = 0;
+        bool needsShift = false;
+        bool found = false;
+    };
+
     bool ensureVirtualKeyboard();
+    bool findKeycodeForKeySym(uint32_t sym, uint32_t *evdevOut, bool *needsShift) const;
+    bool sendKeyWithVirtualKeyboard(const QString &keyName, const QStringList &modifiers);
+    bool sendTextWithVirtualKeyboard(const QString &text);
+    void sendRawKeyInternal(uint32_t evdevKeycode, bool pressed, bool flush);
     static void registryGlobal(void *data, struct wl_registry *registry,
                                uint32_t name, const char *interface, uint32_t version);
     static void registryGlobalRemove(void *data, struct wl_registry *registry, uint32_t name);
@@ -52,5 +63,6 @@ private:
     struct xkb_context *m_xkbContext = nullptr;
     struct xkb_keymap *m_xkbKeymap = nullptr;
     struct xkb_state *m_xkbState = nullptr;
+    mutable QHash<uint32_t, KeyMapping> m_keymapCache;
     QSet<uint32_t> m_pressedKeys;
 };

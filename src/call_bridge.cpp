@@ -97,6 +97,12 @@ CallBridge::CallBridge(QObject *parent) : QObject(parent) {
 
     m_scoRetryTimer.setInterval(350);
     connect(&m_scoRetryTimer, &QTimer::timeout, this, &CallBridge::tryStartScoLoopbacks);
+    m_telephonyRefreshTimer.setSingleShot(true);
+    m_telephonyRefreshTimer.setInterval(150);
+    connect(&m_telephonyRefreshTimer, &QTimer::timeout, this, &CallBridge::refreshTelephonyState);
+    m_bluezRefreshTimer.setSingleShot(true);
+    m_bluezRefreshTimer.setInterval(150);
+    connect(&m_bluezRefreshTimer, &QTimer::timeout, this, &CallBridge::refreshBluezState);
 
     if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
         return;
@@ -148,11 +154,13 @@ CallBridge::~CallBridge() {
 }
 
 void CallBridge::onTelephonyChanged(const QDBusMessage &) {
-    refreshTelephonyState();
+    if (!m_telephonyRefreshTimer.isActive())
+        m_telephonyRefreshTimer.start();
 }
 
 void CallBridge::onBluezChanged(const QDBusMessage &) {
-    refreshBluezState();
+    if (!m_bluezRefreshTimer.isActive())
+        m_bluezRefreshTimer.start();
 }
 
 void CallBridge::refreshBluezState() {
