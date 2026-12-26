@@ -1,5 +1,6 @@
 // omalexy — wireless multi-device & Omarchy companion bridge.
 
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
@@ -129,6 +130,48 @@ int main(int argc, char *argv[]) {
             ipcAction = QStringLiteral("yield_or_raise");
         else if (argv[i][0] != '-' && QFileInfo::exists(QString::fromUtf8(argv[i])))
             ipcAction = QStringLiteral("send_file:") + QFileInfo(QString::fromUtf8(argv[i])).absoluteFilePath();
+    }
+
+    if (daemonMode) {
+        // The daemon is a QGuiApplication (Wayland clipboard sync), but it
+        // can be started before the compositor creates its socket, where Qt
+        // aborts with a core dump. Wait briefly for a display socket, then
+        // fail cleanly so systemd supervision retries.
+        const QString waylandDisplay = qEnvironmentVariable("WAYLAND_DISPLAY");
+        const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+        const QString x11Display = qEnvironmentVariable("DISPLAY");
+        auto displayReady = [&]() {
+            if (!waylandDisplay.isEmpty()) {
+                const QString socketPath = QFileInfo(waylandDisplay).isAbsolute() || runtimeDir.isEmpty()
+                    ? waylandDisplay
+                    : runtimeDir + QLatin1Char('/') + waylandDisplay;
+                if (QFileInfo::exists(socketPath))
+                    return true;
+            }
+            if (!x11Display.isEmpty()) {
+                const int colon = x11Display.indexOf(QLatin1Char(':'));
+                if (colon >= 0) {
+                    QString numStr = x11Display.mid(colon + 1);
+                    const int dot = numStr.indexOf(QLatin1Char('.'));
+                    if (dot >= 0)
+                        numStr = numStr.left(dot);
+                    bool ok = false;
+                    const int num = numStr.toInt(&ok);
+                    if (ok && QFileInfo::exists(QStringLiteral("/tmp/.X11-unix/X%1").arg(num)))
+                        return true;
+                }
+            }
+            return false;
+        };
+        QElapsedTimer deadline;
+        deadline.start();
+        while (!displayReady() && deadline.elapsed() < 30000)
+            QThread::msleep(200);
+        if (!displayReady()) {
+            // No QGuiApplication exists yet, so qWarning may not reach stderr.
+            std::fprintf(stderr, "omalexy: no display available for daemon; exiting for supervision restart\n");
+            return 1;
+        }
     }
 
     QGuiApplication app(argc, argv);
