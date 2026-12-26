@@ -26,7 +26,9 @@ namespace {
 
 constexpr qint64 kStatCacheTtlMs = 2000;
 constexpr qint64 kDirCacheTtlMs = 2000;
-constexpr qint64 kIoChunkBytes = 128 * 1024;
+constexpr qint64 kIoChunkBytes = 512 * 1024;
+constexpr qint64 kReadCacheTtlMs = 2000;
+constexpr int kMaxReadCacheEntries = 4;
 
 QString defaultFolioBookmarksPath() {
     return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + QStringLiteral("/folio/bookmarks.json");
@@ -293,6 +295,7 @@ void PhoneFuse::invalidateAllCaches() {
     QMutexLocker lock(&m_cacheMutex);
     m_statCache.clear();
     m_dirCache.clear();
+    m_readCache.clear();
 }
 
 void PhoneFuse::invalidatePath(const QString &virtualPath) {
@@ -302,6 +305,7 @@ void PhoneFuse::invalidatePath(const QString &virtualPath) {
     m_statCache.remove(norm);
     m_dirCache.remove(norm);
     m_dirCache.remove(parent);
+    m_readCache.remove(norm);
 }
 
 void PhoneFuse::cacheStatLocked(const QString &virtualPath, bool exists, const Entry &entry, qint64 ttlMs) {
@@ -479,16 +483,70 @@ int PhoneFuse::vfsReadDir(const QString &virtualPath, QVector<Entry> *entriesOut
 int PhoneFuse::vfsRead(const QString &virtualPath, qint64 offset, qint64 length, QByteArray *dataOut) {
     if (!m_rpc)
         return -ENOTCONN;
+    if (offset < 0 || length < 0)
+        return -EINVAL;
+    if (length == 0) {
+        if (dataOut)
+            dataOut->clear();
+        return 0;
+    }
+
+    const QString norm = normalizeVirtualPath(virtualPath);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    {
+        QMutexLocker lock(&m_cacheMutex);
+        const auto it = m_readCache.constFind(norm);
+        if (it != m_readCache.constEnd() && it->expiresAtMs > now) {
+            const qint64 blockEnd = it->offset + it->data.size();
+            if (offset >= it->offset && offset < blockEnd
+                && (offset + length <= blockEnd || it->eof)) {
+                if (dataOut) {
+                    const qint64 rel = offset - it->offset;
+                    const qint64 avail = std::min<qint64>(length, blockEnd - offset);
+                    *dataOut = it->data.mid(static_cast<qsizetype>(rel), static_cast<qsizetype>(avail));
+                }
+                return 0;
+            }
+            if (it->eof && offset == blockEnd) {
+                if (dataOut)
+                    dataOut->clear();
+                return 0;
+            }
+        }
+    }
+
+    // Fetch a full read-ahead block (up to kIoChunkBytes) so sequential smaller
+    // kernel FUSE reads (e.g. 128 KiB) hit memory instead of a network RTT.
+    const qint64 fetchLen = (length < kIoChunkBytes) ? kIoChunkBytes : length;
     const QJsonObject resp = m_rpc(QJsonObject{
         {QStringLiteral("type"), QStringLiteral("fs.read")},
-        {QStringLiteral("path"), mapRemotePath(virtualPath)},
+        {QStringLiteral("path"), mapRemotePath(norm)},
         {QStringLiteral("offset"), offset},
-        {QStringLiteral("length"), length},
+        {QStringLiteral("length"), fetchLen},
     }, 12000);
     if (!resp.value(QStringLiteral("ok")).toBool())
         return mapRpcError(resp);
-    if (dataOut)
-        *dataOut = QByteArray::fromBase64(resp.value(QStringLiteral("dataBase64")).toString().toLatin1());
+    const QByteArray full = QByteArray::fromBase64(resp.value(QStringLiteral("dataBase64")).toString().toLatin1());
+    const bool eof = resp.value(QStringLiteral("eof")).toBool(full.size() < fetchLen);
+    if (fetchLen <= kIoChunkBytes) {
+        QMutexLocker lock(&m_cacheMutex);
+        const qint64 storeNow = QDateTime::currentMSecsSinceEpoch();
+        if (!m_readCache.contains(norm) && m_readCache.size() >= kMaxReadCacheEntries) {
+            for (auto it = m_readCache.begin(); it != m_readCache.end();) {
+                if (it->expiresAtMs <= storeNow)
+                    it = m_readCache.erase(it);
+                else
+                    ++it;
+            }
+            if (m_readCache.size() >= kMaxReadCacheEntries)
+                m_readCache.erase(m_readCache.begin());
+        }
+        m_readCache.insert(norm, CachedReadBlock{offset, full, eof, storeNow + kReadCacheTtlMs});
+    }
+    if (dataOut) {
+        const qint64 copyLen = std::min<qint64>(length, full.size());
+        *dataOut = (copyLen == full.size()) ? full : full.left(static_cast<qsizetype>(copyLen));
+    }
     return 0;
 }
 

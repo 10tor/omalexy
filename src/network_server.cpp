@@ -2575,7 +2575,7 @@ void NetworkServer::streamApkResponse(QTcpSocket *sock, bool headOnly, const QSt
     auto sendChunk = [sock, file, remaining, locker]() {
         if (!sock || sock->state() != QAbstractSocket::ConnectedState)
             return;
-        while (*remaining > 0 && sock->bytesToWrite() < kHttpStreamChunkBytes * 4) {
+        while (*remaining > 0 && sock->bytesToWrite() < kHttpStreamChunkBytes * 16) {
             const qint64 toRead = qMin(kHttpStreamChunkBytes, *remaining);
             const QByteArray chunk = file->read(toRead);
             if (chunk.isEmpty()) {
