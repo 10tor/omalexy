@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -99,20 +98,20 @@ fun OmarchyScreen(
         }
     }
 
-    LazyColumn(
+    val uniqueMenuItems = remember(menuItems) { menuItems.distinctBy { "${it.parent}:${it.id}" } }
+
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(p.canvasSoft)
             .statusBarsPadding(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 104.dp),
     ) {
-        item(key = "header") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
-            ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
         // Open Header
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -267,9 +266,14 @@ fun OmarchyScreen(
         }
 
         // Cardless Hairline-Divided Menu Rows
-            }
         }
-        if (menuItems.isEmpty()) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 124.dp),
+        ) {
+        if (uniqueMenuItems.isEmpty()) {
             item(key = "empty") {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Text(
@@ -282,10 +286,10 @@ fun OmarchyScreen(
                 }
             }
         } else {
-            itemsIndexed(
-                items = menuItems,
-                key = { idx, entry -> "$idx:${entry.parent}:${entry.id}" },
-            ) { _, entry ->
+            items(
+                items = uniqueMenuItems,
+                key = { entry -> "${entry.parent}:${entry.id}" },
+            ) { entry ->
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
@@ -399,6 +403,7 @@ fun OmarchyScreen(
                 }
                 HairlineDivider()
             }
+        }
         }
         }
     }
