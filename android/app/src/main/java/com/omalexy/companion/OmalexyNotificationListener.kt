@@ -108,6 +108,19 @@ class OmalexyNotificationListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         isListenerConnected = false
         listenerRef = null
+        if (activeCallKey != null) {
+            LinkService.instance?.sendPacket(
+                JSONObject()
+                    .put("type", "call.event")
+                    .put("state", "idle")
+                    .put("number", "")
+                    .put("displayName", "")
+                    .put("canAnswer", false)
+            )
+        }
+        clearActiveCall()
+        replyActions.clear()
+        recentSignatures.clear()
         super.onListenerDisconnected()
     }
 
@@ -181,33 +194,34 @@ class OmalexyNotificationListener : NotificationListenerService() {
         } else null
 
         val actions = notif.actions
+        val isCallCategory = notif.category == Notification.CATEGORY_CALL
         if (actions != null) {
             for (action in actions) {
                 if (!action.remoteInputs.isNullOrEmpty()) {
                     replyActions[sbn.key] = action
                     canReply = true
                 }
-                val cap = action.title?.toString()?.trim()?.lowercase().orEmpty()
-                if (cap in listOf("answer", "accept", "pick up", "receive", "reply with", "join")
-                    || (cap.contains("answer") && !cap.contains("decline"))
-                    || (cap.contains("accept") && !cap.contains("decline"))
-                ) {
-                    if (foundAnswer == null) foundAnswer = action.actionIntent
-                } else if (cap in listOf("decline", "reject", "hang up", "end call", "end", "dismiss", "cancel", "ignore")
-                    || cap.contains("decline") || cap.contains("hang up") || cap.contains("end call")
-                ) {
-                    if (foundDecline == null || cap != "dismiss")
-                        foundDecline = action.actionIntent
+                if (isCallCategory) {
+                    val cap = action.title?.toString()?.trim()?.lowercase().orEmpty()
+                    if (cap in listOf("answer", "accept", "pick up", "receive", "reply with", "join")
+                        || (cap.contains("answer") && !cap.contains("decline"))
+                        || (cap.contains("accept") && !cap.contains("decline"))
+                    ) {
+                        if (foundAnswer == null) foundAnswer = action.actionIntent
+                    } else if (cap in listOf("decline", "reject", "hang up", "end call", "end", "dismiss", "cancel", "ignore")
+                        || cap.contains("decline") || cap.contains("hang up") || cap.contains("end call")
+                    ) {
+                        if (foundDecline == null || cap != "dismiss")
+                            foundDecline = action.actionIntent
+                    }
                 }
             }
         }
 
         val hasActionableCallControls = foundAnswer != null || foundDecline != null || foundHangup != null
-        val isCallNotif = notif.category == Notification.CATEGORY_CALL ||
-            (foundAnswer != null && foundDecline != null)
         // Ignore secondary helper notifications (like Samsung "Call transcript" from Call Services)
         // that have CATEGORY_CALL but no answer/decline/hangup controls.
-        if (isCallNotif && hasActionableCallControls) {
+        if (isCallCategory && hasActionableCallControls) {
             activeCallKey = sbn.key
             callAnswerIntent = foundAnswer
             callDeclineIntent = foundDecline

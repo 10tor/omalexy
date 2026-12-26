@@ -62,9 +62,16 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.URL
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -172,6 +179,53 @@ class LinkService : Service() {
     private var lastCallDisplayName = ""
 
     private val incomingFiles = ConcurrentHashMap<String, Pair<OutputStream, String>>()
+    private val cameraGen = AtomicLong(0L)
+    private val wifiMicLock = Any()
+    private val wifiMicGen = AtomicLong(0L)
+    private val tokenKeyLock = Any()
+    @Volatile
+    private var cachedTokenKey: SecretKey? = null
+    private val unlockRateLock = Any()
+    private var fsUnlockFailures = 0
+    private var fsUnlockLockedUntilMs = 0L
+    private var cameraUnlockFailures = 0
+    private var cameraUnlockLockedUntilMs = 0L
+
+    private fun checkUnlockBackoff(isCamera: Boolean): Long = synchronized(unlockRateLock) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val until = if (isCamera) cameraUnlockLockedUntilMs else fsUnlockLockedUntilMs
+        if (until > now) ((until - now) + 999L) / 1000L else 0L
+    }
+
+    private fun recordUnlockFailure(isCamera: Boolean): Long = synchronized(unlockRateLock) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (isCamera) {
+            cameraUnlockFailures++
+            if (cameraUnlockFailures >= 5) {
+                cameraUnlockLockedUntilMs = now + 30_000L
+                cameraUnlockFailures = 0
+                return 30L
+            }
+        } else {
+            fsUnlockFailures++
+            if (fsUnlockFailures >= 5) {
+                fsUnlockLockedUntilMs = now + 30_000L
+                fsUnlockFailures = 0
+                return 30L
+            }
+        }
+        0L
+    }
+
+    private fun resetUnlockFailures(isCamera: Boolean) = synchronized(unlockRateLock) {
+        if (isCamera) {
+            cameraUnlockFailures = 0
+            cameraUnlockLockedUntilMs = 0L
+        } else {
+            fsUnlockFailures = 0
+            fsUnlockLockedUntilMs = 0L
+        }
+    }
 
     private var cameraDevice: CameraDevice? = null
     private var cameraSession: CameraCaptureSession? = null
@@ -325,10 +379,10 @@ class LinkService : Service() {
         clipboardManager?.addPrimaryClipChangedListener(clipListener)
 
         ContextCompat.registerReceiver(
-            this, batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_EXPORTED
+            this, batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED
         )
         ContextCompat.registerReceiver(
-            this, callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED
+            this, callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
         registerWifiCallback()
@@ -444,7 +498,7 @@ class LinkService : Service() {
                     description = "High-priority alerts to approve sudo and voice commands with fingerprint"
                     enableVibration(true)
                     vibrationPattern = longArrayOf(0L, 180L, 90L, 180L)
-                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                    lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
                 }
             )
         }
@@ -571,9 +625,61 @@ class LinkService : Service() {
         }
     }
 
+    private fun getOrCreateTokenKey(): SecretKey {
+        cachedTokenKey?.let { return it }
+        synchronized(tokenKeyLock) {
+            cachedTokenKey?.let { return it }
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val existing = ks.getKey("omalexy_token_key", null) as? SecretKey
+            if (existing != null) {
+                cachedTokenKey = existing
+                return existing
+            }
+            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            val spec = KeyGenParameterSpec.Builder(
+                "omalexy_token_key",
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            kg.init(spec)
+            return kg.generateKey().also { cachedTokenKey = it }
+        }
+    }
+
+    private fun encryptSecret(plain: String): String? = try {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateTokenKey())
+        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        val ctB64 = Base64.encodeToString(ct, Base64.NO_WRAP)
+        "v1:$ivB64:$ctB64"
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun readSecretPref(prefs: android.content.SharedPreferences, key: String): String? {
+        val raw = prefs.getString(key, null) ?: return null
+        if (!raw.startsWith("v1:")) return raw
+        val parts = raw.split(':', limit = 3)
+        if (parts.size != 3) return null
+        return try {
+            val iv = Base64.decode(parts[1], Base64.NO_WRAP)
+            val ct = Base64.decode(parts[2], Base64.NO_WRAP)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateTokenKey(), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun loadSavedLaptops(): JSONArray {
         cachedSavedLaptops?.let { return it }
-        val raw = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("saved_laptops", null)
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val raw = readSecretPref(prefs, "saved_laptops")
         val parsed = try {
             if (raw.isNullOrBlank()) JSONArray() else JSONArray(raw)
         } catch (_: Exception) {
@@ -584,6 +690,7 @@ class LinkService : Service() {
     }
 
     private fun saveLaptopRecord(host: String, ip: String, port: Int, token: String, fp: String) {
+        if (token.isBlank()) return
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val arr = loadSavedLaptops()
         val updated = JSONArray()
@@ -602,14 +709,14 @@ class LinkService : Service() {
                 (fp.isBlank() && itemHost.equals(host, ignoreCase = true))
             if (!same) updated.put(item)
         }
-        prefs.edit()
+        val ed = prefs.edit()
             .putString("last_host", host)
             .putString("last_ip", ip)
             .putInt("last_port", port)
-            .putString("device_token", token)
             .putString("fingerprint", fp)
-            .putString("saved_laptops", updated.toString())
-            .apply()
+        encryptSecret(token)?.let { ed.putString("device_token", it) } ?: ed.remove("device_token")
+        encryptSecret(updated.toString())?.let { ed.putString("saved_laptops", it) } ?: ed.remove("saved_laptops")
+        ed.apply()
         cachedSavedLaptops = updated
         LinkState.savedHostHint.value = host
     }
@@ -625,7 +732,8 @@ class LinkService : Service() {
             val match = (fp.isNotBlank() && itemFp.equals(fp, ignoreCase = true)) || itemIp == ip
             if (!match) kept.put(item)
         }
-        val ed = prefs.edit().putString("saved_laptops", kept.toString())
+        val ed = prefs.edit()
+        encryptSecret(kept.toString())?.let { ed.putString("saved_laptops", it) } ?: ed.remove("saved_laptops")
         if (prefs.getString("last_ip", "") == ip || (fp.isNotBlank() && prefs.getString("fingerprint", "").equals(fp, true))) {
             ed.remove("device_token")
         }
@@ -634,9 +742,22 @@ class LinkService : Service() {
         LinkState.savedHostHint.value = lastSavedHost()
     }
 
+    fun forgetAllLaptops() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .remove("last_host")
+            .remove("last_ip")
+            .remove("last_port")
+            .remove("device_token")
+            .remove("fingerprint")
+            .remove("saved_laptops")
+            .apply()
+        cachedSavedLaptops = JSONArray()
+        LinkState.savedHostHint.value = ""
+    }
+
     fun hasSavedLaptop(): Boolean {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        return !prefs.getString("device_token", null).isNullOrEmpty() || loadSavedLaptops().length() > 0
+        return !readSecretPref(prefs, "device_token").isNullOrEmpty() || loadSavedLaptops().length() > 0
     }
 
     fun lastSavedHost(): String {
@@ -661,7 +782,7 @@ class LinkService : Service() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val lastFp = prefs.getString("fingerprint", "").orEmpty()
         val lastHost = prefs.getString("last_host", "").orEmpty()
-        val lastTok = prefs.getString("device_token", "").orEmpty()
+        val lastTok = readSecretPref(prefs, "device_token").orEmpty()
         if (lastTok.isNotBlank() && ((fingerprint.isNotBlank() && lastFp.equals(fingerprint, true))
                 || (host.isNotBlank() && lastHost.equals(host, true)))) {
             return lastTok
@@ -786,7 +907,7 @@ class LinkService : Service() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val lastIp = prefs.getString("last_ip", null)
         val lastPort = prefs.getInt("last_port", 45921)
-        val lastTok = prefs.getString("device_token", null)
+        val lastTok = readSecretPref(prefs, "device_token")
         val lastFp = prefs.getString("fingerprint", "").orEmpty()
 
         // 1. Discover current beacons on Wi-Fi first if possible; match by fingerprint/host so IP changes heal automatically.
@@ -855,7 +976,7 @@ class LinkService : Service() {
         LinkState.statusText.value = "Connecting to $ip:$port..."
         Thread {
             var mySock: SSLSocket? = null
-            var serverFp = expectedFingerprint
+            var serverFp = expectedFingerprint.lowercase()
             try {
                 val trustMgr = object : X509TrustManager {
                     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
@@ -863,8 +984,14 @@ class LinkService : Service() {
                         if (chain.isNullOrEmpty()) throw CertificateException("No certificate")
                         val digest = MessageDigest.getInstance("SHA-256").digest(chain[0].encoded)
                         val hex = digest.joinToString("") { "%02x".format(it) }
-                        if (expectedFingerprint.isNotEmpty() && !hex.equals(expectedFingerprint, ignoreCase = true)) {
-                            throw CertificateException("Certificate fingerprint mismatch")
+                        if (expectedFingerprint.isNotEmpty()) {
+                            val expectedBytes = expectedFingerprint.lowercase().toByteArray(Charsets.UTF_8)
+                            val actualBytes = hex.toByteArray(Charsets.UTF_8)
+                            if (!MessageDigest.isEqual(expectedBytes, actualBytes)) {
+                                throw CertificateException("Certificate fingerprint mismatch")
+                            }
+                        } else if (code.isBlank()) {
+                            throw CertificateException("Missing pinned certificate fingerprint")
                         }
                         serverFp = hex
                     }
@@ -874,26 +1001,46 @@ class LinkService : Service() {
                 val ctx = SSLContext.getInstance("TLS")
                 ctx.init(null, arrayOf<TrustManager>(trustMgr), null)
                 val sock = ctx.socketFactory.createSocket() as SSLSocket
+                val allowedProtos = sock.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
+                if (allowedProtos.isNotEmpty()) sock.enabledProtocols = allowedProtos
                 sock.tcpNoDelay = true
                 sock.keepAlive = true
                 sock.connect(InetSocketAddress(ip, port), 3500)
                 sock.startHandshake()
 
                 mySock = sock
-                socket = sock
-                outStream = DataOutputStream(BufferedOutputStream(sock.outputStream, 16 * 1024))
-                connectingNow = false
+                val published = synchronized(writeLock) {
+                    if (connectAttemptSeq.get() != myAttempt) {
+                        false
+                    } else {
+                        socket = sock
+                        outStream = DataOutputStream(BufferedOutputStream(sock.outputStream, 16 * 1024))
+                        connectingNow = false
+                        true
+                    }
+                }
+                if (!published) {
+                    return@Thread
+                }
 
                 val req = JSONObject()
                     .put("type", "pair.request")
                     .put("deviceId", deviceId())
                     .put("deviceName", friendlyDeviceName())
                     .put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
-                    .put("biometricEnrolled", isBiometricEnrolledForHost("", expectedFingerprint))
+                    .put("biometricEnrolled", isBiometricEnrolledForHost("", serverFp))
                 if (code.isNotEmpty()) req.put("code", code)
                 if (existingToken.isNotEmpty()) req.put("deviceToken", existingToken)
                 val savedSessionToken = LinkState.authToken.value
-                if (savedSessionToken.isNotEmpty()) req.put("authToken", savedSessionToken)
+                val pinnedFp = LinkState.pairedFingerprint.value
+                if (savedSessionToken.isNotEmpty() && pinnedFp.isNotBlank() &&
+                    MessageDigest.isEqual(
+                        serverFp.lowercase().toByteArray(Charsets.UTF_8),
+                        pinnedFp.lowercase().toByteArray(Charsets.UTF_8)
+                    )
+                ) {
+                    req.put("authToken", savedSessionToken)
+                }
 
                 writeFrameSync(req)
 
@@ -916,16 +1063,30 @@ class LinkService : Service() {
                     }
                 }
             } finally {
+                val sockToClose = mySock
+                synchronized(writeLock) {
+                    if (sockToClose != null && socket === sockToClose) {
+                        socket = null
+                        outStream = null
+                    }
+                }
+                try {
+                    sockToClose?.close()
+                } catch (_: Exception) {
+                }
                 if (connectAttemptSeq.get() == myAttempt) {
                     connectingNow = false
                     LinkState.reconnecting.value = false
                     LinkState.connected.value = false
                     LinkState.authPending.value = false
+                    LinkState.fileAccessUnlocked.value = false
+                    LinkState.cameraAccessUnlocked.value = false
                     LinkState.ptyOpen.value = false
                     LinkState.liveScreenActive.value = false
-        LinkState.watchConnected.value = false
-        LinkState.watchScreenActive.value = false
-        LinkState.watchScreenError.value = ""
+                    LinkState.watchConnected.value = false
+                    LinkState.watchScreenActive.value = false
+                    LinkState.watchScreenError.value = ""
+                    stopCameraStream()
                     updateNotification("Disconnected")
                     if (!userDisconnected && hasSavedLaptop()) {
                         scheduleReconnect()
@@ -946,9 +1107,12 @@ class LinkService : Service() {
             connectingNow = false
             LinkState.reconnecting.value = false
         }
-        val old = socket
-        socket = null
-        outStream = null
+        val old = synchronized(writeLock) {
+            val prev = socket
+            socket = null
+            outStream = null
+            prev
+        }
         controlTxQueue.clear()
         bulkTxQueue.clear()
         pendingScreenFrame.set(null)
@@ -968,12 +1132,13 @@ class LinkService : Service() {
         }
         LinkState.connected.value = false
         LinkState.authPending.value = false
+        LinkState.fileAccessUnlocked.value = false
+        LinkState.cameraAccessUnlocked.value = false
         if (manual) {
             LinkState.unlocked.value = false
             LinkState.authToken.value = ""
+            LinkState.pendingBioEnrollPassword.value = null
             LinkState.pendingPasswordTrust.set(false)
-            LinkState.fileAccessUnlocked.value = false
-            LinkState.cameraAccessUnlocked.value = false
         }
         stopCameraStream()
         LinkState.ptyOpen.value = false
@@ -1097,7 +1262,7 @@ class LinkService : Service() {
                     }
                 }
             }
-            "file.offer", "file.chunk", "file.complete",
+            "file.offer", "file.chunk", "file.complete", "file.cancel",
             "fs.list", "fs.stat", "fs.read", "fs.write", "fs.mkdir",
             "fs.unlink", "fs.rmdir", "fs.rename", "fs.truncate", "fs.download", "fs.unlock", "fs.lock",
             "camera.unlock", "camera.lock", "camera.stream", "clipboard.image", "system.screenshot_resp",
@@ -1166,53 +1331,73 @@ class LinkService : Service() {
         }
     }
 
-    fun sendUriFiles(uris: List<Uri>) {
-        Thread {
-            for (uri in uris) {
-                try {
-                    val (name, size) = PhoneHelpers.queryDisplayNameAndSize(this, uri)
-                    val id = UUID.randomUUID().toString()
-                    sendBulkPacket(
-                        JSONObject()
-                            .put("type", "file.offer")
-                            .put("id", id)
-                            .put("name", name)
-                            .put("size", if (size >= 0) size else 0L)
-                    )
-                    val mySock = socket ?: break
-                    var transferAborted = false
-                    contentResolver.openInputStream(uri)?.use { stream ->
-                        val buf = ByteArray(192 * 1024)
-                        while (true) {
-                            val n = stream.read(buf)
-                            if (n <= 0) break
-                            val slice = if (n == buf.size) buf.copyOf() else buf.copyOf(n)
-                            val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
-                            val waitStartMs = System.currentTimeMillis()
-                            while (bulkTxQueue.size > 4 && socket === mySock && txRunning && outStream != null) {
-                                if (System.currentTimeMillis() - waitStartMs > 5000L) {
-                                    transferAborted = true
-                                    break
-                                }
-                                Thread.sleep(10L)
-                            }
-                            if (transferAborted || socket !== mySock || !txRunning || outStream == null) {
+    private fun sendStreamFile(name: String, size: Long, openStream: () -> java.io.InputStream?) {
+        val mySock = socket
+        if (mySock == null || !txRunning || outStream == null) return
+        val id = UUID.randomUUID().toString()
+        sendBulkPacket(
+            JSONObject()
+                .put("type", "file.offer")
+                .put("id", id)
+                .put("name", name)
+                .put("size", if (size >= 0) size else 0L)
+        )
+        var transferAborted = false
+        try {
+            val stream = openStream()
+            if (stream == null) {
+                transferAborted = true
+            } else {
+                stream.use { input ->
+                    val buf = ByteArray(192 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        val slice = if (n == buf.size) buf.copyOf() else buf.copyOf(n)
+                        val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+                        val waitStartMs = System.currentTimeMillis()
+                        while (bulkTxQueue.size > 4 && socket === mySock && txRunning && outStream != null) {
+                            if (System.currentTimeMillis() - waitStartMs > 5000L) {
                                 transferAborted = true
                                 break
                             }
-                            sendBulkPacket(
-                                JSONObject()
-                                    .put("type", "file.chunk")
-                                    .put("id", id)
-                                    .put("dataBase64", b64)
-                            )
+                            Thread.sleep(10L)
                         }
+                        if (transferAborted || socket !== mySock || !txRunning || outStream == null) {
+                            transferAborted = true
+                            break
+                        }
+                        sendBulkPacket(
+                            JSONObject()
+                                .put("type", "file.chunk")
+                                .put("id", id)
+                                .put("dataBase64", b64)
+                        )
                     }
-                    if (!transferAborted && socket === mySock && txRunning) {
-                        sendBulkPacket(JSONObject().put("type", "file.complete").put("id", id))
-                    }
-                } catch (_: Exception) {
                 }
+            }
+        } catch (_: Exception) {
+            transferAborted = true
+        }
+        if (!transferAborted && socket === mySock && txRunning && outStream != null) {
+            sendBulkPacket(JSONObject().put("type", "file.complete").put("id", id))
+        } else if (socket === mySock && txRunning && outStream != null) {
+            sendBulkPacket(JSONObject().put("type", "file.cancel").put("id", id))
+        }
+    }
+
+    fun sendUriFiles(uris: List<Uri>) {
+        Thread {
+            for (uri in uris) {
+                val scheme = uri.scheme.orEmpty()
+                val authority = uri.authority.orEmpty()
+                if (scheme.equals("file", ignoreCase = true) ||
+                    authority.equals("$packageName.fileprovider", ignoreCase = true)
+                ) {
+                    continue
+                }
+                val (name, size) = PhoneHelpers.queryDisplayNameAndSize(this, uri)
+                sendStreamFile(name, size) { contentResolver.openInputStream(uri) }
             }
         }.start()
     }
@@ -1223,7 +1408,22 @@ class LinkService : Service() {
                 if (obj.optBoolean("ok")) {
                     val token = obj.optString("deviceToken")
                     val host = obj.optString("host", "Omarchy")
-                    saveLaptopRecord(host, ip, port, token, fingerprint)
+                    val prevFp = LinkState.pairedFingerprint.value
+                    val prevHost = LinkState.pairedHostName.value
+                    val hostChanged = (prevFp.isNotBlank() && fingerprint.isNotBlank() &&
+                        !prevFp.equals(fingerprint, ignoreCase = true)) ||
+                        (prevFp.isBlank() && prevHost.isNotBlank() && !prevHost.equals(host, ignoreCase = true))
+                    if (hostChanged) {
+                        LinkState.unlocked.value = false
+                        LinkState.authToken.value = ""
+                        LinkState.pendingBioEnrollPassword.value = null
+                        LinkState.pendingPasswordTrust.set(false)
+                        LinkState.fileAccessUnlocked.value = false
+                        LinkState.cameraAccessUnlocked.value = false
+                    }
+                    if (token.isNotBlank()) {
+                        saveLaptopRecord(host, ip, port, token, fingerprint)
+                    }
                     reconnectBackoffMs = 2000L
 
                     val hostKey = fingerprint.ifBlank { host.ifBlank { "default" } }
@@ -1235,6 +1435,9 @@ class LinkService : Service() {
                             LinkState.authToken.value = restored
                             LinkState.unlocked.value = true
                         }
+                    } else if (hostChanged) {
+                        LinkState.unlocked.value = false
+                        LinkState.authToken.value = ""
                     }
 
                     LinkState.reconnecting.value = false
@@ -1507,7 +1710,8 @@ class LinkService : Service() {
                                 MessageDigest.getInstance("SHA-256").digest(bytes)
                                     .joinToString("") { "%02x".format(it) }
                             }
-                            val file = File(cacheDir, "clipboard_latest.png")
+                            val clipDir = File(cacheDir, "clipboard").apply { mkdirs() }
+                            val file = File(clipDir, "clipboard_latest.png")
                             FileOutputStream(file).use { it.write(bytes) }
                             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
                             suppressNextClipboard = true
@@ -1579,7 +1783,7 @@ class LinkService : Service() {
                     .setStyle(NotificationCompat.BigTextStyle().bigText(notifBody))
                     .setCategory(NotificationCompat.CATEGORY_CALL)
                     .setPriority(NotificationCompat.PRIORITY_MAX)
-                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                     .setDefaults(NotificationCompat.DEFAULT_ALL)
                     .setVibrate(longArrayOf(0L, 180L, 90L, 180L))
                     .setFullScreenIntent(pi, true)
@@ -1633,6 +1837,15 @@ class LinkService : Service() {
             }
             "file.offer" -> {
                 val id = obj.optString("id")
+                if (id.isBlank()) return
+                val existing = incomingFiles.remove(id)
+                if (existing != null) {
+                    try { existing.first.close() } catch (_: Exception) {}
+                }
+                if (incomingFiles.size >= 8) {
+                    sendBulkPacket(JSONObject().put("type", "file.cancel").put("id", id))
+                    return
+                }
                 val name = obj.optString("name", "transfer.bin")
                 val (stream, savedDesc) = PhoneHelpers.createDownloadOutputStream(this, name)
                 if (stream != null) {
@@ -1642,8 +1855,15 @@ class LinkService : Service() {
             "file.chunk" -> {
                 val id = obj.optString("id")
                 val entry = incomingFiles[id] ?: return
-                val bytes = Base64.decode(obj.optString("dataBase64"), Base64.DEFAULT)
-                entry.first.write(bytes)
+                try {
+                    val bytes = Base64.decode(obj.optString("dataBase64"), Base64.DEFAULT)
+                    entry.first.write(bytes)
+                } catch (_: Exception) {
+                    incomingFiles.remove(id)?.let {
+                        try { it.first.close() } catch (_: Exception) {}
+                    }
+                    sendBulkPacket(JSONObject().put("type", "file.cancel").put("id", id))
+                }
             }
             "file.complete" -> {
                 val id = obj.optString("id")
@@ -1654,6 +1874,12 @@ class LinkService : Service() {
                 } catch (_: Exception) {
                 }
                 LinkState.statusText.value = "Saved ${entry.second}"
+            }
+            "file.cancel" -> {
+                val id = obj.optString("id")
+                incomingFiles.remove(id)?.let {
+                    try { it.first.close() } catch (_: Exception) {}
+                }
             }
             "fs.list" -> {
                 val reqId = obj.optString("reqId")
@@ -1669,15 +1895,15 @@ class LinkService : Service() {
                     )
                     return
                 }
-                val entries = PhoneHelpers.listDirectory(path)
-                sendPacket(
-                    JSONObject()
-                        .put("type", "fs.list_resp")
-                        .put("reqId", reqId)
-                        .put("ok", true)
-                        .put("path", path)
-                        .put("entries", entries)
-                )
+                val (ok, entries) = PhoneHelpers.listDirectoryChecked(path)
+                val resp = JSONObject()
+                    .put("type", "fs.list_resp")
+                    .put("reqId", reqId)
+                    .put("ok", ok)
+                    .put("path", path)
+                    .put("entries", entries)
+                if (!ok) resp.put("error", "Permission denied")
+                sendPacket(resp)
             }
             "fs.stat" -> {
                 val reqId = obj.optString("reqId")
@@ -1766,23 +1992,39 @@ class LinkService : Service() {
                 )
             }
             "fs.unlock" -> {
-                val pw = obj.optString("password")
-                val path = obj.optString("path", "/sdcard")
-                if (!PhoneHelpers.isFilePasswordEnabled(this) || PhoneHelpers.verifyFilePassword(this, pw)) {
-                    LinkState.fileAccessUnlocked.value = true
-                    sendPacket(JSONObject().put("type", "fs.unlock_resp").put("ok", true))
-                    sendPacket(
-                        JSONObject()
-                            .put("type", "fs.list_resp")
-                            .put("path", path)
-                            .put("entries", PhoneHelpers.listDirectory(path))
-                    )
-                } else {
+                val waitSec = checkUnlockBackoff(isCamera = false)
+                if (waitSec > 0L) {
                     sendPacket(
                         JSONObject()
                             .put("type", "fs.unlock_resp")
                             .put("ok", false)
-                            .put("error", "Incorrect phone file password")
+                            .put("error", "Too many failed attempts — wait ${waitSec}s")
+                    )
+                    return
+                }
+                val pw = obj.optString("password")
+                val path = obj.optString("path", "/sdcard")
+                if (!PhoneHelpers.isFilePasswordEnabled(this) || PhoneHelpers.verifyFilePassword(this, pw)) {
+                    resetUnlockFailures(isCamera = false)
+                    LinkState.fileAccessUnlocked.value = true
+                    sendPacket(JSONObject().put("type", "fs.unlock_resp").put("ok", true))
+                    val (ok, entries) = PhoneHelpers.listDirectoryChecked(path)
+                    val listResp = JSONObject()
+                        .put("type", "fs.list_resp")
+                        .put("ok", ok)
+                        .put("path", path)
+                        .put("entries", entries)
+                    if (!ok) listResp.put("error", "Permission denied")
+                    sendPacket(listResp)
+                } else {
+                    val lockedSec = recordUnlockFailure(isCamera = false)
+                    val msg = if (lockedSec > 0L) "Too many failed attempts — locked for ${lockedSec}s"
+                    else "Incorrect phone file password"
+                    sendPacket(
+                        JSONObject()
+                            .put("type", "fs.unlock_resp")
+                            .put("ok", false)
+                            .put("error", msg)
                     )
                 }
             }
@@ -1807,9 +2049,11 @@ class LinkService : Service() {
                     return
                 }
                 val path = obj.optString("path")
-                val f = File(path)
-                if (f.exists() && f.isFile) {
-                    sendUriFiles(listOf(Uri.fromFile(f)))
+                val f = PhoneHelpers.sanitizeSdcardFile(path)
+                if (f != null && f.exists() && f.isFile) {
+                    Thread {
+                        sendStreamFile(f.name, f.length()) { java.io.FileInputStream(f) }
+                    }.start()
                 }
             }
             "notification.reply" -> {
@@ -1861,13 +2105,26 @@ class LinkService : Service() {
                 }
             }
             "camera.unlock" -> {
+                val waitSec = checkUnlockBackoff(isCamera = true)
+                if (waitSec > 0L) {
+                    sendPacket(
+                        JSONObject()
+                            .put("type", "camera.unlock_resp")
+                            .put("ok", false)
+                            .put("hasPassword", PhoneHelpers.isFilePasswordEnabled(this))
+                            .put("error", "Too many failed attempts — wait ${waitSec}s")
+                    )
+                    return
+                }
                 val pw = obj.optString("password")
                 val facing = obj.optString("facing", LinkState.pendingCameraFacing.value)
                 if (PhoneHelpers.isFilePasswordEnabled(this) && PhoneHelpers.verifyFilePassword(this, pw)) {
+                    resetUnlockFailures(isCamera = true)
                     LinkState.cameraAccessUnlocked.value = true
                     sendPacket(JSONObject().put("type", "camera.unlock_resp").put("ok", true))
                     startCameraStream(facing)
                 } else {
+                    val lockedSec = if (PhoneHelpers.isFilePasswordEnabled(this)) recordUnlockFailure(isCamera = true) else 0L
                     sendPacket(
                         JSONObject()
                             .put("type", "camera.unlock_resp")
@@ -1875,8 +2132,11 @@ class LinkService : Service() {
                             .put("hasPassword", PhoneHelpers.isFilePasswordEnabled(this))
                             .put(
                                 "error",
-                                if (PhoneHelpers.isFilePasswordEnabled(this)) "Incorrect phone password"
-                                else "No phone password set — approve with fingerprint on phone"
+                                when {
+                                    lockedSec > 0L -> "Too many failed attempts — locked for ${lockedSec}s"
+                                    PhoneHelpers.isFilePasswordEnabled(this) -> "Incorrect phone password"
+                                    else -> "No phone password set — approve with fingerprint on phone"
+                                }
                             )
                     )
                 }
@@ -2088,6 +2348,7 @@ class LinkService : Service() {
             return
         }
         stopCameraStream()
+        val myGen = cameraGen.incrementAndGet()
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val targetFacing = if (facing == "front") CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
         val camId = cm.cameraIdList.firstOrNull { id ->
@@ -2103,6 +2364,7 @@ class LinkService : Service() {
         reader.setOnImageAvailableListener({ r ->
             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
+                if (cameraGen.get() != myGen) return@setOnImageAvailableListener
                 val now = System.currentTimeMillis()
                 if (now - lastFrameSentMs >= 100) {
                     lastFrameSentMs = now
@@ -2125,6 +2387,10 @@ class LinkService : Service() {
 
         cm.openCamera(camId, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
+                if (cameraGen.get() != myGen) {
+                    device.close()
+                    return
+                }
                 cameraDevice = device
                 try {
                     val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -2135,23 +2401,38 @@ class LinkService : Service() {
                     @Suppress("DEPRECATION")
                     device.createCaptureSession(listOf(reader.surface), object : CameraCaptureSession.StateCallback() {
                         override fun onConfigured(session: CameraCaptureSession) {
+                            if (cameraGen.get() != myGen) {
+                                session.close()
+                                device.close()
+                                return
+                            }
                             cameraSession = session
                             try {
                                 session.setRepeatingRequest(req.build(), null, handler)
                             } catch (_: Exception) {
                             }
                         }
-                        override fun onConfigureFailed(session: CameraCaptureSession) {}
+                        override fun onConfigureFailed(session: CameraCaptureSession) {
+                            session.close()
+                        }
                     }, handler)
                 } catch (_: Exception) {
+                    if (cameraGen.get() != myGen) device.close()
                 }
             }
-            override fun onDisconnected(device: CameraDevice) { device.close() }
-            override fun onError(device: CameraDevice, error: Int) { device.close() }
+            override fun onDisconnected(device: CameraDevice) {
+                if (cameraDevice === device) cameraDevice = null
+                device.close()
+            }
+            override fun onError(device: CameraDevice, error: Int) {
+                if (cameraDevice === device) cameraDevice = null
+                device.close()
+            }
         }, handler)
     }
 
     private fun stopCameraStream() {
+        cameraGen.incrementAndGet()
         try {
             cameraSession?.close()
             cameraDevice?.close()
@@ -2167,7 +2448,9 @@ class LinkService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun startWifiMic(sampleRate: Int, channels: Int) {
-        if (wifiMicRunning) return
+        synchronized(wifiMicLock) {
+            if (wifiMicRunning) return
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             sendPacket(
                 JSONObject()
@@ -2198,47 +2481,62 @@ class LinkService : Service() {
             sendPacket(JSONObject().put("type", "audio.mic_state").put("active", false).put("error", "Mic init failed"))
             return
         }
-        audioRecord = rec
-        wifiMicRunning = true
-        LinkState.wifiMicActive.value = true
-        sendPacket(JSONObject().put("type", "audio.mic_state").put("active", true))
-        rec.startRecording()
-
-        wifiMicThread = Thread {
-            val buf = ByteArray(frameBytes)
-            while (wifiMicRunning && LinkState.connected.value) {
-                val n = try { rec.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
-                if (n > 0) {
-                    val slice = if (n == buf.size) buf else buf.copyOf(n)
-                    sendPacket(
-                        JSONObject()
-                            .put("type", "audio.mic_frame")
-                            .put("sampleRate", rate)
-                            .put("channels", channels)
-                            .put("dataBase64", Base64.encodeToString(slice, Base64.NO_WRAP))
-                    )
-                } else if (n < 0) {
-                    break
-                }
+        val myGen: Long
+        synchronized(wifiMicLock) {
+            if (wifiMicRunning) {
+                rec.release()
+                return
             }
-            stopWifiMic()
-        }.apply { start() }
+            myGen = wifiMicGen.incrementAndGet()
+            audioRecord = rec
+            wifiMicRunning = true
+            LinkState.wifiMicActive.value = true
+            sendPacket(JSONObject().put("type", "audio.mic_state").put("active", true))
+            rec.startRecording()
+
+            wifiMicThread = Thread {
+                val buf = ByteArray(frameBytes)
+                while (wifiMicRunning && wifiMicGen.get() == myGen && LinkState.connected.value) {
+                    val n = try { rec.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
+                    if (n > 0) {
+                        val slice = if (n == buf.size) buf else buf.copyOf(n)
+                        sendPacket(
+                            JSONObject()
+                                .put("type", "audio.mic_frame")
+                                .put("sampleRate", rate)
+                                .put("channels", channels)
+                                .put("dataBase64", Base64.encodeToString(slice, Base64.NO_WRAP))
+                        )
+                    } else if (n < 0) {
+                        break
+                    }
+                }
+                stopWifiMic(expectedGen = myGen)
+            }.apply { start() }
+        }
     }
 
-    private fun stopWifiMic() {
-        val wasRunning = wifiMicRunning
-        wifiMicRunning = false
+    private fun stopWifiMic(expectedGen: Long? = null) {
+        val wasRunning: Boolean
+        val rec: AudioRecord?
+        synchronized(wifiMicLock) {
+            if (expectedGen != null && wifiMicGen.get() != expectedGen) return
+            wifiMicGen.incrementAndGet()
+            wasRunning = wifiMicRunning
+            wifiMicRunning = false
+            rec = audioRecord
+            audioRecord = null
+            wifiMicThread = null
+        }
         LinkState.wifiMicActive.value = false
         try {
-            audioRecord?.stop()
+            rec?.stop()
         } catch (_: Exception) {
         }
         try {
-            audioRecord?.release()
+            rec?.release()
         } catch (_: Exception) {
         }
-        audioRecord = null
-        wifiMicThread = null
         if (wasRunning && LinkState.connected.value) {
             sendPacket(JSONObject().put("type", "audio.mic_state").put("active", false))
         }
