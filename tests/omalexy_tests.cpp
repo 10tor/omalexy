@@ -17,8 +17,14 @@
 #include <QTemporaryDir>
 #include <QtEndian>
 #include <QtTest>
+#include <arpa/inet.h>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 
 #include "backend.h"
 #include "filepicker.h"
@@ -392,6 +398,46 @@ private slots:
         // 7. Locking remote access revokes the session token
         backend.lockRemoteAccess();
         QCOMPARE(backend.activeRemoteSessions(), 0);
+    }
+
+    // A dying daemon can still hold the TLS port while the GUI starts its own
+    // server during handoff. start() must retry AddressInUse briefly instead
+    // of failing once and leaving a dead bridge behind.
+    void serverStartRetriesUntilPortFree() {
+        QTemporaryDir dir;
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        QVERIFY(fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = 0;
+        QVERIFY(::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+        QVERIFY(::listen(fd, 1) == 0);
+        socklen_t len = sizeof(addr);
+        QVERIFY(::getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+        const quint16 port = ntohs(addr.sin_port);
+        QVERIFY(port > 0);
+
+        std::thread releaser([fd]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            ::close(fd);
+        });
+
+        Backend::Options opts;
+        opts.configDir = dir.filePath("cfg");
+        opts.downloadDir = dir.filePath("dl");
+        opts.discoveryPort = 0;
+        opts.tlsPort = port;
+        opts.httpPort = 0;
+        Backend backend(opts); // start() must retry until the port frees
+        releaser.join();
+
+        QCOMPARE(backend.tlsPort(), port);
+        QVERIFY(backend.server()->isListening());
+        QVERIFY(backend.httpPort() > 0);
+        QTcpSocket probe;
+        probe.connectToHost("127.0.0.1", backend.httpPort());
+        QVERIFY(probe.waitForConnected(2000));
     }
 
     void httpApkStreamingAndWebCompanion() {
