@@ -116,6 +116,7 @@ object LinkState {
     private val omarchyTermBuilder = StringBuilder()
     private val omarchyLineDeque = ArrayDeque<String>()
     private val omarchyPartialLine = StringBuilder()
+    private var omarchyPartialTail = ""
     private val maxOmarchyTermLines = 500
     private val maxPartialLineChars = 2048
     private val ansiCsiRegex = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
@@ -145,6 +146,7 @@ object LinkState {
         omarchyLineDeque.clear()
         omarchyLineDeque.addLast(header)
         omarchyPartialLine.setLength(0)
+        omarchyPartialTail = ""
         omarchyTermTitle.value = title
         omarchyTermFinished.value = false
         omarchyTermLines.value = listOf(header)
@@ -168,22 +170,24 @@ object LinkState {
             val nl = clean.indexOf('\n', start)
             if (nl < 0) {
                 omarchyPartialLine.append(clean, start, clean.length)
-                if (!doneNow && omarchyPartialLine.contains("[Finished")) doneNow = true
+                if (!doneNow && (omarchyPartialTail + omarchyPartialLine).contains("[Finished")) doneNow = true
                 // Prevent unbounded growth / O(N^2) snapshot copy on newline-less progress streams.
                 while (omarchyPartialLine.length > maxPartialLineChars) {
                     val wrapped = omarchyPartialLine.substring(0, maxPartialLineChars)
                     omarchyLineDeque.addLast(wrapped)
                     if (omarchyLineDeque.size > maxOmarchyTermLines) omarchyLineDeque.removeFirst()
+                    omarchyPartialTail = wrapped.takeLast(12)
                     omarchyPartialLine.delete(0, maxPartialLineChars)
                 }
                 break
             }
             omarchyPartialLine.append(clean, start, nl)
             val line = omarchyPartialLine.toString()
-            if (!doneNow && line.contains("[Finished")) doneNow = true
+            if (!doneNow && (omarchyPartialTail + line).contains("[Finished")) doneNow = true
             omarchyLineDeque.addLast(line)
             if (omarchyLineDeque.size > maxOmarchyTermLines) omarchyLineDeque.removeFirst()
             omarchyPartialLine.setLength(0)
+            omarchyPartialTail = ""
             start = nl + 1
         }
         val snapshot = ArrayList<String>(omarchyLineDeque.size + if (omarchyPartialLine.isNotEmpty()) 1 else 0)

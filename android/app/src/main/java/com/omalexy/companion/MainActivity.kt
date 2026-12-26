@@ -1853,14 +1853,10 @@ class MainActivity : AppCompatActivity() {
         val termLinesState = LinkState.omarchyTermLines.collectAsState()
         val termFinishedState = LinkState.omarchyTermFinished.collectAsState()
         val termSeqState = LinkState.omarchyTermSeq.collectAsState()
-        val termFinalOutput = if (termFinishedState.value) {
-            LinkState.omarchyTermOutput.collectAsState().value
-        } else {
-            ""
-        }
+        val termOutputState = LinkState.omarchyTermOutput.collectAsState()
         OmarchyLiveOutputSheet(
             title = title,
-            output = { termFinalOutput },
+            output = { termOutputState.value },
             lines = { termLinesState.value },
             isFinished = { termFinishedState.value },
             outputSeq = { termSeqState.value },
