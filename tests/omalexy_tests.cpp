@@ -1139,6 +1139,19 @@ private slots:
         QCOMPARE(DesktopBridge::extractLatestJpegFrame(&buf), QByteArray("\xFF\xD8\x11\x22\x33\xFF\xD9", 7));
         QVERIFY(buf.isEmpty());
 
+        // Incremental scan-cursor overload matches the non-incremental path across split EOI bytes.
+        QByteArray incBuf;
+        qsizetype cursor = 0;
+        incBuf.append(QByteArray("junk\xFF\xD8\x11\x22\xFF", 9));
+        QVERIFY(DesktopBridge::extractLatestJpegFrame(&incBuf, &cursor).isEmpty());
+        incBuf.append(QByteArray("\xD9\xFF\xD8\xAA", 4));
+        QCOMPARE(DesktopBridge::extractLatestJpegFrame(&incBuf, &cursor), QByteArray("\xFF\xD8\x11\x22\xFF\xD9", 6));
+        QCOMPARE(incBuf, QByteArray("\xFF\xD8\xAA", 3));
+        incBuf.append(QByteArray("\xBB\xFF\xD9", 3));
+        QCOMPARE(DesktopBridge::extractLatestJpegFrame(&incBuf, &cursor), QByteArray("\xFF\xD8\xAA\xBB\xFF\xD9", 6));
+        QVERIFY(incBuf.isEmpty());
+        QCOMPARE(cursor, qsizetype(0));
+
         // PAM auth helper fails fast when PAM_USER is missing or root.
         QProcess pam;
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
