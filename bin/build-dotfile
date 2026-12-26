@@ -40,6 +40,9 @@ tar -C "$ROOT" \
     --exclude='android/app/build' \
     --exclude='android/watch/build' \
     --exclude='android/local.properties' \
+    --exclude='*.jks' \
+    --exclude='*.keystore' \
+    --exclude='*.keystore.properties' \
     -cf - . | tar -C "$PKG_DIR" -xf -
 
 APK_RELEASE_SRC="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
@@ -51,7 +54,7 @@ if [ "$INCLUDE_APK" -eq 1 ]; then
         cp "$APK_RELEASE_SRC" "$PKG_DIR/android/app/build/outputs/apk/release/app-release.apk"
     elif [ -f "$APK_DEBUG_SRC" ]; then
         if [ -f "$APK_RELEASE_UNSIGNED_SRC" ]; then
-            echo "Warning: only unsigned release APK found; bundling debug APK instead (set OMALEXY_KEYSTORE_* to sign release)." >&2
+            echo "Warning: only unsigned release APK found; bundling debug APK instead (set OMALEXY_KEYSTORE_PATH, OMALEXY_KEYSTORE_PASSWORD, OMALEXY_KEY_ALIAS, OMALEXY_KEY_PASSWORD to sign release)." >&2
         fi
         mkdir -p "$PKG_DIR/android/app/build/outputs/apk/debug"
         cp "$APK_DEBUG_SRC" "$PKG_DIR/android/app/build/outputs/apk/debug/app-debug.apk"

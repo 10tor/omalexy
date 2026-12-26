@@ -20,15 +20,23 @@ android {
     val releaseKeystorePassword = System.getenv("OMALEXY_KEYSTORE_PASSWORD")
     val releaseKeyAlias = System.getenv("OMALEXY_KEY_ALIAS")
     val releaseKeyPassword = System.getenv("OMALEXY_KEY_PASSWORD")
-    val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
-        !releaseKeystorePassword.isNullOrBlank() &&
-        !releaseKeyAlias.isNullOrBlank() &&
-        !releaseKeyPassword.isNullOrBlank()
+    val signingValues = listOf(releaseKeystorePath, releaseKeystorePassword, releaseKeyAlias, releaseKeyPassword)
+    val anySigningSet = signingValues.any { !it.isNullOrBlank() }
+    val hasReleaseSigning = signingValues.all { !it.isNullOrBlank() }
+    if (anySigningSet && !hasReleaseSigning) {
+        throw GradleException(
+            "Incomplete release signing config: set all of OMALEXY_KEYSTORE_PATH, OMALEXY_KEYSTORE_PASSWORD, OMALEXY_KEY_ALIAS, and OMALEXY_KEY_PASSWORD."
+        )
+    }
+    val releaseKeystoreFile = releaseKeystorePath?.takeIf { hasReleaseSigning }?.let { file(it) }
+    if (releaseKeystoreFile != null && !releaseKeystoreFile.isFile) {
+        throw GradleException("OMALEXY_KEYSTORE_PATH does not point to an existing file: ${releaseKeystoreFile.path}")
+    }
 
     signingConfigs {
-        if (hasReleaseSigning) {
+        if (releaseKeystoreFile != null) {
             create("release") {
-                storeFile = file(releaseKeystorePath!!)
+                storeFile = releaseKeystoreFile
                 storePassword = releaseKeystorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
