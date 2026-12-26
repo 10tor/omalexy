@@ -115,12 +115,33 @@ class LinkService : Service() {
     private val watchDecodeExecutor = Executors.newSingleThreadExecutor()
     private val controlTxQueue = LinkedBlockingQueue<JSONObject>()
     private val bulkTxQueue = LinkedBlockingQueue<JSONObject>()
+    private val bulkQueueLock = Object()
+    private val micTxLock = Any()
+    private val micTxQueue = ArrayDeque<JSONObject>(16)
+    private val pendingCameraFrame = AtomicReference<JSONObject?>(null)
     private val txSignal = Object()
     @Volatile
     private var txRunning = true
     private val txThread = Thread({
+        var mediaBurst = 0
         while (txRunning) {
-            val next = controlTxQueue.poll() ?: bulkTxQueue.poll()
+            var next: JSONObject? = controlTxQueue.poll()
+            if (next == null) {
+                if (mediaBurst >= 4 && !bulkTxQueue.isEmpty()) {
+                    next = pollBulkFrame()
+                    mediaBurst = 0
+                }
+            }
+            if (next == null) {
+                val media = pollMicFrame() ?: pendingCameraFrame.getAndSet(null)
+                if (media != null) {
+                    next = media
+                    mediaBurst++
+                } else {
+                    next = pollBulkFrame()
+                    mediaBurst = 0
+                }
+            }
             if (next != null) {
                 try {
                     writeFrameSync(next)
@@ -129,7 +150,9 @@ class LinkService : Service() {
                 continue
             }
             synchronized(txSignal) {
-                if (txRunning && controlTxQueue.isEmpty() && bulkTxQueue.isEmpty()) {
+                if (txRunning && controlTxQueue.isEmpty() && bulkTxQueue.isEmpty() &&
+                    pendingCameraFrame.get() == null && synchronized(micTxLock) { micTxQueue.isEmpty() }
+                ) {
                     try {
                         txSignal.wait(250L)
                     } catch (_: InterruptedException) {
@@ -138,14 +161,26 @@ class LinkService : Service() {
             }
         }
     }, "omalexy-tx").apply { isDaemon = true; start() }
-    private val pendingScreenFrame = AtomicReference<String?>(null)
-    private val pendingWatchFrame = AtomicReference<String?>(null)
+    private val pendingScreenFrame = AtomicReference<ByteArray?>(null)
+    private val pendingWatchFrame = AtomicReference<ByteArray?>(null)
     private val screenDecodeScheduled = AtomicBoolean(false)
     private val watchDecodeScheduled = AtomicBoolean(false)
+    private val screenBitmapPool = arrayOfNulls<Bitmap>(3)
+    private val watchBitmapPool = arrayOfNulls<Bitmap>(3)
+    private var screenPoolIdx = 0
+    private var watchPoolIdx = 0
     private val autoReconnectRunning = AtomicBoolean(false)
     private val discoverLock = Any()
     @Volatile
     private var cachedSavedLaptops: JSONArray? = null
+    @Volatile
+    private var hasSavedTokenCache: Boolean? = null
+    @Volatile
+    private var hasSavedLaptopsCache: Boolean? = null
+    @Volatile
+    private var skipFastReconnectOnce: Boolean = false
+    private val pendingScreenFrameB64 = AtomicReference<String?>(null)
+    private val pendingWatchFrameB64 = AtomicReference<String?>(null)
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var socket: SSLSocket? = null
@@ -686,6 +721,7 @@ class LinkService : Service() {
             JSONArray()
         }
         cachedSavedLaptops = parsed
+        hasSavedLaptopsCache = parsed.length() > 0
         return parsed
     }
 
@@ -718,6 +754,8 @@ class LinkService : Service() {
         encryptSecret(updated.toString())?.let { ed.putString("saved_laptops", it) } ?: ed.remove("saved_laptops")
         ed.apply()
         cachedSavedLaptops = updated
+        hasSavedTokenCache = true
+        hasSavedLaptopsCache = updated.length() > 0
         LinkState.savedHostHint.value = host
     }
 
@@ -733,12 +771,20 @@ class LinkService : Service() {
             if (!match) kept.put(item)
         }
         val ed = prefs.edit()
-        encryptSecret(kept.toString())?.let { ed.putString("saved_laptops", it) } ?: ed.remove("saved_laptops")
+        if (kept.length() == 0) {
+            ed.remove("saved_laptops")
+        } else {
+            encryptSecret(kept.toString())?.let { ed.putString("saved_laptops", it) } ?: ed.remove("saved_laptops")
+        }
         if (prefs.getString("last_ip", "") == ip || (fp.isNotBlank() && prefs.getString("fingerprint", "").equals(fp, true))) {
             ed.remove("device_token")
         }
         ed.apply()
         cachedSavedLaptops = kept
+        hasSavedLaptopsCache = kept.length() > 0
+        if (prefs.getString("last_ip", "") == ip || (fp.isNotBlank() && prefs.getString("fingerprint", "").equals(fp, true))) {
+            hasSavedTokenCache = false
+        }
         LinkState.savedHostHint.value = lastSavedHost()
     }
 
@@ -752,12 +798,23 @@ class LinkService : Service() {
             .remove("saved_laptops")
             .apply()
         cachedSavedLaptops = JSONArray()
+        hasSavedTokenCache = false
+        hasSavedLaptopsCache = false
         LinkState.savedHostHint.value = ""
     }
 
     fun hasSavedLaptop(): Boolean {
+        val tokCached = hasSavedTokenCache
+        val listCached = hasSavedLaptopsCache
+        if (tokCached == true || listCached == true) return true
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        return !readSecretPref(prefs, "device_token").isNullOrEmpty() || loadSavedLaptops().length() > 0
+        val hasTok = tokCached ?: run {
+            val resolved = !readSecretPref(prefs, "device_token").isNullOrEmpty()
+            hasSavedTokenCache = resolved
+            resolved
+        }
+        if (hasTok) return true
+        return listCached ?: (loadSavedLaptops().length() > 0)
     }
 
     fun lastSavedHost(): String {
@@ -909,8 +966,19 @@ class LinkService : Service() {
         val lastPort = prefs.getInt("last_port", 45921)
         val lastTok = readSecretPref(prefs, "device_token")
         val lastFp = prefs.getString("fingerprint", "").orEmpty()
+        hasSavedTokenCache = !lastTok.isNullOrEmpty()
 
-        // 1. Discover current beacons on Wi-Fi first if possible; match by fingerprint/host so IP changes heal automatically.
+        // 1. Fast path: try the saved IP/port directly (with pinned fingerprint) once before
+        //    falling back to a ~1.4s UDP beacon scan. If that attempt fails (e.g. cert rotation
+        //    or DHCP lease swap), the next reconnect runs beacon discovery to self-heal.
+        if (!skipFastReconnectOnce && !lastIp.isNullOrBlank() && !lastTok.isNullOrBlank() && lastFp.isNotBlank()) {
+            skipFastReconnectOnce = true
+            connectAndPair(lastIp, lastPort, "", lastFp, lastTok)
+            return
+        }
+        skipFastReconnectOnce = false
+
+        // 2. Fallback: discover current beacons on Wi-Fi so DHCP IP changes and cert rotations heal automatically.
         val beacons = scanLanBeaconsSync()
         if (beacons.isNotEmpty()) {
             LinkState.discoveredHosts.value = beacons
@@ -923,8 +991,8 @@ class LinkService : Service() {
             }
         }
 
-        // 2. Fallback to last known IP/port directly.
-        if (!lastIp.isNullOrBlank() && !lastTok.isNullOrBlank()) {
+        // 3. Final fallback to last known IP/port directly (with pinned fingerprint).
+        if (!lastIp.isNullOrBlank() && !lastTok.isNullOrBlank() && lastFp.isNotBlank()) {
             connectAndPair(lastIp, lastPort, "", lastFp, lastTok)
             return
         }
@@ -1050,6 +1118,22 @@ class LinkService : Service() {
                     if (len <= 0 || len > 16 * 1024 * 1024) break
                     val buf = ByteArray(len)
                     input.readFully(buf)
+                    val fastType = peekFrameTypePrefix(buf)
+                    if (fastType == "screen.frame") {
+                        pendingScreenFrame.set(buf)
+                        scheduleRawFrameDecode(pendingScreenFrame, screenDecodeScheduled, screenDecodeExecutor, screenBitmapPool, isScreen = true) { bmp ->
+                            LinkState.liveScreenBitmap.value = bmp
+                            LinkState.liveScreenActive.value = true
+                        }
+                        continue
+                    } else if (fastType == "watch.screen_frame") {
+                        pendingWatchFrame.set(buf)
+                        scheduleRawFrameDecode(pendingWatchFrame, watchDecodeScheduled, watchDecodeExecutor, watchBitmapPool, isScreen = false) { bmp ->
+                            LinkState.watchScreenBitmap.value = bmp
+                            LinkState.watchScreenActive.value = true
+                        }
+                        continue
+                    }
                     val obj = JSONObject(String(buf, Charsets.UTF_8))
                     dispatchIncomingPacket(ip, port, serverFp, obj)
                 }
@@ -1070,6 +1154,7 @@ class LinkService : Service() {
                         outStream = null
                     }
                 }
+                synchronized(bulkQueueLock) { bulkQueueLock.notifyAll() }
                 try {
                     sockToClose?.close()
                 } catch (_: Exception) {
@@ -1115,8 +1200,15 @@ class LinkService : Service() {
         }
         controlTxQueue.clear()
         bulkTxQueue.clear()
+        synchronized(bulkQueueLock) { bulkQueueLock.notifyAll() }
+        synchronized(micTxLock) { micTxQueue.clear() }
+        pendingCameraFrame.set(null)
         pendingScreenFrame.set(null)
         pendingWatchFrame.set(null)
+        pendingScreenFrameB64.set(null)
+        pendingWatchFrameB64.set(null)
+        screenDecodeExecutor.execute { for (i in screenBitmapPool.indices) screenBitmapPool[i] = null }
+        watchDecodeExecutor.execute { for (i in watchBitmapPool.indices) watchBitmapPool[i] = null }
         PhoneHelpers.closeCachedFiles()
         try {
             old?.close()
@@ -1191,14 +1283,31 @@ class LinkService : Service() {
     }
 
     private val writeLock = Any()
+    private val txWriteLock = Any()
 
     private fun writeFrameSync(obj: JSONObject) {
         val bytes = obj.toString().toByteArray(Charsets.UTF_8)
-        synchronized(writeLock) {
-            val os = outStream ?: return
+        // Snapshot outStream under writeLock so disconnectInternal() never blocks on stalled TLS writes.
+        val os = synchronized(writeLock) { outStream } ?: return
+        synchronized(txWriteLock) {
+            if (synchronized(writeLock) { outStream } !== os) return
             os.writeInt(bytes.size)
             os.write(bytes)
             os.flush()
+        }
+    }
+
+    private fun pollBulkFrame(): JSONObject? {
+        val item = bulkTxQueue.poll()
+        if (item != null && bulkTxQueue.size <= 4) {
+            synchronized(bulkQueueLock) { bulkQueueLock.notifyAll() }
+        }
+        return item
+    }
+
+    private fun pollMicFrame(): JSONObject? {
+        synchronized(micTxLock) {
+            return micTxQueue.removeFirstOrNull()
         }
     }
 
@@ -1212,27 +1321,115 @@ class LinkService : Service() {
         synchronized(txSignal) { txSignal.notify() }
     }
 
-    private fun scheduleFrameDecode(
-        pending: AtomicReference<String?>,
+    private fun sendCameraFrame(obj: JSONObject) {
+        pendingCameraFrame.set(obj)
+        synchronized(txSignal) { txSignal.notify() }
+    }
+
+    private fun sendMicFrame(obj: JSONObject) {
+        synchronized(micTxLock) {
+            while (micTxQueue.size >= 12) {
+                micTxQueue.removeFirstOrNull()
+            }
+            micTxQueue.addLast(obj)
+        }
+        synchronized(txSignal) { txSignal.notify() }
+    }
+
+    // Cheaply inspects head (128 B) and tail (256 B) for `"type":"screen.frame"` /
+    // `"watch.screen_frame"` (QJsonObject sorts keys alphabetically so `type` is at the tail).
+    private fun extractTypeField(slice: String): String? {
+        val keyIdx = slice.indexOf("\"type\"")
+        if (keyIdx < 0) return null
+        val colonIdx = slice.indexOf(':', keyIdx + 6)
+        if (colonIdx < 0) return null
+        var i = colonIdx + 1
+        while (i < slice.length && (slice[i] == ' ' || slice[i] == '\t' || slice[i] == '\r' || slice[i] == '\n')) i++
+        if (i >= slice.length || slice[i] != '"') return null
+        val start = i + 1
+        val end = slice.indexOf('"', start)
+        if (end < 0) return null
+        return when (slice.substring(start, end)) {
+            "screen.frame" -> "screen.frame"
+            "watch.screen_frame" -> "watch.screen_frame"
+            else -> null
+        }
+    }
+
+    private fun peekFrameTypePrefix(buf: ByteArray): String? {
+        val headLimit = minOf(buf.size, 128)
+        extractTypeField(String(buf, 0, headLimit, Charsets.ISO_8859_1))?.let { return it }
+        if (buf.size > headLimit) {
+            val tailStart = maxOf(0, buf.size - 256)
+            return extractTypeField(String(buf, tailStart, buf.size - tailStart, Charsets.ISO_8859_1))
+        }
+        return null
+    }
+
+    private fun scheduleRawFrameDecode(
+        pending: AtomicReference<ByteArray?>,
         scheduled: AtomicBoolean,
         executor: java.util.concurrent.ExecutorService,
+        pool: Array<Bitmap?>,
+        isScreen: Boolean,
         onBitmap: (Bitmap) -> Unit,
     ) {
         if (!scheduled.compareAndSet(false, true)) return
+        val pendingB64 = if (isScreen) pendingScreenFrameB64 else pendingWatchFrameB64
         executor.execute {
             while (true) {
                 try {
                     while (true) {
-                        val next = pending.getAndSet(null) ?: break
-                        val bytes = Base64.decode(next, Base64.DEFAULT)
-                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        if (bmp != null) onBitmap(bmp)
+                        val b64Direct = pendingB64.getAndSet(null)
+                        val b64 = if (b64Direct != null) {
+                            b64Direct
+                        } else {
+                            val raw = pending.getAndSet(null) ?: break
+                            JSONObject(String(raw, Charsets.UTF_8)).optString("jpegBase64")
+                        }
+                        if (b64.isEmpty()) continue
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        val published = if (isScreen) LinkState.liveScreenBitmap.value else LinkState.watchScreenBitmap.value
+                        val startSlot = if (isScreen) screenPoolIdx else watchPoolIdx
+                        var chosenSlot = startSlot
+                        var candidate: Bitmap? = null
+                        // Never overwrite the Bitmap currently published to Compose/RenderThread.
+                        for (offset in pool.indices) {
+                            val idx = (startSlot + offset) % pool.size
+                            val item = pool[idx]
+                            if (item == null || (!item.isRecycled && item !== published)) {
+                                chosenSlot = idx
+                                candidate = item
+                                break
+                            }
+                        }
+                        val bmp = try {
+                            val opts = BitmapFactory.Options().apply {
+                                inMutable = true
+                                if (candidate != null && !candidate.isRecycled && candidate !== published) {
+                                    inBitmap = candidate
+                                }
+                            }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                        } catch (_: IllegalArgumentException) {
+                            val fallbackOpts = BitmapFactory.Options().apply { inMutable = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, fallbackOpts)
+                        }
+                        if (bmp != null) {
+                            pool[chosenSlot] = bmp
+                            if (isScreen) {
+                                screenPoolIdx = (chosenSlot + 1) % pool.size
+                            } else {
+                                watchPoolIdx = (chosenSlot + 1) % pool.size
+                            }
+                            onBitmap(bmp)
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {
                     scheduled.set(false)
                 }
-                if (pending.get() == null || !scheduled.compareAndSet(false, true)) {
+                if ((pending.get() == null && pendingB64.get() == null) || !scheduled.compareAndSet(false, true)) {
                     break
                 }
             }
@@ -1245,8 +1442,8 @@ class LinkService : Service() {
             "screen.frame" -> {
                 val b64 = obj.optString("jpegBase64")
                 if (b64.isNotEmpty()) {
-                    pendingScreenFrame.set(b64)
-                    scheduleFrameDecode(pendingScreenFrame, screenDecodeScheduled, screenDecodeExecutor) { bmp ->
+                    pendingScreenFrameB64.set(b64)
+                    scheduleRawFrameDecode(pendingScreenFrame, screenDecodeScheduled, screenDecodeExecutor, screenBitmapPool, isScreen = true) { bmp ->
                         LinkState.liveScreenBitmap.value = bmp
                         LinkState.liveScreenActive.value = true
                     }
@@ -1255,8 +1452,8 @@ class LinkService : Service() {
             "watch.screen_frame" -> {
                 val b64 = obj.optString("jpegBase64")
                 if (b64.isNotEmpty()) {
-                    pendingWatchFrame.set(b64)
-                    scheduleFrameDecode(pendingWatchFrame, watchDecodeScheduled, watchDecodeExecutor) { bmp ->
+                    pendingWatchFrameB64.set(b64)
+                    scheduleRawFrameDecode(pendingWatchFrame, watchDecodeScheduled, watchDecodeExecutor, watchBitmapPool, isScreen = false) { bmp ->
                         LinkState.watchScreenBitmap.value = bmp
                         LinkState.watchScreenActive.value = true
                     }
@@ -1353,15 +1550,23 @@ class LinkService : Service() {
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
-                        val slice = if (n == buf.size) buf.copyOf() else buf.copyOf(n)
-                        val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+                        val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
                         val waitStartMs = System.currentTimeMillis()
-                        while (bulkTxQueue.size > 4 && socket === mySock && txRunning && outStream != null) {
-                            if (System.currentTimeMillis() - waitStartMs > 5000L) {
-                                transferAborted = true
-                                break
+                        synchronized(bulkQueueLock) {
+                            while (bulkTxQueue.size > 4 && socket === mySock && txRunning && outStream != null) {
+                                val elapsed = System.currentTimeMillis() - waitStartMs
+                                val remain = 5000L - elapsed
+                                if (remain <= 0L) {
+                                    transferAborted = true
+                                    break
+                                }
+                                try {
+                                    bulkQueueLock.wait(remain.coerceAtMost(250L))
+                                } catch (_: InterruptedException) {
+                                    transferAborted = true
+                                    break
+                                }
                             }
-                            Thread.sleep(10L)
                         }
                         if (transferAborted || socket !== mySock || !txRunning || outStream == null) {
                             transferAborted = true
@@ -1441,6 +1646,7 @@ class LinkService : Service() {
                     }
 
                     LinkState.reconnecting.value = false
+                    skipFastReconnectOnce = false
                     LinkState.connected.value = true
                     LinkState.pairedHostName.value = host
                     LinkState.pairedIp.value = ip
@@ -2372,7 +2578,7 @@ class LinkService : Service() {
                     val bytes = ByteArray(buf.remaining())
                     buf.get(bytes)
                     val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                    sendPacket(JSONObject().put("type", "camera.frame").put("jpegBase64", b64))
+                    sendCameraFrame(JSONObject().put("type", "camera.frame").put("jpegBase64", b64))
                 }
             } finally {
                 img.close()
@@ -2500,7 +2706,7 @@ class LinkService : Service() {
                     val n = try { rec.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
                     if (n > 0) {
                         val slice = if (n == buf.size) buf else buf.copyOf(n)
-                        sendPacket(
+                        sendMicFrame(
                             JSONObject()
                                 .put("type", "audio.mic_frame")
                                 .put("sampleRate", rate)
