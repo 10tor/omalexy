@@ -160,24 +160,24 @@ class WatchBridgeService : Service() {
     @Volatile private var lastBatteryCharging: Boolean? = null
     @Volatile private var lastTelemetryPushMs: Long = 0L
 
+    private fun readBatteryState(): Pair<Int, Boolean> {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val charging = bm.isCharging
+        return pct to charging
+    }
+
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (!WatchState.connected) return
-            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-            val pct = if (level >= 0 && scale > 0) (level * 100) / scale else {
-                val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-                bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-            }
-            val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1)
-            val charging = if (plugged >= 0) plugged != 0 else {
-                val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-                bm.isCharging
-            }
+            val (pct, charging) = readBatteryState()
             val now = android.os.SystemClock.elapsedRealtime()
             val changed = pct != lastBatteryPct || charging != lastBatteryCharging
             if (changed || now - lastTelemetryPushMs >= 30_000L) {
-                sendPacket(buildTelemetry())
+                lastBatteryPct = pct
+                lastBatteryCharging = charging
+                lastTelemetryPushMs = now
+                sendPacket(buildTelemetry(pct, charging))
             }
         }
     }
@@ -1079,13 +1079,15 @@ class WatchBridgeService : Service() {
     }
 
     @Suppress("DEPRECATION")
-    private fun buildTelemetry(): JSONObject {
-        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-        val charging = bm.isCharging
-        lastBatteryPct = pct
-        lastBatteryCharging = charging
-        lastTelemetryPushMs = android.os.SystemClock.elapsedRealtime()
+    private fun buildTelemetry(
+        batteryPct: Int? = null,
+        batteryCharging: Boolean? = null,
+    ): JSONObject {
+        val (pct, charging) = if (batteryPct != null && batteryCharging != null) {
+            batteryPct to batteryCharging
+        } else {
+            readBatteryState()
+        }
         var ssid = ""
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager

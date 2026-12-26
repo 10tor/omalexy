@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build:
-    name: Build debug APKs
+    name: Build debug and release APKs
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -61,3 +61,14 @@ jobs:
           name: Omalexy-watch-debug
           path: android/watch/build/outputs/apk/debug/watch-debug.apk
           if-no-files-found: error
+
+      - name: Upload R8 release APKs and mappings
+        uses: actions/upload-artifact@v4
+        with:
+          name: Omalexy-release-r8-artifacts
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/watch/build/outputs/apk/release/*.apk
+            android/app/build/outputs/mapping/release/mapping.txt
+            android/watch/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
