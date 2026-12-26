@@ -694,10 +694,17 @@ ApplicationWindow {
                     onCurrentIndexChanged: {
                         const page = pages.children[currentIndex]
                         if (page) {
+                            if (page.everActive !== undefined)
+                                page.everActive = true
                             pageFadeAnim.stop()
                             pageFadeAnim.target = page
                             pageFadeAnim.start()
                         }
+                    }
+                    Component.onCompleted: {
+                        const page = pages.children[currentIndex]
+                        if (page && page.everActive !== undefined)
+                            page.everActive = true
                     }
 
                     // Page 0: Connect & Pair (Cardless 2-Column Layout + 1px Hairlines)
@@ -1041,8 +1048,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         property bool everActive: false
-                        active: everActive || win.mode === 1
-                        onActiveChanged: if (active) everActive = true
+                        active: everActive
                         sourceComponent: Component {
                         Item {
                         ScrollView {
@@ -1193,8 +1199,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         property bool everActive: false
-                        active: everActive || win.mode === 2
-                        onActiveChanged: if (active) everActive = true
+                        active: everActive
                         sourceComponent: Component {
                         Item {
                         ColumnLayout {
@@ -1390,8 +1395,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         property bool everActive: false
-                        active: everActive || win.mode === 3
-                        onActiveChanged: if (active) everActive = true
+                        active: everActive
                         sourceComponent: Component {
                         Item {
                         ColumnLayout {
@@ -1633,8 +1637,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         property bool everActive: false
-                        active: everActive || win.mode === 4
-                        onActiveChanged: if (active) everActive = true
+                        active: everActive
                         sourceComponent: Component {
                         Item {
                         id: mirrorCamPage
@@ -2210,8 +2213,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         property bool everActive: false
-                        active: everActive || win.mode === 5
-                        onActiveChanged: if (active) everActive = true
+                        active: everActive
                         sourceComponent: Component {
                         Item {
                         ScrollView {
@@ -2419,8 +2421,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         property bool everActive: false
-                        active: everActive || win.mode === 6
-                        onActiveChanged: if (active) everActive = true
+                        active: everActive
                         sourceComponent: Component {
                         Item {
                         id: callsMsgsPage
