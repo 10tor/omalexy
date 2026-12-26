@@ -60,7 +60,13 @@ install(DIRECTORY share/browser-extension DESTINATION ${CMAKE_INSTALL_DATADIR}/o
 install(FILES share/omalexy.desktop share/omalexy-send.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/omalexy.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/omalexy)
-install(FILES android/app/build/outputs/apk/debug/app-debug.apk
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/omalexy
-        RENAME Omalexy.apk
-        OPTIONAL)
+if(EXISTS "${CMAKE_SOURCE_DIR}/android/app/build/outputs/apk/release/app-release.apk")
+  install(FILES android/app/build/outputs/apk/release/app-release.apk
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/omalexy
+          RENAME Omalexy.apk)
+else()
+  install(FILES android/app/build/outputs/apk/debug/app-debug.apk
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/omalexy
+          RENAME Omalexy.apk
+          OPTIONAL)
+endif()

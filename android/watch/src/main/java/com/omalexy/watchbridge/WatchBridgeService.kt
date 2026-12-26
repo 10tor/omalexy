@@ -156,9 +156,27 @@ class WatchBridgeService : Service() {
     private var pendingMouseDy = 0.0
     private var mouseFlushPending = false
 
+    @Volatile private var lastBatteryPct: Int = -1
+    @Volatile private var lastBatteryCharging: Boolean? = null
+    @Volatile private var lastTelemetryPushMs: Long = 0L
+
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (WatchState.connected) {
+            if (!WatchState.connected) return
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            val pct = if (level >= 0 && scale > 0) (level * 100) / scale else {
+                val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            }
+            val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1)
+            val charging = if (plugged >= 0) plugged != 0 else {
+                val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                bm.isCharging
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            val changed = pct != lastBatteryPct || charging != lastBatteryCharging
+            if (changed || now - lastTelemetryPushMs >= 30_000L) {
                 sendPacket(buildTelemetry())
             }
         }
@@ -1065,6 +1083,9 @@ class WatchBridgeService : Service() {
         val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
         val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
         val charging = bm.isCharging
+        lastBatteryPct = pct
+        lastBatteryCharging = charging
+        lastTelemetryPushMs = android.os.SystemClock.elapsedRealtime()
         var ssid = ""
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager

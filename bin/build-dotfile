@@ -42,10 +42,14 @@ tar -C "$ROOT" \
     --exclude='android/local.properties' \
     -cf - . | tar -C "$PKG_DIR" -xf -
 
-APK_SRC="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
-if [ "$INCLUDE_APK" -eq 1 ] && [ -f "$APK_SRC" ]; then
+APK_RELEASE_SRC="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
+APK_DEBUG_SRC="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+if [ "$INCLUDE_APK" -eq 1 ] && [ -f "$APK_RELEASE_SRC" ]; then
+    mkdir -p "$PKG_DIR/android/app/build/outputs/apk/release"
+    cp "$APK_RELEASE_SRC" "$PKG_DIR/android/app/build/outputs/apk/release/app-release.apk"
+elif [ "$INCLUDE_APK" -eq 1 ] && [ -f "$APK_DEBUG_SRC" ]; then
     mkdir -p "$PKG_DIR/android/app/build/outputs/apk/debug"
-    cp "$APK_SRC" "$PKG_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+    cp "$APK_DEBUG_SRC" "$PKG_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
 fi
 
 cat > "$OUT_PATH" <<'HEADER'

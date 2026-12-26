@@ -45,8 +45,8 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Build Android & Watch debug APKs
-        run: gradle :app:assembleDebug :watch:assembleDebug --no-daemon --stacktrace
+      - name: Build Android & Watch debug and release (R8) APKs
+        run: gradle :app:assembleDebug :watch:assembleDebug :app:assembleRelease :watch:assembleRelease --no-daemon --stacktrace
 
       - name: Upload Companion debug APK
         uses: actions/upload-artifact@v4
