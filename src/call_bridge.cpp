@@ -211,12 +211,42 @@ CallBridge::~CallBridge() {
     stopCallAudioBridge();
 }
 
-void CallBridge::onTelephonyChanged(const QDBusMessage &) {
+void CallBridge::onTelephonyChanged(const QDBusMessage &msg) {
+    if (msg.member() == QLatin1String("PropertiesChanged")) {
+        const auto args = msg.arguments();
+        if (!args.isEmpty()) {
+            const QString iface = args.at(0).toString();
+            if (!iface.startsWith(QLatin1String("org.pipewire.Telephony")))
+                return;
+        }
+    }
     if (!m_telephonyRefreshTimer.isActive())
         m_telephonyRefreshTimer.start();
 }
 
-void CallBridge::onBluezChanged(const QDBusMessage &) {
+void CallBridge::onBluezChanged(const QDBusMessage &msg) {
+    if (msg.member() == QLatin1String("PropertiesChanged")) {
+        const auto args = msg.arguments();
+        if (args.size() < 2)
+            return;
+        const QString iface = args.at(0).toString();
+        const QVariantMap changed = qdbus_cast<QVariantMap>(args.at(1));
+        if (iface == QLatin1String("org.bluez.Adapter1")) {
+            if (!changed.contains(QStringLiteral("Powered")) && !changed.contains(QStringLiteral("Address"))
+                && !changed.contains(QStringLiteral("Alias")))
+                return;
+        } else if (iface == QLatin1String("org.bluez.Device1")) {
+            const bool relevant = changed.contains(QStringLiteral("Connected"))
+                || changed.contains(QStringLiteral("Paired"))
+                || changed.contains(QStringLiteral("UUIDs"))
+                || changed.contains(QStringLiteral("Name"))
+                || changed.contains(QStringLiteral("Alias"));
+            if (!relevant)
+                return;
+        } else {
+            return;
+        }
+    }
     if (!m_bluezRefreshTimer.isActive())
         m_bluezRefreshTimer.start();
 }
@@ -547,6 +577,7 @@ void CallBridge::ensureAudioBridgeForActiveCall() {
     m_wantAudioBridge = true;
     m_scoRetryCount = 0;
     activateTransportIfNeeded();
+    m_scoRetryTimer.setInterval(350);
     tryStartScoLoopbacks();
     if (!m_callAudioActive && !m_scoRetryTimer.isActive())
         m_scoRetryTimer.start();
@@ -577,8 +608,10 @@ void CallBridge::tryStartScoLoopbacks() {
             return;
         m_scoProbeInFlight = false;
         proc->deleteLater();
-        if (++m_scoRetryCount >= 18)
+        if (++m_scoRetryCount >= 12)
             m_scoRetryTimer.stop();
+        else
+            m_scoRetryTimer.setInterval(m_scoRetryCount <= 3 ? 450 : (m_scoRetryCount <= 7 ? 800 : 1400));
     });
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this, [this, proc, timeout](int exitCode, QProcess::ExitStatus status) {
@@ -599,10 +632,13 @@ void CallBridge::tryStartScoLoopbacks() {
                     m_cachedTxNodeId = parsed.txNodeId;
 
                 if (parsed.scoSource.isEmpty() || parsed.scoSink.isEmpty()) {
-                    if (++m_scoRetryCount >= 18)
+                    if (++m_scoRetryCount >= 12)
                         m_scoRetryTimer.stop();
-                    else if (m_scoRetryCount % 4 == 0)
-                        activateTransportIfNeeded();
+                    else {
+                        m_scoRetryTimer.setInterval(m_scoRetryCount <= 3 ? 450 : (m_scoRetryCount <= 7 ? 800 : 1400));
+                        if (m_scoRetryCount % 3 == 0)
+                            activateTransportIfNeeded();
+                    }
                     return;
                 }
                 startScoLoopbacksFromNodes(parsed.scoSource, parsed.scoSink, parsed.nativeStream);

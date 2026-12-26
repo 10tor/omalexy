@@ -4,7 +4,6 @@
 import asyncio
 import json
 import os
-import subprocess
 import sys
 import wave
 
@@ -39,17 +38,15 @@ async def synth_edge_async(text: str, out_wav: str) -> bool:
         import edge_tts as et
         _edge_tts = et
     comm = _edge_tts.Communicate(text, "en-US-AvaMultilingualNeural", rate="+6%")
-    proc = subprocess.Popen(
-        [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-i", "pipe:0",
-            "-ar", "24000", "-ac", "1",
-            "-af", "highpass=f=200,acompressor=threshold=-16dB:ratio=3,volume=2.0",
-            out_wav,
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", "pipe:0",
+        "-ar", "24000", "-ac", "1",
+        "-af", "highpass=f=200,acompressor=threshold=-16dB:ratio=3,volume=2.0",
+        out_wav,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     total_bytes = 0
     try:
@@ -58,14 +55,16 @@ async def synth_edge_async(text: str, out_wav: str) -> bool:
                 data = chunk.get("data") or b""
                 if data:
                     proc.stdin.write(data)
+                    await proc.stdin.drain()
                     total_bytes += len(data)
         proc.stdin.close()
-        rc = proc.wait(timeout=15)
+        await proc.stdin.wait_closed()
+        rc = await asyncio.wait_for(proc.wait(), timeout=15)
         return rc == 0 and total_bytes >= 256 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 44
     except Exception:
         try:
             proc.kill()
-            proc.wait(timeout=5)
+            await asyncio.wait_for(proc.wait(), timeout=5)
         except Exception:
             pass
         return False
