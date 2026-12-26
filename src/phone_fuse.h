@@ -77,6 +77,13 @@ private:
         qint64 expiresAtMs = 0;
     };
 
+    struct CachedReadBlock {
+        qint64 offset = 0;
+        QByteArray data;
+        bool eof = false;
+        qint64 expiresAtMs = 0;
+    };
+
     static QString normalizeVirtualPath(const QString &path);
     static QString parentVirtualPath(const QString &path);
     int mapRpcError(const QJsonObject &resp);
@@ -92,6 +99,7 @@ private:
     QMutex m_cacheMutex;
     QHash<QString, CachedStat> m_statCache;
     QHash<QString, CachedDir> m_dirCache;
+    QHash<QString, CachedReadBlock> m_readCache;
 
     struct fuse *m_fuse = nullptr;
     std::thread m_thread;
