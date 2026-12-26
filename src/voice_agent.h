@@ -116,6 +116,8 @@ private:
     int m_ttsNextId = 1;
 
     QProcess *m_agyProc = nullptr;
+    bool m_agyStarted = false;
+    QByteArray m_agyPendingWrite;
     QString m_agyWorkDir;
     QByteArray m_agyStdoutBuf;
     bool m_agyBusy = false;

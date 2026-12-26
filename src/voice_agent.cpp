@@ -924,8 +924,8 @@ void VoiceAgent::transcribeWav(
                     }
                 }
 
-                if (*attempts < 60) {
-                    const int delayMs = (*attempts <= 10) ? 100 : ((*attempts <= 30) ? 200 : 400);
+                if (*attempts < 35) {
+                    const int delayMs = (*attempts <= 6) ? 200 : ((*attempts <= 20) ? 400 : 800);
                     QTimer::singleShot(delayMs, this, [pollFn]() {
                         if (*pollFn)
                             (*pollFn)();
@@ -959,6 +959,8 @@ bool VoiceAgent::ensureAgyWorker(const QString &workDir) {
         m_agyProc = nullptr;
     }
     m_agyStdoutBuf.clear();
+    m_agyPendingWrite.clear();
+    m_agyStarted = false;
     m_agyWorkDir = workDir;
 
     auto *proc = new QProcess(this);
@@ -1025,12 +1027,46 @@ bool VoiceAgent::ensureAgyWorker(const QString &workDir) {
         }
     });
 
+    connect(proc, &QProcess::started, this, [this, proc]() {
+        if (proc != m_agyProc)
+            return;
+        m_agyStarted = true;
+        if (!m_agyPendingWrite.isEmpty()) {
+            const QByteArray payload = std::move(m_agyPendingWrite);
+            m_agyPendingWrite.clear();
+            proc->write(payload);
+        }
+    });
+
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart)
+            return;
+        if (proc == m_agyProc) {
+            if (m_agyTimeout)
+                m_agyTimeout->stop();
+            m_agyProc = nullptr;
+            m_agyStarted = false;
+            m_agyPendingWrite.clear();
+            m_agyStdoutBuf.clear();
+            if (m_agyBusy) {
+                m_agyBusy = false;
+                auto cb = std::move(m_agyCallback);
+                m_agyCallback = nullptr;
+                if (cb)
+                    cb(false, QString(), QStringLiteral("Failed to start AI agent"));
+            }
+        }
+        proc->deleteLater();
+    });
+
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this, [this, proc](int, QProcess::ExitStatus) {
         if (proc == m_agyProc) {
             if (m_agyTimeout)
                 m_agyTimeout->stop();
             m_agyProc = nullptr;
+            m_agyStarted = false;
+            m_agyPendingWrite.clear();
             m_agyStdoutBuf.clear();
             if (m_agyBusy) {
                 m_agyBusy = false;
@@ -1043,6 +1079,7 @@ bool VoiceAgent::ensureAgyWorker(const QString &workDir) {
         proc->deleteLater();
     });
 
+    m_agyProc = proc;
     proc->start(agy, {
         QStringLiteral("--effort"), QStringLiteral("low"),
         QStringLiteral("--disable-slash-commands"),
@@ -1050,12 +1087,7 @@ bool VoiceAgent::ensureAgyWorker(const QString &workDir) {
         QStringLiteral("--input-format"), QStringLiteral("stream-json"),
         QStringLiteral("--output-format"), QStringLiteral("stream-json")
     });
-    if (!proc->waitForStarted(2000)) {
-        proc->deleteLater();
-        return false;
-    }
-    m_agyProc = proc;
-    return true;
+    return m_agyProc != nullptr;
 }
 
 void VoiceAgent::runAgyOneShot(
@@ -1125,7 +1157,11 @@ void VoiceAgent::runAgyPrompt(
                 {QStringLiteral("content"), instruction}
             }}
         };
-        m_agyProc->write(QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n');
+        const QByteArray line = QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n';
+        if (m_agyStarted && m_agyProc->state() == QProcess::Running)
+            m_agyProc->write(line);
+        else
+            m_agyPendingWrite.append(line);
         return;
     }
 
@@ -1195,6 +1231,23 @@ bool VoiceAgent::ensureTtsWorker() {
         }
     });
 
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart)
+            return;
+        if (proc == m_ttsProc) {
+            m_ttsProc = nullptr;
+            m_ttsWorkerReady = false;
+            m_ttsInFlight = false;
+            m_ttsStdoutBuf.clear();
+            while (!m_ttsQueue.isEmpty()) {
+                const TtsPending item = m_ttsQueue.dequeue();
+                QFile::remove(item.wavPath);
+                synthesizeSpeechFallback(item.text, item.callback);
+            }
+        }
+        proc->deleteLater();
+    });
+
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this, [this, proc](int, QProcess::ExitStatus) {
         if (proc == m_ttsProc) {
@@ -1211,13 +1264,9 @@ bool VoiceAgent::ensureTtsWorker() {
         proc->deleteLater();
     });
 
-    proc->start(pyExe, {workerScript});
-    if (!proc->waitForStarted(1000)) {
-        proc->deleteLater();
-        return false;
-    }
     m_ttsProc = proc;
-    return true;
+    proc->start(pyExe, {workerScript});
+    return m_ttsProc != nullptr;
 }
 
 void VoiceAgent::dispatchNextTts() {
