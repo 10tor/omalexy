@@ -49,6 +49,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -787,10 +789,24 @@ fun ControlScreen(
                 }
                 if (showBleSetup) {
                     MonoInputBox(value = bleSsid, onValueChange = { bleSsid = it }, placeholder = "Wi-Fi SSID (optional)", modifier = Modifier.fillMaxWidth())
-                    MonoInputBox(value = blePsk, onValueChange = { blePsk = it }, placeholder = "Wi-Fi Password", modifier = Modifier.fillMaxWidth())
+                    MonoInputBox(
+                        value = blePsk,
+                        onValueChange = { blePsk = it },
+                        placeholder = "Wi-Fi Password",
+                        modifier = Modifier.fillMaxWidth(),
+                        keyboardType = KeyboardType.Password,
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
                     MonoInputBox(value = bleIp, onValueChange = { bleIp = it }, placeholder = "Laptop IP (e.g. 192.168.1.16)", modifier = Modifier.fillMaxWidth())
                     MonoInputBox(value = bleCode, onValueChange = { bleCode = it }, placeholder = "6-digit Pairing Code", modifier = Modifier.fillMaxWidth())
-                    MonoInputBox(value = blePw, onValueChange = { blePw = it }, placeholder = "Laptop Password (1-time unlock, optional)", modifier = Modifier.fillMaxWidth())
+                    MonoInputBox(
+                        value = blePw,
+                        onValueChange = { blePw = it },
+                        placeholder = "Laptop Password (1-time unlock, optional)",
+                        modifier = Modifier.fillMaxWidth(),
+                        keyboardType = KeyboardType.Password,
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
                     if (bleStatus.isNotEmpty()) {
                         Text(text = bleStatus, style = OmalexyTypographyTokens.bodySm, color = p.link)
                     }
