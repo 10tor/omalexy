@@ -768,9 +768,7 @@ void PhoneFuse::unmount() {
 
     if (!mp.isEmpty()) {
         if (const QString fuser = QStandardPaths::findExecutable(QStringLiteral("fusermount3")); !fuser.isEmpty()) {
-            QProcess p;
-            p.start(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), QStringLiteral("--"), mp});
-            p.waitForFinished(1000);
+            QProcess::startDetached(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), QStringLiteral("--"), mp});
         }
         if (removeBookmarks)
             syncFilesAppBookmarks(mp, QString(), false);
