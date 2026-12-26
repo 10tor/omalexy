@@ -134,8 +134,9 @@ class OmalexyNotificationListener : NotificationListenerService() {
         } catch (_: Exception) {
             packageName
         }
-        if (appLabelCache.size >= 256) appLabelCache.clear()
-        appLabelCache[packageName] = label
+        if (appLabelCache.size < 256) {
+            appLabelCache[packageName] = label
+        }
         return label
     }
 

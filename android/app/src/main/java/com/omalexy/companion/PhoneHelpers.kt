@@ -234,7 +234,7 @@ object PhoneHelpers {
                     toClose.clear()
                     throw e
                 }
-                val openedKey = currentKey ?: readFileKey(File(canonical))
+                val openedKey = readFileKey(File(canonical))
                 cached = CachedRaf(raf, mode, openedKey, now)
                 rafCache[key] = cached
             } else {
@@ -470,6 +470,8 @@ object PhoneHelpers {
                 val latestByThread = HashMap<String, Pair<String, Long>>(threads.size)
                 val placeholders = threads.joinToString(",") { "?" }
                 val args = Array(threads.size) { i -> threads[i].first }
+                var batchOk = true
+                var batchScanned = 0
                 try {
                     context.contentResolver.query(
                         Telephony.Sms.CONTENT_URI,
@@ -478,26 +480,47 @@ object PhoneHelpers {
                         args,
                         "${Telephony.Sms.DATE} DESC"
                     )?.use { latest ->
-                        while (latest.moveToNext() && latestByThread.size < threads.size) {
+                        while (latest.moveToNext() && latestByThread.size < threads.size && batchScanned < 4000) {
+                            batchScanned++
                             val tid = latest.getString(0) ?: continue
                             if (latestByThread.containsKey(tid)) continue
                             latestByThread[tid] = (latest.getString(1) ?: "") to latest.getLong(2)
                         }
                     }
                 } catch (_: Exception) {
+                    batchOk = false
                 }
-                for ((tid, snippet) in threads) {
-                    val meta = latestByThread[tid]
-                    arr.put(
-                        JSONObject()
-                            .put("threadId", tid)
-                            .put("address", meta?.first ?: "")
-                            .put("snippet", snippet)
-                            .put("dateMs", meta?.second ?: 0L)
-                    )
-                    seen.add(tid)
+                if (batchOk) {
+                    // Fill any rare older threads missed by the 4000-row cap with an indexed LIMIT 1 query.
+                    for ((tid, _) in threads) {
+                        if (latestByThread.containsKey(tid)) continue
+                        try {
+                            context.contentResolver.query(
+                                Telephony.Sms.CONTENT_URI,
+                                arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.DATE),
+                                "${Telephony.Sms.THREAD_ID} = ?",
+                                arrayOf(tid),
+                                "${Telephony.Sms.DATE} DESC LIMIT 1"
+                            )?.use { single ->
+                                if (single.moveToFirst()) {
+                                    latestByThread[tid] = (single.getString(0) ?: "") to single.getLong(1)
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                    for ((tid, snippet) in threads) {
+                        val meta = latestByThread[tid]
+                        arr.put(
+                            JSONObject()
+                                .put("threadId", tid)
+                                .put("address", meta?.first ?: "")
+                                .put("snippet", snippet)
+                                .put("dateMs", meta?.second ?: 0L)
+                        )
+                    }
+                    return arr
                 }
-                if (arr.length() > 0) return arr
             }
         } catch (_: Exception) {
         }
