@@ -2275,12 +2275,15 @@ void DesktopBridge::unlockScreenWithPassword(const QString &password) {
 }
 
 bool DesktopBridge::backgroundServiceEnabled() const {
-    const QString unitPath = QDir::homePath() + QStringLiteral("/.config/systemd/user/omalexy.service");
+    const QString userUnitPath = QDir::homePath() + QStringLiteral("/.config/systemd/user/omalexy.service");
+    const bool unitExists = QFileInfo::exists(userUnitPath)
+        || QFileInfo::exists(QStringLiteral("/usr/local/lib/systemd/user/omalexy.service"))
+        || QFileInfo::exists(QStringLiteral("/usr/lib/systemd/user/omalexy.service"));
     const QString enabledLink = QDir::homePath()
         + QStringLiteral("/.config/systemd/user/graphical-session.target.wants/omalexy.service");
     const QString defaultLink = QDir::homePath()
         + QStringLiteral("/.config/systemd/user/default.target.wants/omalexy.service");
-    return QFileInfo::exists(unitPath)
+    return unitExists
         && (QFileInfo::exists(enabledLink) || QFileInfo::exists(defaultLink));
 }
 

@@ -260,9 +260,9 @@ if [ "$SKIP_PLUGINS" -eq 0 ] && [ -d "$HOME/.config/omarchy" ]; then
     log "Installing Omarchy bar widget and lock screen plugins"
     PLUGINS_DIR="$HOME/.config/omarchy/plugins"
     mkdir -p "$PLUGINS_DIR"
-    rm -rf "$PLUGINS_DIR/rinshid.omalexy" "$PLUGINS_DIR/rinshid.lock"
-    cp -a "$BUNDLED_SRC/share/omarchy-plugins/rinshid.omalexy" "$PLUGINS_DIR/rinshid.omalexy"
-    cp -a "$BUNDLED_SRC/share/omarchy-plugins/rinshid.lock" "$PLUGINS_DIR/rinshid.lock"
+    rm -rf "$PLUGINS_DIR/omalexy.link" "$PLUGINS_DIR/omalexy.lock"
+    cp -a "$BUNDLED_SRC/share/omarchy-plugins/omalexy.link" "$PLUGINS_DIR/omalexy.link"
+    cp -a "$BUNDLED_SRC/share/omarchy-plugins/omalexy.lock" "$PLUGINS_DIR/omalexy.lock"
 
     SHELL_JSON="$HOME/.config/omarchy/shell.json"
     if [ ! -f "$SHELL_JSON" ] && [ -f /usr/share/omarchy/config/omarchy/shell.json ]; then
@@ -282,21 +282,21 @@ with open(path, "r", encoding="utf-8") as f:
 bar = data.setdefault("bar", {})
 layout = bar.setdefault("layout", {})
 right = layout.setdefault("right", [])
-if not any(isinstance(item, dict) and item.get("id") == "rinshid.omalexy" for item in right):
+if not any(isinstance(item, dict) and item.get("id") == "omalexy.link" for item in right):
     idx = next((i for i, item in enumerate(right) if isinstance(item, dict) and item.get("id") == "omarchy.keyboard-layout"), len(right))
-    right.insert(idx, {"id": "rinshid.omalexy"})
+    right.insert(idx, {"id": "omalexy.link"})
 
 disabled = data.setdefault("disabledPlugins", [])
 if "omarchy.lock" not in disabled:
     disabled.append("omarchy.lock")
 
 plugins = data.setdefault("plugins", [])
-if not any(isinstance(item, dict) and item.get("id") == "rinshid.lock" for item in plugins):
-    plugins.append({"id": "rinshid.lock"})
+if not any(isinstance(item, dict) and item.get("id") == "omalexy.lock" for item in plugins):
+    plugins.append({"id": "omalexy.lock"})
 
 restores = data.setdefault("cloneSourceRestores", [])
-if "rinshid.lock" not in restores:
-    restores.append("rinshid.lock")
+if "omalexy.lock" not in restores:
+    restores.append("omalexy.lock")
 
 with open(path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
@@ -335,7 +335,7 @@ fi
 if [ "$SKIP_SERVICE" -eq 0 ]; then
     log "Installing and starting omalexy.service"
     mkdir -p "$HOME/.config/systemd/user"
-    cp "$BUNDLED_SRC/share/omalexy.service" "$HOME/.config/systemd/user/omalexy.service"
+    sed 's|@CMAKE_INSTALL_FULL_BINDIR@|%h/.local/bin|g' "$BUNDLED_SRC/share/omalexy.service.in" > "$HOME/.config/systemd/user/omalexy.service"
     # Drop the pre-graphical-session enablement link so the daemon is not
     # also pulled in by default.target before the Wayland socket exists.
     rm -f "$HOME/.config/systemd/user/default.target.wants/omalexy.service"

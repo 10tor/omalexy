@@ -36,7 +36,8 @@ Item {
     root.wakeRequested()
     root.phoneUnlockRequested = true
     phoneUnlockResetTimer.restart()
-    Quickshell.execDetached([root.homeDir + "/.local/bin/omalexy", "--request-phone-unlock"])
+    const script = 'for b in "$HOME/.local/bin/omalexy" /usr/local/bin/omalexy /usr/bin/omalexy; do [ -x "$b" ] && exec "$b" "$@"; done; exec omalexy "$@"'
+    Quickshell.execDetached(["/bin/sh", "-c", script, "omalexy", "--request-phone-unlock"])
   }
 
   function parsePhoneUnlockState(raw) {

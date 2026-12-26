@@ -45,8 +45,37 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Prepare optional release signing keystore
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.OMALEXY_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.OMALEXY_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.OMALEXY_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.OMALEXY_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            ks_path="$RUNNER_TEMP/omalexy-release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks_path"
+            chmod 600 "$ks_path"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$ks_path" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build Android & Watch debug and release (R8) APKs
+        env:
+          OMALEXY_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          OMALEXY_KEYSTORE_PASSWORD: ${{ secrets.OMALEXY_KEYSTORE_PASSWORD }}
+          OMALEXY_KEY_ALIAS: ${{ secrets.OMALEXY_KEY_ALIAS }}
+          OMALEXY_KEY_PASSWORD: ${{ secrets.OMALEXY_KEY_PASSWORD }}
         run: gradle :app:assembleDebug :watch:assembleDebug :app:assembleRelease :watch:assembleRelease --no-daemon --stacktrace
+
+      - name: Remove temporary signing keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/omalexy-release.jks"
 
       - name: Upload Companion debug APK
         uses: actions/upload-artifact@v4
@@ -62,7 +91,18 @@ jobs:
           path: android/watch/build/outputs/apk/debug/watch-debug.apk
           if-no-files-found: error
 
+      - name: Upload signed R8 release APKs
+        if: steps.signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Omalexy-release-r8-signed
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/watch/build/outputs/apk/release/watch-release.apk
+          if-no-files-found: error
+
       - name: Upload unsigned R8 release APKs
+        if: steps.signing.outputs.signed != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: Omalexy-release-r8-unsigned

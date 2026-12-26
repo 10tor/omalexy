@@ -1,0 +1,120 @@
+#!/bin/bash
+set -euo pipefail
+
+WITH_LOCK=0
+for arg in "$@"; do
+    case "$arg" in
+        --with-lock)
+            WITH_LOCK=1
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: omalexy-install-plugins [--with-lock]
+
+Installs the Omalexy Omarchy bar widget (omalexy.link) into ~/.config/omarchy/plugins
+and adds it to ~/.config/omarchy/shell.json (with a timestamped backup).
+
+Options:
+  --with-lock   Also install the Omalexy phone-fingerprint lock screen plugin
+                (omalexy.lock) and replace omarchy.lock in shell.json.
+  -h, --help    Show this help message.
+EOF
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+
+SRC_DIR=""
+for candidate in \
+    "$HOME/.local/share/omalexy/omarchy-plugins" \
+    "/usr/local/share/omalexy/omarchy-plugins" \
+    "/usr/share/omalexy/omarchy-plugins"; do
+    if [ -d "$candidate" ]; then
+        SRC_DIR="$candidate"
+        break
+    fi
+done
+
+if [ -z "$SRC_DIR" ] || [ ! -d "$SRC_DIR/omalexy.link" ]; then
+    echo "Error: Omalexy Omarchy plugins directory not found." >&2
+    exit 1
+fi
+
+if [ ! -d "$HOME/.config/omarchy" ]; then
+    echo "Error: $HOME/.config/omarchy not found. Is Omarchy installed?" >&2
+    exit 1
+fi
+
+PLUGINS_DIR="$HOME/.config/omarchy/plugins"
+mkdir -p "$PLUGINS_DIR"
+
+rm -rf "$PLUGINS_DIR/omalexy.link"
+cp -a "$SRC_DIR/omalexy.link" "$PLUGINS_DIR/omalexy.link"
+echo "Installed omalexy.link into $PLUGINS_DIR/omalexy.link"
+
+if [ "$WITH_LOCK" -eq 1 ]; then
+    if [ ! -d "$SRC_DIR/omalexy.lock" ]; then
+        echo "Error: omalexy.lock plugin not found in $SRC_DIR" >&2
+        exit 1
+    fi
+    rm -rf "$PLUGINS_DIR/omalexy.lock"
+    cp -a "$SRC_DIR/omalexy.lock" "$PLUGINS_DIR/omalexy.lock"
+    echo "Installed omalexy.lock into $PLUGINS_DIR/omalexy.lock"
+fi
+
+SHELL_JSON="$HOME/.config/omarchy/shell.json"
+if [ ! -f "$SHELL_JSON" ] && [ -f /usr/share/omarchy/config/omarchy/shell.json ]; then
+    cp /usr/share/omarchy/config/omarchy/shell.json "$SHELL_JSON"
+fi
+
+if [ -f "$SHELL_JSON" ]; then
+    cp -a "$SHELL_JSON" "${SHELL_JSON}.bak.$(date +%s)"
+    python3 - "$SHELL_JSON" "$WITH_LOCK" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with_lock = sys.argv[2] == "1"
+
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+bar = data.setdefault("bar", {})
+layout = bar.setdefault("layout", {})
+right = layout.setdefault("right", [])
+if not any(isinstance(item, dict) and item.get("id") == "omalexy.link" for item in right):
+    idx = next(
+        (i for i, item in enumerate(right) if isinstance(item, dict) and item.get("id") == "omarchy.keyboard-layout"),
+        len(right),
+    )
+    right.insert(idx, {"id": "omalexy.link"})
+
+if with_lock:
+    disabled = data.setdefault("disabledPlugins", [])
+    if "omarchy.lock" not in disabled:
+        disabled.append("omarchy.lock")
+
+    plugins = data.setdefault("plugins", [])
+    if not any(isinstance(item, dict) and item.get("id") == "omalexy.lock" for item in plugins):
+        plugins.append({"id": "omalexy.lock"})
+
+    restores = data.setdefault("cloneSourceRestores", [])
+    if "omalexy.lock" not in restores:
+        restores.append("omalexy.lock")
+
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+    echo "Updated $SHELL_JSON"
+else
+    echo "Warning: $SHELL_JSON not found; enable omalexy.link manually in Omarchy shell settings." >&2
+fi
+
+if [ "$WITH_LOCK" -eq 0 ]; then
+    echo "Note: omalexy.lock was not installed. Re-run with --with-lock to opt into phone-fingerprint lock screen."
+fi

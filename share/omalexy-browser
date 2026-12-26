@@ -31,7 +31,7 @@ SOCK_PATH = _sock_path("browser-bridge.sock")
 
 def rpc(payload):
     if not os.path.exists(SOCK_PATH):
-        print(json.dumps({"ok": False, "error": "Brave extension bridge not connected (reload/restart Brave to activate ~/.local/share/omalexy/browser-extension)"}))
+        print(json.dumps({"ok": False, "error": "Brave extension bridge not connected (reload/restart Brave after running omalexy-install-browser-handoff)"}))
         sys.exit(1)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(14.0)

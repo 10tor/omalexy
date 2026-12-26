@@ -52,19 +52,34 @@ set_tests_properties(omalexy_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscr
 # `cmake --install build --prefix ~/.local` puts the app in the launcher
 # before it is packaged; a package installs the same files under /usr.
 include(GNUInstallDirs)
+option(OMALEXY_INCLUDE_DEBUG_APK "Bundle debug APK if no release APK is provided" ON)
+set(OMALEXY_APK "" CACHE FILEPATH "Optional path to a signed release Omalexy.apk to bundle")
+
+configure_file(
+  ${CMAKE_SOURCE_DIR}/share/omalexy.service.in
+  ${CMAKE_BINARY_DIR}/omalexy.service
+  @ONLY
+)
+
 install(TARGETS omalexy RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(PROGRAMS share/omalexy-pam-auth share/omalexy-setup-pam share/omalexy-native-host share/omalexy-browser share/omalexy-install-browser-handoff
+install(PROGRAMS share/omalexy-pam-auth share/omalexy-setup-pam share/omalexy-native-host share/omalexy-browser share/omalexy-install-browser-handoff share/omalexy-install-plugins
         DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(PROGRAMS share/tts_worker.py DESTINATION ${CMAKE_INSTALL_DATADIR}/omalexy)
 install(DIRECTORY share/browser-extension DESTINATION ${CMAKE_INSTALL_DATADIR}/omalexy)
+install(DIRECTORY share/omarchy-plugins DESTINATION ${CMAKE_INSTALL_DATADIR}/omalexy)
+install(FILES ${CMAKE_BINARY_DIR}/omalexy.service DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/user)
 install(FILES share/omalexy.desktop share/omalexy-send.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/omalexy.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/omalexy)
-if(EXISTS "${CMAKE_SOURCE_DIR}/android/app/build/outputs/apk/release/app-release.apk")
+if(OMALEXY_APK AND EXISTS "${OMALEXY_APK}")
+  install(FILES "${OMALEXY_APK}"
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/omalexy
+          RENAME Omalexy.apk)
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/android/app/build/outputs/apk/release/app-release.apk")
   install(FILES android/app/build/outputs/apk/release/app-release.apk
           DESTINATION ${CMAKE_INSTALL_DATADIR}/omalexy
           RENAME Omalexy.apk)
-else()
+elseif(OMALEXY_INCLUDE_DEBUG_APK)
   install(FILES android/app/build/outputs/apk/debug/app-debug.apk
           DESTINATION ${CMAKE_INSTALL_DATADIR}/omalexy
           RENAME Omalexy.apk
