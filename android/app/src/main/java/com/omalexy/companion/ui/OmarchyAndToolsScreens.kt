@@ -421,31 +421,45 @@ fun OmarchyLiveOutputSheet(
     onSendInput: (String) -> Unit,
     onSendCtrlC: () -> Unit,
     onClose: () -> Unit,
+    lines: (() -> List<String>)? = null,
+    isFinished: (() -> Boolean)? = null,
+    outputSeq: (() -> Long)? = null,
 ) {
     val p = LocalOmalexyPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var replyText by remember { mutableStateOf("") }
     val scrollState = rememberScrollState()
     val listState = rememberLazyListState()
-    val currentOutput = output()
-    val finished = remember(currentOutput) { currentOutput.contains("[Finished") }
-    val outputLines = remember(currentOutput, finished) {
-        if (finished || currentOutput.isBlank()) emptyList() else currentOutput.split('\n')
+    val finished = if (isFinished != null) {
+        isFinished()
+    } else {
+        val currentOutput = output()
+        remember(currentOutput) { currentOutput.contains("[Finished") }
+    }
+    val outputLines = if (lines != null) {
+        if (finished) emptyList() else lines()
+    } else {
+        val currentOutput = output()
+        remember(currentOutput, finished) {
+            if (finished || currentOutput.isBlank()) emptyList() else currentOutput.split('\n')
+        }
     }
 
     val latestOutputLines = androidx.compose.runtime.rememberUpdatedState(outputLines)
     val latestFinished = androidx.compose.runtime.rememberUpdatedState(finished)
     LaunchedEffect(Unit) {
-        androidx.compose.runtime.snapshotFlow { Pair(output().length, latestFinished.value) }
+        androidx.compose.runtime.snapshotFlow {
+            Pair(outputSeq?.invoke() ?: output().length.toLong(), latestFinished.value)
+        }
             .conflate()
             .collect { (_, isDone) ->
                 if (isDone) {
                     androidx.compose.runtime.withFrameNanos {}
                     scrollState.scrollTo(scrollState.maxValue)
                 } else {
-                    val lines = latestOutputLines.value
-                    if (lines.isNotEmpty()) {
-                        listState.scrollToItem(lines.lastIndex)
+                    val curLines = latestOutputLines.value
+                    if (curLines.isNotEmpty()) {
+                        listState.scrollToItem(curLines.lastIndex)
                     }
                 }
                 kotlinx.coroutines.delay(32L)
@@ -502,9 +516,10 @@ fun OmarchyLiveOutputSheet(
                     .padding(12.dp),
             ) {
                 if (finished) {
+                    val finalOutput = output()
                     SelectionContainer {
                         Text(
-                            text = currentOutput.ifBlank { "Starting task..." },
+                            text = finalOutput.ifBlank { "Starting task..." },
                             style = OmalexyTypographyTokens.codeTerminal,
                             color = p.body,
                             modifier = Modifier
