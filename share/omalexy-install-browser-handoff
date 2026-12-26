@@ -4,8 +4,29 @@ set -euo pipefail
 # Deterministic ID derived from the RSA public key in share/browser-extension/manifest.json
 DEFAULT_EXT_ID="hcdinggfppjidfppplcpojljjfnhlfeg"
 EXT_ID="${1:-$DEFAULT_EXT_ID}"
-HOST_BIN="${OMALEXY_NATIVE_HOST:-$HOME/.local/bin/omalexy-native-host}"
-EXT_DIR="$HOME/.local/share/omalexy/browser-extension"
+if [ -n "${OMALEXY_NATIVE_HOST:-}" ]; then
+    HOST_BIN="$OMALEXY_NATIVE_HOST"
+else
+    HOST_BIN=""
+    for candidate in "$HOME/.local/bin/omalexy-native-host" "/usr/local/bin/omalexy-native-host" "/usr/bin/omalexy-native-host"; do
+        if [ -x "$candidate" ]; then
+            HOST_BIN="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "$HOST_BIN" ] || [ ! -x "$HOST_BIN" ]; then
+    echo "Error: omalexy-native-host not found. Install Omalexy first." >&2
+    exit 1
+fi
+
+EXT_DIR=""
+for candidate in "$HOME/.local/share/omalexy/browser-extension" "/usr/local/share/omalexy/browser-extension" "/usr/share/omalexy/browser-extension"; do
+    if [ -d "$candidate" ]; then
+        EXT_DIR="$candidate"
+        break
+    fi
+done
 
 manifest="$(cat <<EOF
 {
@@ -32,7 +53,7 @@ done
 for flags_file in \
     "$HOME/.config/brave-flags.conf" \
     "$HOME/.config/chromium-flags.conf"; do
-    if [ -f "$flags_file" ] && [ -d "$EXT_DIR" ]; then
+    if [ -f "$flags_file" ] && [ -n "$EXT_DIR" ] && [ -d "$EXT_DIR" ]; then
         if ! grep -Fq "$EXT_DIR" "$flags_file"; then
             if grep -q "^--load-extension=" "$flags_file"; then
                 sed -i --follow-symlinks "s|^--load-extension=\(.*\)$|--load-extension=\1,$EXT_DIR|" "$flags_file"

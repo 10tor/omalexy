@@ -1,0 +1,30 @@
+post_install() {
+  cat <<'EOF'
+Omalexy installed.
+
+Optional setup steps for your user account:
+  1. Start the background daemon on login:
+       systemctl --user enable --now omalexy.service
+
+  2. Install the Omarchy bar widget (add --with-lock to also enable the
+     phone-fingerprint lock screen plugin):
+       omalexy-install-plugins
+
+  3. Install Chromium/Brave/Chrome tab handoff extension (optional):
+       omalexy-install-browser-handoff
+
+  4. Enable phone-biometric sudo approval via PAM (optional, modifies /etc/pam.d/sudo):
+       sudo omalexy-setup-pam
+
+  5. If UFW or another firewall is active, allow private LAN phone bridge ports:
+       sudo ufw allow proto tcp from 192.168.0.0/16 to any port 45921,45922 comment 'Omalexy phone bridge'
+       sudo ufw allow proto udp from 192.168.0.0/16 to any port 45920 comment 'Omalexy discovery'
+
+Launch Omalexy from your app menu or run `omalexy`, then scan the pairing QR
+from the Omalexy Android app.
+EOF
+}
+
+post_upgrade() {
+  post_install
+}

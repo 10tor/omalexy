@@ -7,7 +7,7 @@ import qs.Ui
 
 BarWidget {
   id: root
-  moduleName: "rinshid.omalexy"
+  moduleName: "omalexy.link"
   implicitWidth: barRow.implicitWidth
   implicitHeight: barRow.implicitHeight
 
@@ -41,7 +41,6 @@ BarWidget {
   readonly property string homeDir: Quickshell.env("HOME")
   readonly property string statePath: homeDir + "/.local/state/omalexy/phone-unlock.json"
   readonly property string continuityPath: homeDir + "/.local/state/omalexy/continuity.json"
-  readonly property string omalexyBin: homeDir + "/.local/bin/omalexy"
 
   function close() {
     popupOpen = false
@@ -149,14 +148,19 @@ BarWidget {
     }
   }
 
+  function runOmalexy(args) {
+    const script = 'for b in "$HOME/.local/bin/omalexy" /usr/local/bin/omalexy /usr/bin/omalexy; do [ -x "$b" ] && exec "$b" "$@"; done; exec omalexy "$@"'
+    Quickshell.execDetached(["/bin/sh", "-c", script, "omalexy"].concat(args))
+  }
+
   function triggerFlag(flag) {
-    Quickshell.execDetached([omalexyBin, flag])
+    runOmalexy([flag])
   }
 
   function dialFromBar(num) {
     const clean = String(num || "").replace(/[^0-9+*#]/g, "")
     if (!clean) return
-    Quickshell.execDetached([omalexyBin, "--dial-call", clean])
+    runOmalexy(["--dial-call", clean])
     dialNumber = ""
     close()
   }

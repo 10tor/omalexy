@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "id": "rinshid.omalexy",
+  "id": "omalexy.link",
   "name": "Omalexy Link",
   "version": "1.0.0",
-  "author": "rinshid",
+  "author": "Omalexy",
   "description": "Phone battery, connection status, incoming call alert, Ring Phone, and Clipboard sync in the bar.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },

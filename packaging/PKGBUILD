@@ -1,0 +1,80 @@
+# Maintainer: Omalexy
+# Builds an Arch/Omarchy binary package (.pkg.tar.zst) from the local checkout
+# (or OMALEXY_SRC). To bundle a signed Android APK for port 45922 self-hosting,
+# set OMALEXY_APK=/path/to/app-release.apk or place the signed APK at
+# android/app/build/outputs/apk/release/app-release.apk.
+
+pkgname=omalexy
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Wireless multi-device companion bridge for Omarchy Linux and Android'
+arch=('x86_64' 'aarch64')
+url='https://github.com/10tor/omalexy'
+license=('MIT')
+depends=(
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-svg'
+  'openssl'
+  'qrencode'
+  'wayland'
+  'libxkbcommon'
+  'pam'
+  'alsa-lib'
+  'fuse3'
+  'python'
+  'systemd-libs'
+)
+makedepends=(
+  'cmake'
+  'pkgconf'
+  'gcc'
+)
+optdepends=(
+  'scrcpy: phone screen mirroring and camera-as-webcam'
+  'android-tools: ADB device management and APK install'
+  'grim: instant laptop screenshots'
+  'wl-clipboard: clipboard sync on Wayland'
+  'libnotify: desktop notifications for mirrored calls and alerts'
+  'wireplumber: Bluetooth call audio routing'
+)
+install=omalexy.install
+source=()
+sha256sums=()
+
+_src_root() {
+  printf '%s\n' "${OMALEXY_SRC:-$(cd "$startdir/.." && pwd)}"
+}
+
+build() {
+  local src_root
+  src_root="$(_src_root)"
+
+  local apk_args=("-DOMALEXY_INCLUDE_DEBUG_APK=OFF")
+  if [[ -n "${OMALEXY_APK:-}" ]]; then
+    if [[ ! -f "$OMALEXY_APK" ]]; then
+      echo "Error: OMALEXY_APK does not exist: $OMALEXY_APK" >&2
+      return 1
+    fi
+    apk_args+=("-DOMALEXY_APK=$OMALEXY_APK")
+  elif [[ -f "$src_root/android/app/build/outputs/apk/release/app-release.apk" ]]; then
+    apk_args+=("-DOMALEXY_APK=$src_root/android/app/build/outputs/apk/release/app-release.apk")
+  else
+    warning "No signed release APK found; building package without bundled Omalexy.apk."
+    warning "Set OMALEXY_APK=/path/to/signed-app-release.apk to bundle it."
+  fi
+
+  cmake -S "$src_root" -B "$srcdir/build" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    "${apk_args[@]}"
+  cmake --build "$srcdir/build" -j"$(nproc)"
+}
+
+check() {
+  QT_QPA_PLATFORM=offscreen ctest --test-dir "$srcdir/build" --output-on-failure --no-tests=error
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+}

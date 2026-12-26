@@ -1,12 +1,22 @@
 #!/bin/bash
 set -euo pipefail
 
-PAM_BIN="${1:-$HOME/.local/bin/omalexy-pam-auth}"
+if [ -n "${1:-}" ]; then
+    PAM_BIN="$1"
+else
+    PAM_BIN=""
+    for candidate in "$HOME/.local/bin/omalexy-pam-auth" "/usr/local/bin/omalexy-pam-auth" "/usr/bin/omalexy-pam-auth"; do
+        if [ -x "$candidate" ]; then
+            PAM_BIN="$candidate"
+            break
+        fi
+    done
+fi
 PAM_SUDO="/etc/pam.d/sudo"
 RULE="auth       sufficient   pam_exec.so quiet $PAM_BIN"
 
-if [ ! -x "$PAM_BIN" ]; then
-    echo "Error: $PAM_BIN not found or not executable. Run: cmake --install build --prefix ~/.local" >&2
+if [ -z "$PAM_BIN" ] || [ ! -x "$PAM_BIN" ]; then
+    echo "Error: omalexy-pam-auth not found or not executable. Install Omalexy first." >&2
     exit 1
 fi
 

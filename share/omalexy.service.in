@@ -5,7 +5,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/omalexy --daemon
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/omalexy --daemon
 Restart=on-failure
 RestartSec=2
 
