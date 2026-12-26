@@ -98,16 +98,22 @@ fun OmarchyScreen(
         }
     }
 
+    val uniqueMenuItems = remember(menuItems) { menuItems.distinctBy { it.stableKey() } }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(p.canvasSoft)
-            .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 20.dp)
-            .padding(bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+            .statusBarsPadding(),
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 280.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
         // Open Header
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -262,68 +268,81 @@ fun OmarchyScreen(
         }
 
         // Cardless Hairline-Divided Menu Rows
-        Column(modifier = Modifier.fillMaxWidth()) {
-            if (menuItems.isEmpty()) {
-                Text(
-                    text = "No Omarchy menu entries here.",
-                    style = OmalexyTypographyTokens.bodySm,
-                    color = p.mute,
-                    modifier = Modifier.padding(vertical = 12.dp),
-                )
-                HairlineDivider()
-            } else {
-                menuItems.forEach { entry ->
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
+        }
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 124.dp),
+        ) {
+        if (uniqueMenuItems.isEmpty()) {
+            item(key = "empty") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "No Omarchy menu entries here.",
+                        style = OmalexyTypographyTokens.bodySm,
+                        color = p.mute,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                    HairlineDivider()
+                }
+            }
+        } else {
+            items(
+                items = uniqueMenuItems,
+                key = { entry -> entry.stableKey() },
+            ) { entry ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onClickMenuItem(entry) }
+                            .padding(vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onClickMenuItem(entry) }
-                                .padding(vertical = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
+                            Text(
+                                text = entry.label,
+                                style = OmalexyTypographyTokens.bodyMdStrong,
+                                color = p.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (entry.description.isNotBlank()) {
                                 Text(
-                                    text = entry.label,
-                                    style = OmalexyTypographyTokens.bodyMdStrong,
-                                    color = p.ink,
+                                    text = entry.description,
+                                    style = OmalexyTypographyTokens.bodySm,
+                                    color = p.body,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                if (entry.description.isNotBlank()) {
-                                    Text(
-                                        text = entry.description,
-                                        style = OmalexyTypographyTokens.bodySm,
-                                        color = p.body,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            if (entry.hasChildren && entry.kind == "menu") {
-                                PhIcon(R.drawable.ic_ph_caret_right, tint = p.mute, size = 16.dp)
-                            } else {
-                                Text(
-                                    text = "Run",
-                                    style = OmalexyTypographyTokens.captionMono,
-                                    color = p.link,
-                                )
                             }
                         }
-                        HairlineDivider()
+                        if (entry.hasChildren && entry.kind == "menu") {
+                            PhIcon(R.drawable.ic_ph_caret_right, tint = p.mute, size = 16.dp)
+                        } else {
+                            Text(
+                                text = "Run",
+                                style = OmalexyTypographyTokens.captionMono,
+                                color = p.link,
+                            )
+                        }
                     }
+                    HairlineDivider()
                 }
             }
         }
 
         // PRO TOOLS Section
+        item(key = "pro_tools") {
         Column(
-            modifier = Modifier.padding(top = 6.dp),
+            modifier = Modifier.padding(top = 26.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             MonoEyebrow("PRO TOOLS", color = p.mute, modifier = Modifier.padding(bottom = 4.dp))
@@ -387,8 +406,12 @@ fun OmarchyScreen(
                 HairlineDivider()
             }
         }
+        }
+        }
     }
 }
+
+private fun OmarchyMenuEntry.stableKey(): String = "$parent:$id"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
