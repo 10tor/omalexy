@@ -1,14 +1,20 @@
 package com.omalexy.companion.terminal
 
 import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 
 /**
  * Compact row storage using primitive arrays so rendering a 60x160 grid on
- * Android Canvas allocates zero per-cell objects.
+ * Android Canvas allocates zero per-cell objects. Supports copy-on-write
+ * snapshot sharing and monotonic version tracking for dirty-row redraws.
  */
 class TermRow(cols: Int, initFg: Int = 0, initBg: Int = 0) {
+    companion object {
+        private val nextVersion = AtomicLong(1L)
+    }
+
     var chars = IntArray(cols) { ' '.code }
         private set
     var fgs = if (initFg == 0) IntArray(cols) else IntArray(cols) { initFg }
@@ -17,8 +23,25 @@ class TermRow(cols: Int, initFg: Int = 0, initBg: Int = 0) {
         private set
     var attrs = IntArray(cols)
         private set
+    var version: Long = nextVersion.getAndIncrement()
+        private set
+    private var cachedClone: TermRow? = null
 
     val size: Int get() = chars.size
+
+    fun markDirty() {
+        cachedClone = null
+        version = nextVersion.getAndIncrement()
+    }
+
+    fun snapshotCopy(): TermRow {
+        cachedClone?.let { return it }
+        return clone().also { cachedClone = it }
+    }
+
+    fun dropCachedClone() {
+        cachedClone = null
+    }
 
     fun clear(startCol: Int = 0, endCol: Int = chars.size, fg: Int = 0, bg: Int = 0, attr: Int = 0) {
         val from = max(0, startCol)
@@ -29,6 +52,7 @@ class TermRow(cols: Int, initFg: Int = 0, initBg: Int = 0) {
             bgs[i] = bg
             attrs[i] = attr
         }
+        markDirty()
     }
 
     fun resize(newCols: Int) {
@@ -42,18 +66,17 @@ class TermRow(cols: Int, initFg: Int = 0, initBg: Int = 0) {
         fgs = nf
         bgs = nb
         attrs = na
+        markDirty()
     }
 
-    fun copyFrom(other: TermRow) {
-        val len = min(chars.size, other.chars.size)
-        System.arraycopy(other.chars, 0, chars, 0, len)
-        System.arraycopy(other.fgs, 0, fgs, 0, len)
-        System.arraycopy(other.bgs, 0, bgs, 0, len)
-        System.arraycopy(other.attrs, 0, attrs, 0, len)
-        if (len < chars.size) clear(len, chars.size)
+    fun clone(): TermRow = TermRow(chars.size).also { copy ->
+        val len = chars.size
+        System.arraycopy(chars, 0, copy.chars, 0, len)
+        System.arraycopy(fgs, 0, copy.fgs, 0, len)
+        System.arraycopy(bgs, 0, copy.bgs, 0, len)
+        System.arraycopy(attrs, 0, copy.attrs, 0, len)
+        copy.version = version
     }
-
-    fun clone(): TermRow = TermRow(chars.size).also { it.copyFrom(this) }
 }
 
 data class TermSnapshot(
@@ -317,7 +340,7 @@ class VtTerminalBuffer(
             scrollbackSize = sbSize,
             scrollbackStart = windowStart,
             scrollback = sbWindow,
-            screen = activeScreen().map { it.clone() },
+            screen = activeScreen().map { it.snapshotCopy() },
             cursorX = cursorX,
             cursorY = cursorY,
             cursorVisible = cursorVisible,
@@ -477,8 +500,7 @@ class VtTerminalBuffer(
             return
         }
         if (b in 0x40..0x7E) {
-            val raw = csiBuffer.toString()
-            handleCsi(raw, b.toChar(), onReply)
+            handleCsi(csiBuffer, b.toChar(), onReply)
             parseState = ParseState.GROUND
         } else {
             if (csiBuffer.length < 256) csiBuffer.append(b.toChar())
@@ -550,6 +572,7 @@ class VtTerminalBuffer(
         row.fgs[cursorX] = curFg
         row.bgs[cursorX] = curBg
         row.attrs[cursorX] = curAttr
+        row.markDirty()
 
         if (cursorX >= cols - 1) {
             if (autoWrap) pendingWrap = true
@@ -613,6 +636,7 @@ class VtTerminalBuffer(
     }
 
     private fun pushScrollback(row: TermRow) {
+        row.dropCachedClone()
         val cap = scrollbackRing.size
         if (sbCount < cap) {
             scrollbackRing[(sbHead + sbCount) % cap] = row
@@ -643,7 +667,7 @@ class VtTerminalBuffer(
         pendingWrap = savedPendingWrap
     }
 
-    private fun handleCsi(raw: String, finalChar: Char, onReply: ((ByteArray) -> Unit)?) {
+    private fun handleCsi(raw: CharSequence, finalChar: Char, onReply: ((ByteArray) -> Unit)?) {
         var start = 0
         var end = raw.length
         val prefixChar = if (start < end && (raw[start] == '?' || raw[start] == '>' || raw[start] == '=')) {
@@ -656,25 +680,37 @@ class VtTerminalBuffer(
             end--
         }
         val hasSpaceSuffix = (suffixEnd - end == 1 && raw[end] == ' ')
-        val body = if (start == 0 && end == raw.length) raw else raw.substring(start, end)
+        val bodyStart = start
+        val bodyEnd = end
+        val bodyLen = bodyEnd - bodyStart
 
         // Parse numeric CSI parameters into reusable scratch arrays (zero alloc for common escapes).
         var paramCount = 0
-        if (body.isNotEmpty()) {
-            val needed = max(1, body.count { it == ';' } + 1)
+        if (bodyLen > 0) {
+            var semiCount = 0
+            for (ci in bodyStart until bodyEnd) {
+                if (raw[ci] == ';') semiCount++
+            }
+            val needed = max(1, semiCount + 1)
             if (csiParamInts.size < needed) {
                 csiParamInts = IntArray(needed)
                 csiParamHasValue = BooleanArray(needed)
             }
-            var idx = 0
-            while (idx <= body.length) {
-                val semi = body.indexOf(';', idx)
-                val tokEnd = if (semi < 0) body.length else semi
+            var idx = bodyStart
+            while (idx <= bodyEnd) {
+                var semi = -1
+                for (ci in idx until bodyEnd) {
+                    if (raw[ci] == ';') {
+                        semi = ci
+                        break
+                    }
+                }
+                val tokEnd = if (semi < 0) bodyEnd else semi
                 var valAcc = 0
                 var overflow = false
                 var k = idx
                 while (k < tokEnd) {
-                    val ch = body[k]
+                    val ch = raw[k]
                     if (ch in '0'..'9') {
                         val digit = ch - '0'
                         if (valAcc > (Int.MAX_VALUE - digit) / 10) {
@@ -827,6 +863,7 @@ class VtTerminalBuffer(
                         row.attrs[i] = 0
                     }
                 }
+                row.markDirty()
             }
             'S' -> scrollUp(scrollTop, scrollBottom, p(0, 1).coerceAtMost(rows))
             'T' -> scrollDown(scrollTop, scrollBottom, p(0, 1).coerceAtMost(rows))
@@ -859,6 +896,7 @@ class VtTerminalBuffer(
                         row.attrs[i] = 0
                     }
                 }
+                row.markDirty()
             }
             'b' -> repeat(min(p(0, 1), cols)) { printCodepoint(lastPrintedChar) }
             'c' -> {
@@ -876,7 +914,7 @@ class VtTerminalBuffer(
             }
             'h' -> if (pZero(0, 0) == 4) insertMode = true
             'l' -> if (pZero(0, 0) == 4) insertMode = false
-            'm' -> handleSgr(body)
+            'm' -> handleSgr(raw, bodyStart, bodyEnd)
             'n' -> {
                 when (pZero(0, 0)) {
                     5 -> onReply?.invoke("\u001B[0n".toByteArray(Charsets.US_ASCII))
@@ -951,23 +989,39 @@ class VtTerminalBuffer(
         pendingWrap = false
     }
 
-    private fun handleSgr(body: String) {
-        if (body.isEmpty()) {
+    private fun handleSgr(body: CharSequence, start: Int = 0, end: Int = body.length) {
+        if (start >= end) {
             curFg = COLOR_DEFAULT
             curBg = COLOR_DEFAULT
             curAttr = 0
             return
         }
-        // Fast path: avoid split() allocations when no colon sub-parameters exist.
-        if (body.indexOf(':') < 0) {
-            val len = body.length
-            var idx = 0
-            fun peekCodeAt(pos: Int): Pair<Int, Int> {
-                if (pos > len) return Pair(-2, pos)
-                val semi = body.indexOf(';', pos)
-                val tokEnd = if (semi < 0) len else semi
-                val nextIdx = if (semi < 0) len + 1 else semi + 1
-                if (tokEnd == pos) return Pair(0, nextIdx)
+        var hasColon = false
+        for (ci in start until end) {
+            if (body[ci] == ':') {
+                hasColon = true
+                break
+            }
+        }
+        // Fast path: avoid split(), Pair, and boxed Integer allocations when no colon sub-parameters exist.
+        if (!hasColon) {
+            var idx = start
+            var nextCursor = start
+            fun readNextCode(pos: Int): Int {
+                if (pos > end) {
+                    nextCursor = pos
+                    return -2
+                }
+                var semi = -1
+                for (ci in pos until end) {
+                    if (body[ci] == ';') {
+                        semi = ci
+                        break
+                    }
+                }
+                val tokEnd = if (semi < 0) end else semi
+                nextCursor = if (semi < 0) end + 1 else semi + 1
+                if (tokEnd == pos) return 0
                 var value = 0
                 var overflow = false
                 var k = pos
@@ -985,13 +1039,12 @@ class VtTerminalBuffer(
                         break
                     }
                 }
-                val parsed = if (k == tokEnd && !overflow) value else -1
-                return Pair(parsed, nextIdx)
+                return if (k == tokEnd && !overflow) value else -1
             }
-            while (idx <= len) {
-                val (code, nextIdx) = peekCodeAt(idx)
-                idx = nextIdx
-                // -1 = malformed/overflow token (skip); -2 = EOF (only returned past len for 38/48 sub-peeks).
+            while (idx <= end) {
+                val code = readNextCode(idx)
+                idx = nextCursor
+                // -1 = malformed/overflow token (skip); -2 = EOF (only returned past end for 38/48 sub-peeks).
                 if (code == -1) continue
                 when (code) {
                     0 -> {
@@ -1018,17 +1071,22 @@ class VtTerminalBuffer(
                     in 100..107 -> curBg = indexedColor(code - 100 + 8)
                     38, 48 -> {
                         val isFg = code == 38
-                        val (kind, afterKind) = peekCodeAt(idx)
+                        val kind = readNextCode(idx)
+                        val afterKind = nextCursor
                         if (kind == 5) {
-                            val (c, afterC) = peekCodeAt(afterKind)
+                            val c = readNextCode(afterKind)
+                            val afterC = nextCursor
                             if (c >= 0) {
                                 idx = afterC
                                 if (isFg) curFg = indexedColor(c) else curBg = indexedColor(c)
                             }
                         } else if (kind == 2) {
-                            val (r, afterR) = peekCodeAt(afterKind)
-                            val (g, afterG) = peekCodeAt(afterR)
-                            val (b, afterB) = peekCodeAt(afterG)
+                            val r = readNextCode(afterKind)
+                            val afterR = nextCursor
+                            val g = readNextCode(afterR)
+                            val afterG = nextCursor
+                            val b = readNextCode(afterG)
+                            val afterB = nextCursor
                             if (r >= 0 && g >= 0 && b >= 0) {
                                 idx = afterB
                                 if (isFg) curFg = rgbColor(r, g, b) else curBg = rgbColor(r, g, b)
@@ -1039,7 +1097,7 @@ class VtTerminalBuffer(
             }
             return
         }
-        val tokens = body.split(';')
+        val tokens = body.subSequence(start, end).toString().split(';')
         var i = 0
         while (i < tokens.size) {
             val tok = tokens[i]

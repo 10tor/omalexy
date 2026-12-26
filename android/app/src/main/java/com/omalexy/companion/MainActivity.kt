@@ -249,11 +249,9 @@ class MainActivity : AppCompatActivity() {
         val herdrSessions by LinkState.herdrSessions.collectAsState()
         val omarchyTermVisible by LinkState.omarchyTermVisible.collectAsState()
         val omarchyTermTitle by LinkState.omarchyTermTitle.collectAsState()
-        val omarchyTermOutputState = LinkState.omarchyTermOutput.collectAsState()
+        val omarchyHasOutputState = LinkState.omarchyTermHasOutput.collectAsState()
         val laptopTheme by LinkState.laptopTheme.collectAsState()
         val activeModifiersSet by remember { derivedStateOf { activeModifiers.toSet() } }
-        val laptopStatsState = LinkState.laptopStats.collectAsState()
-        val mediaState by LinkState.mediaState.collectAsState()
         val midiAvailable by LinkState.midiAvailable.collectAsState()
         val laptopScreenshot by LinkState.laptopScreenshot.collectAsState()
         val customCommands by LinkState.customCommands.collectAsState()
@@ -339,18 +337,6 @@ class MainActivity : AppCompatActivity() {
                 permState.value.bluetoothAudio,
                 permState.value.fullFileAccess,
             ).count { !it }
-        }
-
-        val monitors = remember(laptopStatsState.value) {
-            val list = mutableListOf<String>()
-            val arr = laptopStatsState.value?.optJSONArray("monitors")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val m = arr.optJSONObject(i)?.optString("name").orEmpty()
-                    if (m.isNotBlank()) list.add(m)
-                }
-            }
-            list
         }
 
         OmalexyTheme(palette = palette) {
@@ -689,6 +675,7 @@ class MainActivity : AppCompatActivity() {
                                             onUnlockPassword = { pw, enroll, alsoScreen -> submitPasswordUnlock(pw, enroll, alsoScreen) },
                                         )
                                     } else {
+                                        ControlStatsHost { monitors ->
                                         ControlScreen(
                                             monitors = monitors,
                                             selectedMonitor = selectedMonitorState.value,
@@ -833,6 +820,7 @@ class MainActivity : AppCompatActivity() {
                                                 )
                                             },
                                         )
+                                        }
                                     }
 
                                     2 -> if (!unlocked) {
@@ -850,9 +838,10 @@ class MainActivity : AppCompatActivity() {
                                             onUnlockPassword = { pw, enroll, alsoScreen -> submitPasswordUnlock(pw, enroll, alsoScreen) },
                                         )
                                     } else {
+                                        RemoteStatsHost { remoteStats, remoteMedia ->
                                         RemoteScreen(
-                                            stats = laptopStatsState.value,
-                                            media = mediaState,
+                                            stats = remoteStats,
+                                            media = remoteMedia,
                                             screenshot = laptopScreenshot,
                                             customCommands = customCommands,
                                             onRefreshStats = {
@@ -930,6 +919,7 @@ class MainActivity : AppCompatActivity() {
                                             },
                                             onLockRemoteSession = { LinkService.instance?.lockLaptopControl() },
                                         )
+                                        }
                                     }
 
                                     3 -> if (!unlocked) {
@@ -994,7 +984,7 @@ class MainActivity : AppCompatActivity() {
                                             noticeText = omarchyMenuNotice,
                                             errorText = omarchyMenuError,
                                             midiAvailable = midiAvailable,
-                                            hasActivePtyTask = { omarchyTermOutputState.value.isNotBlank() },
+                                            hasActivePtyTask = { omarchyHasOutputState.value },
                                             onToggleLaptopMenu = {
                                                 LinkService.instance?.sendPrivilegedPacket(
                                                     JSONObject().put("type", "omarchy.menu_laptop").put("verb", "toggle").put("route", "root")
@@ -1140,9 +1130,8 @@ class MainActivity : AppCompatActivity() {
 
                 // Omarchy Live Output PTY Sheet (Screen 7b)
                 if (omarchyTermVisible) {
-                    OmarchyLiveOutputSheet(
+                    OmarchyTermSheetHost(
                         title = omarchyTermTitle,
-                        output = { omarchyTermOutputState.value },
                         onSendInput = { txt -> sendPtyBytes(txt.toByteArray(Charsets.UTF_8), "omarchy") },
                         onSendCtrlC = { sendPtyBytes(byteArrayOf(0x03), "omarchy") },
                         onClose = { LinkState.omarchyTermVisible.value = false },
@@ -1826,5 +1815,54 @@ class MainActivity : AppCompatActivity() {
         if (missing.isNotEmpty()) {
             permLauncher.launch(missing.toTypedArray())
         }
+    }
+
+    @Composable
+    private fun ControlStatsHost(content: @Composable (List<String>) -> Unit) {
+        val statsState = LinkState.laptopStats.collectAsState()
+        val monitors by remember {
+            derivedStateOf {
+                val list = mutableListOf<String>()
+                val arr = statsState.value?.optJSONArray("monitors")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i)?.optString("name").orEmpty()
+                        if (m.isNotBlank()) list.add(m)
+                    }
+                }
+                list
+            }
+        }
+        content(monitors)
+    }
+
+    @Composable
+    private fun RemoteStatsHost(content: @Composable (JSONObject?, JSONObject?) -> Unit) {
+        val statsState = LinkState.laptopStats.collectAsState()
+        val mediaState = LinkState.mediaState.collectAsState()
+        content(statsState.value, mediaState.value)
+    }
+
+    @Composable
+    private fun OmarchyTermSheetHost(
+        title: String,
+        onSendInput: (String) -> Unit,
+        onSendCtrlC: () -> Unit,
+        onClose: () -> Unit,
+    ) {
+        val termLinesState = LinkState.omarchyTermLines.collectAsState()
+        val termFinishedState = LinkState.omarchyTermFinished.collectAsState()
+        val termSeqState = LinkState.omarchyTermSeq.collectAsState()
+        val termOutputState = LinkState.omarchyTermOutput.collectAsState()
+        OmarchyLiveOutputSheet(
+            title = title,
+            output = { termOutputState.value },
+            lines = { termLinesState.value },
+            isFinished = { termFinishedState.value },
+            outputSeq = { termSeqState.value },
+            onSendInput = onSendInput,
+            onSendCtrlC = onSendCtrlC,
+            onClose = onClose,
+        )
     }
 }

@@ -87,6 +87,10 @@ class TerminalCanvasView(context: Context) : View(context) {
     private var frameScrollOffset = Int.MIN_VALUE
     private var frameColors: TerminalColors? = null
     private var frameFontSizeSp = Float.NaN
+    private var frameCols = -1
+    private var frameRowVersions = LongArray(0)
+    private var runChars = CharArray(256)
+    private val singleCharBuf = CharArray(2)
 
     private var cursorBlinkOn = true
     private val blinkHandler = Handler(Looper.getMainLooper())
@@ -468,8 +472,14 @@ class TerminalCanvasView(context: Context) : View(context) {
         startY: Float,
         sbSize: Int,
         firstVisibleGlobalRow: Int,
+        fullRedraw: Boolean,
     ) {
-        canvas.drawColor(colors.background)
+        if (fullRedraw) {
+            canvas.drawColor(colors.background)
+        }
+        if (frameRowVersions.size != snap.rows) {
+            frameRowVersions = LongArray(snap.rows) { Long.MIN_VALUE }
+        }
 
         fun rowAt(globalIdx: Int): TermRow? = when {
             globalIdx < 0 -> null
@@ -478,16 +488,31 @@ class TerminalCanvasView(context: Context) : View(context) {
             else -> null
         }
 
-        val runText = StringBuilder()
+        if (runChars.size < snap.cols) {
+            runChars = CharArray(max(256, snap.cols))
+        }
+        var runLen = 0
         var runStartCol = -1
         var runFg = 0
         var runAttr = 0
 
         for (vy in 0 until snap.rows) {
             val globalRowIdx = firstVisibleGlobalRow + vy
-            val row = rowAt(globalRowIdx) ?: continue
+            val row = rowAt(globalRowIdx)
+            val rowVer = row?.version ?: -1L
+            if (!fullRedraw && frameRowVersions[vy] == rowVer) {
+                continue
+            }
+            frameRowVersions[vy] = rowVer
+
             val top = startY + vy * lineHeight
             val bottom = top + lineHeight
+            if (!fullRedraw) {
+                bgPaint.color = colors.background
+                canvas.drawRect(0f, top, width.toFloat(), bottom + 0.5f, bgPaint)
+            }
+            if (row == null) continue
+
             val baseline = top + baselineOffset
             val colCount = min(snap.cols, row.size)
 
@@ -514,23 +539,22 @@ class TerminalCanvasView(context: Context) : View(context) {
 
             // Batch glyphs with matching paint attributes into one drawText call.
             fun flushRun() {
-                if (runStartCol >= 0 && runText.isNotEmpty()) {
+                if (runStartCol >= 0 && runLen > 0) {
                     textPaint.color = runFg
                     textPaint.isFakeBoldText = (runAttr and VtTerminalBuffer.ATTR_BOLD) != 0
                     textPaint.textSkewX = if ((runAttr and VtTerminalBuffer.ATTR_ITALIC) != 0) -0.2f else 0f
                     textPaint.isUnderlineText = (runAttr and VtTerminalBuffer.ATTR_UNDERLINE) != 0
                     textPaint.isStrikeThruText = (runAttr and VtTerminalBuffer.ATTR_STRIKE) != 0
-                    canvas.drawText(runText.toString(), startX + runStartCol * charWidth, baseline, textPaint)
+                    canvas.drawText(runChars, 0, runLen, startX + runStartCol * charWidth, baseline, textPaint)
                 }
-                runText.setLength(0)
+                runLen = 0
                 runStartCol = -1
             }
 
-            val singleCharBuf = CharArray(2)
             for (col in 0 until colCount) {
                 val cp = row.chars[col]
                 if (cp <= 32) {
-                    if (runStartCol >= 0) runText.append(' ')
+                    if (runStartCol >= 0) runChars[runLen++] = ' '
                     continue
                 }
                 val fg = resolvedForeground(row, col)
@@ -548,13 +572,13 @@ class TerminalCanvasView(context: Context) : View(context) {
                     val count = Character.toChars(cp, singleCharBuf, 0)
                     canvas.drawText(singleCharBuf, 0, count, startX + col * charWidth, baseline, textPaint)
                 } else if (runStartCol >= 0 && runFg == fg && runAttr == attr) {
-                    runText.append(cp.toChar())
+                    runChars[runLen++] = cp.toChar()
                 } else {
                     flushRun()
                     runStartCol = col
                     runFg = fg
                     runAttr = attr
-                    runText.append(cp.toChar())
+                    runChars[runLen++] = cp.toChar()
                 }
             }
             flushRun()
@@ -592,14 +616,16 @@ class TerminalCanvasView(context: Context) : View(context) {
             frameFontSizeSp = Float.NaN
         }
 
-        if (frameRevision != snap.revision || frameScrollOffset != clampedScroll
+        val fullRedraw = frameRevision == Long.MIN_VALUE || frameScrollOffset != clampedScroll
             || frameColors != colors || frameFontSizeSp != fontSizeSp
-        ) {
-            renderFrame(frameCanvas!!, snap, startX, startY, sbSize, firstVisibleGlobalRow)
+            || frameCols != snap.cols || frameRowVersions.size != snap.rows
+        if (fullRedraw || frameRevision != snap.revision) {
+            renderFrame(frameCanvas!!, snap, startX, startY, sbSize, firstVisibleGlobalRow, fullRedraw)
             frameRevision = snap.revision
             frameScrollOffset = clampedScroll
             frameColors = colors
             frameFontSizeSp = fontSizeSp
+            frameCols = snap.cols
         }
         canvas.drawBitmap(frame, 0f, 0f, null)
 

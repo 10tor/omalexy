@@ -72,6 +72,10 @@ object LinkState {
     val omarchyTermVisible = MutableStateFlow(false)
     val omarchyTermTitle = MutableStateFlow("")
     val omarchyTermOutput = MutableStateFlow("")
+    val omarchyTermLines = MutableStateFlow<List<String>>(emptyList())
+    val omarchyTermHasOutput = MutableStateFlow(false)
+    val omarchyTermFinished = MutableStateFlow(false)
+    val omarchyTermSeq = MutableStateFlow(0L)
 
     val laptopTheme = MutableStateFlow<JSONObject?>(null)
     val laptopStats = MutableStateFlow<JSONObject?>(null)
@@ -110,6 +114,11 @@ object LinkState {
     val laptopBtName = MutableStateFlow("")
 
     private val omarchyTermBuilder = StringBuilder()
+    private val omarchyLineDeque = ArrayDeque<String>()
+    private val omarchyPartialLine = StringBuilder()
+    private var omarchyPartialTail = ""
+    private val maxOmarchyTermLines = 500
+    private val maxPartialLineChars = 2048
     private val ansiCsiRegex = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
     private val ansiOscRegex = Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)")
 
@@ -131,19 +140,69 @@ object LinkState {
 
     @Synchronized
     fun startOmarchyTerm(title: String, command: String) {
+        val header = "$ $command"
         omarchyTermBuilder.setLength(0)
-        omarchyTermBuilder.append("$ ").append(command).append("\n")
+        omarchyTermBuilder.append(header).append('\n')
+        omarchyLineDeque.clear()
+        omarchyLineDeque.addLast(header)
+        omarchyPartialLine.setLength(0)
+        omarchyPartialTail = ""
         omarchyTermTitle.value = title
+        omarchyTermFinished.value = false
+        omarchyTermLines.value = listOf(header)
+        omarchyTermHasOutput.value = true
         omarchyTermOutput.value = omarchyTermBuilder.toString()
+        omarchyTermSeq.value = omarchyTermSeq.value + 1L
         omarchyTermVisible.value = true
     }
 
     @Synchronized
     fun appendOmarchyTerm(chunk: String) {
-        omarchyTermBuilder.append(cleanAnsi(chunk))
+        val clean = cleanAnsi(chunk)
+        if (clean.isEmpty()) return
+        omarchyTermBuilder.append(clean)
         if (omarchyTermBuilder.length > 24000) {
             omarchyTermBuilder.delete(0, omarchyTermBuilder.length - 18000)
         }
-        omarchyTermOutput.value = omarchyTermBuilder.toString()
+        var doneNow = omarchyTermFinished.value
+        var start = 0
+        while (start < clean.length) {
+            val nl = clean.indexOf('\n', start)
+            if (nl < 0) {
+                omarchyPartialLine.append(clean, start, clean.length)
+                if (!doneNow && (omarchyPartialTail + omarchyPartialLine).contains("[Finished")) doneNow = true
+                // Prevent unbounded growth / O(N^2) snapshot copy on newline-less progress streams.
+                while (omarchyPartialLine.length > maxPartialLineChars) {
+                    val wrapped = omarchyPartialLine.substring(0, maxPartialLineChars)
+                    omarchyLineDeque.addLast(wrapped)
+                    if (omarchyLineDeque.size > maxOmarchyTermLines) omarchyLineDeque.removeFirst()
+                    omarchyPartialTail = wrapped.takeLast(12)
+                    omarchyPartialLine.delete(0, maxPartialLineChars)
+                }
+                break
+            }
+            omarchyPartialLine.append(clean, start, nl)
+            val line = omarchyPartialLine.toString()
+            if (!doneNow && (omarchyPartialTail + line).contains("[Finished")) doneNow = true
+            omarchyLineDeque.addLast(line)
+            if (omarchyLineDeque.size > maxOmarchyTermLines) omarchyLineDeque.removeFirst()
+            omarchyPartialLine.setLength(0)
+            omarchyPartialTail = ""
+            start = nl + 1
+        }
+        val snapshot = ArrayList<String>(omarchyLineDeque.size + if (omarchyPartialLine.isNotEmpty()) 1 else 0)
+        snapshot.addAll(omarchyLineDeque)
+        if (omarchyPartialLine.isNotEmpty()) snapshot.add(omarchyPartialLine.toString())
+        omarchyTermLines.value = snapshot
+        if (snapshot.isNotEmpty() && !omarchyTermHasOutput.value) {
+            omarchyTermHasOutput.value = true
+        }
+        if (doneNow != omarchyTermFinished.value) {
+            omarchyTermFinished.value = doneNow
+        }
+        if (doneNow) {
+            omarchyTermOutput.value = omarchyTermBuilder.toString()
+        }
+        omarchyTermSeq.value = omarchyTermSeq.value + 1L
     }
 }
