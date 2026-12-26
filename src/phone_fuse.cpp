@@ -767,10 +767,15 @@ void PhoneFuse::unmount() {
     }
 
     if (!mp.isEmpty()) {
-        if (const QString fuser = QStandardPaths::findExecutable(QStringLiteral("fusermount3")); !fuser.isEmpty()) {
-            QProcess p;
-            p.start(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), QStringLiteral("--"), mp});
-            p.waitForFinished(1000);
+        // Only run the lazy fusermount3 fallback when fuse_unmount(f) did not already run,
+        // avoiding a redundant blocking subprocess on normal unmounts and keeping cleanup
+        // serialized so a late unmount can never detach a subsequent mount().
+        if (!f) {
+            if (const QString fuser = QStandardPaths::findExecutable(QStringLiteral("fusermount3")); !fuser.isEmpty()) {
+                QProcess p;
+                p.start(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), QStringLiteral("--"), mp});
+                p.waitForFinished(1000);
+            }
         }
         if (removeBookmarks)
             syncFilesAppBookmarks(mp, QString(), false);

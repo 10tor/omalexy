@@ -694,10 +694,17 @@ ApplicationWindow {
                     onCurrentIndexChanged: {
                         const page = pages.children[currentIndex]
                         if (page) {
+                            if (page.everActive !== undefined)
+                                page.everActive = true
                             pageFadeAnim.stop()
                             pageFadeAnim.target = page
                             pageFadeAnim.start()
                         }
+                    }
+                    Component.onCompleted: {
+                        const page = pages.children[currentIndex]
+                        if (page && page.everActive !== undefined)
+                            page.everActive = true
                     }
 
                     // Page 0: Connect & Pair (Cardless 2-Column Layout + 1px Hairlines)
@@ -1036,8 +1043,14 @@ ApplicationWindow {
                         }
                     }
 
-                    // Page 1: Share & Clipboard
-                    Item {
+                    // Page 1: Share & Clipboard (lazy-loaded on first visit)
+                    Loader {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        property bool everActive: false
+                        active: everActive
+                        sourceComponent: Component {
+                        Item {
                         ScrollView {
                             id: shareScroll
                             anchors.fill: parent
@@ -1177,10 +1190,18 @@ ApplicationWindow {
                                 }
                             }
                         }
+                        }
+                        }
                     }
 
-                    // Page 2: Device Files Browser
-                    Item {
+                    // Page 2: Device Files Browser (lazy-loaded on first visit)
+                    Loader {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        property bool everActive: false
+                        active: everActive
+                        sourceComponent: Component {
+                        Item {
                         ColumnLayout {
                             anchors.fill: parent
                             anchors.margins: 32
@@ -1365,10 +1386,18 @@ ApplicationWindow {
                                 }
                             }
                         }
+                        }
+                        }
                     }
 
-                    // Page 3: Notifications & Events
-                    Item {
+                    // Page 3: Notifications & Events (lazy-loaded on first visit)
+                    Loader {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        property bool everActive: false
+                        active: everActive
+                        sourceComponent: Component {
+                        Item {
                         ColumnLayout {
                             anchors.fill: parent
                             anchors.margins: 32
@@ -1599,10 +1628,18 @@ ApplicationWindow {
                                 }
                             }
                         }
+                        }
+                        }
                     }
 
-                    // Page 4: Mirror & Camera
-                    Item {
+                    // Page 4: Mirror & Camera (lazy-loaded on first visit)
+                    Loader {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        property bool everActive: false
+                        active: everActive
+                        sourceComponent: Component {
+                        Item {
                         id: mirrorCamPage
                         property string camFacing: "back"
                         ScrollView {
@@ -2167,10 +2204,18 @@ ApplicationWindow {
                                 }
                             }
                         }
+                        }
+                        }
                     }
 
-                    // Page 5: Remote & Security
-                    Item {
+                    // Page 5: Remote & Security (lazy-loaded on first visit)
+                    Loader {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        property bool everActive: false
+                        active: everActive
+                        sourceComponent: Component {
+                        Item {
                         ScrollView {
                             id: secScroll
                             anchors.fill: parent
@@ -2367,10 +2412,18 @@ ApplicationWindow {
                                 }
                             }
                         }
+                        }
+                        }
                     }
 
-                    // Page 6: Dedicated Calls & Messages Section (with Contacts)
-                    Item {
+                    // Page 6: Dedicated Calls & Messages Section (lazy-loaded on first visit)
+                    Loader {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        property bool everActive: false
+                        active: everActive
+                        sourceComponent: Component {
+                        Item {
                         id: callsMsgsPage
                         property string selectedNumber: ""
                         property string selectedLabel: ""
@@ -2739,6 +2792,8 @@ ApplicationWindow {
                                     }
                                 }
                             }
+                        }
+                        }
                         }
                     }
                 }
