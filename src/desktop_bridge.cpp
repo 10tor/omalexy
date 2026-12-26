@@ -2312,7 +2312,7 @@ bool DesktopBridge::setBackgroundServiceEnabled(bool enabled, QString *errorOut)
             "Restart=on-failure\n"
             "RestartSec=2\n\n"
             "[Install]\n"
-            "WantedBy=default.target\n").arg(binPath);
+            "WantedBy=graphical-session.target\n").arg(binPath);
 
         QSaveFile f(unitPath);
         f.setDirectWriteFallback(false);
@@ -2330,6 +2330,10 @@ bool DesktopBridge::setBackgroundServiceEnabled(bool enabled, QString *errorOut)
         QProcess p1;
         p1.start(systemctl, {"--user", "daemon-reload"});
         p1.waitForFinished(2000);
+        // Drop the pre-graphical-session enablement link so the daemon is not
+        // also pulled in by default.target before the Wayland socket exists.
+        QFile::remove(QDir::homePath()
+                      + QStringLiteral("/.config/systemd/user/default.target.wants/omalexy.service"));
         QProcess p2;
         p2.start(systemctl, {"--user", "enable", "omalexy.service"});
         p2.waitForFinished(2000);
