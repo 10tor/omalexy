@@ -193,9 +193,12 @@ void stopOwnedProcess(QProcess *&slot, QObject *receiver, bool gracefulTerminate
 } // namespace
 
 DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
-    : QObject(parent), m_configDir(configDir) {
+    : QObject(parent), m_configDir(configDir), m_omarchyMenuState(std::make_shared<OmarchyMenuCache>()) {
     refreshTools();
     loadCustomCommands();
+
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen"))
+        scheduleOmarchyMenuRefresh();
 
     connect(&m_screenTimer, &QTimer::timeout, this, &DesktopBridge::captureNextScreenFrame);
     m_callRingTimer.setInterval(1800);
@@ -1026,6 +1029,103 @@ QString findActiveChildReason(qint64 rootPid, const QHash<qint64, QList<ProcNode
     return QString();
 }
 
+// Walks only the terminal's subtree via /proc/<pid>/task/<pid>/children
+// (CONFIG_PROC_CHILDREN) instead of scanning /proc/*/stat for every process.
+QString findActiveChildReasonFast(qint64 rootPid, bool *supportedOut) {
+    if (supportedOut)
+        *supportedOut = false;
+    if (rootPid <= 1)
+        return QString();
+    static const QSet<QString> kIdleShells = {
+        "sh", "bash", "zsh", "fish", "dash", "ksh", "ash", "nu", "elvish", "starship", "tmux"
+    };
+    QFile probe(QStringLiteral("/proc/%1/task/%1/children").arg(rootPid));
+    if (!probe.open(QIODevice::ReadOnly))
+        return QString();
+    if (supportedOut)
+        *supportedOut = true;
+
+    QList<qint64> queue{rootPid};
+    QSet<qint64> visited{rootPid};
+    int hops = 0;
+    bool first = true;
+    while (!queue.isEmpty() && hops < 64) {
+        const qint64 cur = queue.takeFirst();
+        ++hops;
+        QByteArray raw;
+        if (first) {
+            raw = probe.readAll();
+            probe.close();
+            first = false;
+        } else {
+            QFile cf(QStringLiteral("/proc/%1/task/%1/children").arg(cur));
+            if (!cf.open(QIODevice::ReadOnly))
+                continue;
+            raw = cf.readAll();
+        }
+        const QList<QByteArray> parts = raw.trimmed().split(' ');
+        for (const QByteArray &part : parts) {
+            if (part.isEmpty())
+                continue;
+            bool ok = false;
+            const qint64 childPid = part.toLongLong(&ok);
+            if (!ok || childPid <= 1 || visited.contains(childPid))
+                continue;
+            visited.insert(childPid);
+            QFile commFile(QStringLiteral("/proc/%1/comm").arg(childPid));
+            if (!commFile.open(QIODevice::ReadOnly))
+                continue;
+            const QString comm = QString::fromLatin1(commFile.readAll()).trimmed();
+            if (!comm.isEmpty() && !kIdleShells.contains(comm.toLower()))
+                return QStringLiteral("Active process: %1").arg(comm);
+            queue.append(childPid);
+        }
+    }
+    return QString();
+}
+
+QString hyprlandSocketPath() {
+    const QString sig = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+    const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (sig.isEmpty() || runtimeDir.isEmpty())
+        return QString();
+    return runtimeDir + QStringLiteral("/hypr/") + sig + QStringLiteral("/.socket.sock");
+}
+
+bool queryHyprlandSocket(const QByteArray &command, QByteArray *replyOut, int timeoutMs = 250) {
+    const QString sockPath = hyprlandSocketPath();
+    if (sockPath.isEmpty())
+        return false;
+    QLocalSocket sock;
+    sock.connectToServer(sockPath, QIODevice::ReadWrite);
+    if (!sock.waitForConnected(qMin(100, timeoutMs)))
+        return false;
+    if (sock.write(command) != command.size())
+        return false;
+    if (!sock.waitForBytesWritten(qMin(100, timeoutMs)))
+        return false;
+    QByteArray reply;
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        const int remain = qMax(1, timeoutMs - static_cast<int>(timer.elapsed()));
+        if (sock.bytesAvailable() > 0) {
+            reply.append(sock.readAll());
+        } else if (!sock.waitForReadyRead(remain)) {
+            if (sock.bytesAvailable() > 0)
+                reply.append(sock.readAll());
+            break;
+        }
+        if (sock.state() == QLocalSocket::UnconnectedState && sock.bytesAvailable() == 0)
+            break;
+    }
+    if (sock.bytesAvailable() > 0)
+        reply.append(sock.readAll());
+    if (replyOut)
+        *replyOut = reply;
+    return !reply.isEmpty();
+}
+
 } // namespace
 
 QVariantMap DesktopBridge::readSystemStats() {
@@ -1154,17 +1254,25 @@ QVariantMap DesktopBridge::readSystemStats() {
         bctlProc.start(bctl, {"-m"});
         started << &bctlProc;
     }
-    const QString hyprctl = cachedExecutable("hyprctl");
-    if (!hyprctl.isEmpty()) {
-        hyprProc.start(hyprctl, {"--batch", "j/activewindow ; j/activeworkspace ; j/workspaces ; j/clients ; j/monitors"});
-        started << &hyprProc;
-    }
+    QByteArray hyprRaw;
+    bool hyprSocketOk = false;
     QString shellBin = cachedExecutable("omarchy-shell");
     if (shellBin.isEmpty() && QFileInfo::exists("/usr/share/omarchy/bin/omarchy-shell"))
         shellBin = QStringLiteral("/usr/share/omarchy/bin/omarchy-shell");
     if (!shellBin.isEmpty() && qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")) {
         lockProc.start(shellBin, {"lock", "isLocked"});
         started << &lockProc;
+    }
+
+    hyprSocketOk = queryHyprlandSocket(
+        QByteArrayLiteral("[[BATCH]]j/activewindow ; j/activeworkspace ; j/workspaces ; j/clients ; j/monitors"),
+        &hyprRaw, 250);
+    if (!hyprSocketOk) {
+        const QString hyprctl = cachedExecutable("hyprctl");
+        if (!hyprctl.isEmpty()) {
+            hyprProc.start(hyprctl, {"--batch", "j/activewindow ; j/activeworkspace ; j/workspaces ; j/clients ; j/monitors"});
+            started << &hyprProc;
+        }
     }
 
     waitAllConcurrent(started, 400);
@@ -1190,8 +1298,8 @@ QVariantMap DesktopBridge::readSystemStats() {
         }
     }
 
-    if (hyprProc.isOpen() && hyprProc.exitStatus() == QProcess::NormalExit) {
-        const QByteArray raw = hyprProc.readAllStandardOutput();
+    if (hyprSocketOk || (hyprProc.isOpen() && hyprProc.exitStatus() == QProcess::NormalExit)) {
+        const QByteArray raw = hyprSocketOk ? hyprRaw : hyprProc.readAllStandardOutput();
         // Hyprland separates batch replies with blank lines (`\n\n\n`).
         const QStringList jsonBlocks = QString::fromUtf8(raw).split(QStringLiteral("\n\n\n"), Qt::KeepEmptyParts);
 
@@ -1335,11 +1443,15 @@ QVariantMap DesktopBridge::readSystemStats() {
 
                 QString busyReason;
                 if (isTerminal) {
-                    if (!procKidsLoaded) {
-                        procKids = readProcChildrenMap();
-                        procKidsLoaded = true;
+                    bool fastOk = false;
+                    busyReason = findActiveChildReasonFast(pid, &fastOk);
+                    if (!fastOk) {
+                        if (!procKidsLoaded) {
+                            procKids = readProcChildrenMap();
+                            procKidsLoaded = true;
+                        }
+                        busyReason = findActiveChildReason(pid, procKids);
                     }
-                    busyReason = findActiveChildReason(pid, procKids);
                 } else if (mediaPlayingNow && !mediaTitleNow.isEmpty()
                            && title.contains(mediaTitleNow, Qt::CaseInsensitive)) {
                     busyReason = QStringLiteral("Playing media: %1").arg(mediaTitleNow);
@@ -1536,18 +1648,24 @@ void DesktopBridge::seekMediaTo(qint64 positionMs) {
 namespace {
 
 bool runHyprDispatch(const QString &luaExpr, const QStringList &classicArgs) {
-    const QString hyprctl = cachedExecutable("hyprctl");
-    if (hyprctl.isEmpty())
-        return false;
+    auto isReplyOk = [](const QByteArray &raw) {
+        const QString reply = QString::fromUtf8(raw).trimmed();
+        return !reply.contains(QLatin1String("error"), Qt::CaseInsensitive)
+            && !reply.contains(QLatin1String("unknown"), Qt::CaseInsensitive);
+    };
 
     auto tryCall = [&](const QStringList &args) {
+        QByteArray sockReply;
+        if (queryHyprlandSocket(args.join(QLatin1Char(' ')).toUtf8(), &sockReply, 250))
+            return isReplyOk(sockReply);
+        const QString hyprctl = cachedExecutable("hyprctl");
+        if (hyprctl.isEmpty())
+            return false;
         QProcess p;
         p.start(hyprctl, args);
         if (!p.waitForFinished(250) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0)
             return false;
-        const QString reply = QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError()).trimmed();
-        return !reply.contains(QLatin1String("error"), Qt::CaseInsensitive)
-            && !reply.contains(QLatin1String("unknown"), Qt::CaseInsensitive);
+        return isReplyOk(p.readAllStandardOutput() + p.readAllStandardError());
     };
 
     if (!luaExpr.isEmpty() && tryCall({"dispatch", luaExpr}))
@@ -1704,14 +1822,18 @@ namespace {
 QString findBrowserWindowOnWorkspace(int workspaceId) {
     if (workspaceId <= 0)
         return {};
-    const QString hyprctl = QStandardPaths::findExecutable(QStringLiteral("hyprctl"));
-    if (hyprctl.isEmpty())
-        return {};
-    QProcess p;
-    p.start(hyprctl, {QStringLiteral("clients"), QStringLiteral("-j")});
-    if (!p.waitForFinished(250) || p.exitCode() != 0)
-        return {};
-    const QJsonArray arr = QJsonDocument::fromJson(p.readAllStandardOutput()).array();
+    QByteArray raw;
+    if (!queryHyprlandSocket(QByteArrayLiteral("j/clients"), &raw, 250)) {
+        const QString hyprctl = cachedExecutable(QStringLiteral("hyprctl"));
+        if (hyprctl.isEmpty())
+            return {};
+        QProcess p;
+        p.start(hyprctl, {QStringLiteral("clients"), QStringLiteral("-j")});
+        if (!p.waitForFinished(250) || p.exitCode() != 0)
+            return {};
+        raw = p.readAllStandardOutput();
+    }
+    const QJsonArray arr = QJsonDocument::fromJson(raw).array();
     for (const QJsonValue &v : arr) {
         const QJsonObject obj = v.toObject();
         const int wsId = obj.value(QStringLiteral("workspace")).toObject().value(QStringLiteral("id")).toInt(-1);
@@ -2246,14 +2368,18 @@ QVariantList DesktopBridge::listMonitors() const {
         return m_monitorsCache;
 
     QVariantList out;
-    const QString hyprctl = cachedExecutable("hyprctl");
-    if (hyprctl.isEmpty())
-        return out;
-    QProcess p;
-    p.start(hyprctl, {"monitors", "-j"});
-    if (!p.waitForFinished(300))
-        return out;
-    const QJsonArray arr = QJsonDocument::fromJson(p.readAllStandardOutput()).array();
+    QByteArray raw;
+    if (!queryHyprlandSocket(QByteArrayLiteral("j/monitors"), &raw, 300)) {
+        const QString hyprctl = cachedExecutable("hyprctl");
+        if (hyprctl.isEmpty())
+            return out;
+        QProcess p;
+        p.start(hyprctl, {"monitors", "-j"});
+        if (!p.waitForFinished(300))
+            return out;
+        raw = p.readAllStandardOutput();
+    }
+    const QJsonArray arr = QJsonDocument::fromJson(raw).array();
     for (const QJsonValue &v : arr) {
         const QJsonObject o = v.toObject();
         out.append(QVariantMap{
@@ -2335,10 +2461,29 @@ bool DesktopBridge::resolveMonitorExtent(const QString &monitor, double normX, d
 }
 
 QByteArray DesktopBridge::extractLatestJpegFrame(QByteArray *buffer) {
-    if (!buffer || buffer->isEmpty())
+    return extractLatestJpegFrame(buffer, nullptr);
+}
+
+QByteArray DesktopBridge::extractLatestJpegFrame(QByteArray *buffer, qsizetype *scanCursor) {
+    if (!buffer || buffer->isEmpty()) {
+        if (scanCursor)
+            *scanCursor = 0;
         return {};
+    }
     QByteArray latest;
     qsizetype consumed = 0;
+    if (scanCursor && *scanCursor >= 2) {
+        if (buffer->startsWith("\xFF\xD8")) {
+            const qsizetype eoi = buffer->indexOf("\xFF\xD9", *scanCursor);
+            if (eoi < 0) {
+                *scanCursor = qMax<qsizetype>(2, buffer->size() - 1);
+                return {};
+            }
+            latest = buffer->mid(0, eoi + 2);
+            consumed = eoi + 2;
+        }
+        *scanCursor = 0;
+    }
     while (true) {
         const qsizetype soi = buffer->indexOf("\xFF\xD8", consumed);
         if (soi < 0)
@@ -2347,11 +2492,15 @@ QByteArray DesktopBridge::extractLatestJpegFrame(QByteArray *buffer) {
         if (eoi < 0) {
             if (soi > 0)
                 buffer->remove(0, soi);
+            if (scanCursor)
+                *scanCursor = qMax<qsizetype>(2, buffer->size() - 1);
             return latest;
         }
         latest = buffer->mid(soi, (eoi + 2) - soi);
         consumed = eoi + 2;
     }
+    if (scanCursor)
+        *scanCursor = 0;
     if (consumed >= buffer->size())
         buffer->clear();
     else if (consumed > 0)
@@ -2585,7 +2734,41 @@ void DesktopBridge::startPipeWireScreenCast(quint64 seq) {
     bus.asyncCall(createMsg);
 }
 
-void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nodeId, int srcWidth, int srcHeight) {
+struct VaapiJpegPair {
+    QString postproc;
+    QString encoder;
+};
+
+VaapiJpegPair detectVaapiJpegPair() {
+    static QMutex mu;
+    static bool checked = false;
+    static VaapiJpegPair cached;
+    QMutexLocker locker(&mu);
+    if (checked)
+        return cached;
+    checked = true;
+
+    const bool hasRenderNode = !QDir(QStringLiteral("/dev/dri")).entryList({QStringLiteral("renderD*")}, QDir::System).isEmpty();
+    if (!hasRenderNode)
+        return cached;
+    const QString inspect = QStandardPaths::findExecutable(QStringLiteral("gst-inspect-1.0"));
+    if (inspect.isEmpty())
+        return cached;
+    auto hasElem = [&](const QString &name) {
+        QProcess p;
+        p.start(inspect, {name});
+        return p.waitForFinished(500) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+    };
+    if (hasElem(QStringLiteral("vapostproc")) && hasElem(QStringLiteral("vajpegenc"))) {
+        cached = {QStringLiteral("vapostproc"), QStringLiteral("vajpegenc")};
+    } else if (hasElem(QStringLiteral("vaapipostproc")) && hasElem(QStringLiteral("vaapijpegenc"))) {
+        cached = {QStringLiteral("vaapipostproc"), QStringLiteral("vaapijpegenc")};
+    }
+    return cached;
+}
+
+void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nodeId, int srcWidth, int srcHeight,
+                                                bool allowHardware) {
     if (seq != m_screenStreamSeq || !m_pipewireStreamActive)
         return;
 
@@ -2617,16 +2800,36 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
         return;
     }
 
+    const VaapiJpegPair vaapi = allowHardware ? detectVaapiJpegPair() : VaapiJpegPair{};
+    const bool useHardware = !vaapi.encoder.isEmpty();
+
+    struct OwnedFd {
+        int fd = -1;
+        explicit OwnedFd(int f) : fd(f) {}
+        ~OwnedFd() {
+            if (fd >= 0)
+                ::close(fd);
+        }
+        void closeNow() {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    };
+    auto fallbackFd = useHardware ? std::make_shared<OwnedFd>(::dup(fd)) : std::shared_ptr<OwnedFd>{};
+    auto sawFrame = std::make_shared<bool>(false);
+
     m_mjpegStreamBuf.clear();
+    m_mjpegScanOffset = 0;
     auto *proc = new QProcess(this);
     m_pipewireScreenProc = proc;
     proc->setChildProcessModifier([childFd]() {
         ::fcntl(childFd, F_SETFD, 0);
     });
 
-    // Encode JPEG directly inside GStreamer instead of piping raw BGRx through
-    // /bin/sh to a separate ffmpeg process (removes shell + IPC copy + extra convert).
-    const QStringList args = {
+    // Prefer VA-API scale/encode when available, automatically falling back to CPU GStreamer.
+    QStringList args = {
         QStringLiteral("-q"),
         QStringLiteral("pipewiresrc"),
         QStringLiteral("fd=%1").arg(childFd),
@@ -2634,32 +2837,51 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
         QStringLiteral("do-timestamp=true"),
         QStringLiteral("!"), QStringLiteral("videorate"),
         QStringLiteral("!"), QStringLiteral("video/x-raw,framerate=%1/1").arg(m_screenFps),
-        QStringLiteral("!"), QStringLiteral("videoscale"),
-        QStringLiteral("!"), QStringLiteral("video/x-raw,width=%1,height=%2").arg(outW).arg(outH),
-        QStringLiteral("!"), QStringLiteral("videoconvert"),
-        QStringLiteral("!"), QStringLiteral("video/x-raw,format=I420"),
-        QStringLiteral("!"), QStringLiteral("jpegenc"),
-        QStringLiteral("quality=%1").arg(jpegQuality),
-        QStringLiteral("!"), QStringLiteral("fdsink"),
-        QStringLiteral("fd=1"),
     };
+    if (useHardware) {
+        args << QStringLiteral("!") << vaapi.postproc
+             << QStringLiteral("!") << QStringLiteral("video/x-raw,width=%1,height=%2").arg(outW).arg(outH)
+             << QStringLiteral("!") << vaapi.encoder
+             << QStringLiteral("quality=%1").arg(jpegQuality);
+    } else {
+        args << QStringLiteral("!") << QStringLiteral("videoscale")
+             << QStringLiteral("!") << QStringLiteral("video/x-raw,width=%1,height=%2").arg(outW).arg(outH)
+             << QStringLiteral("!") << QStringLiteral("videoconvert")
+             << QStringLiteral("!") << QStringLiteral("video/x-raw,format=I420")
+             << QStringLiteral("!") << QStringLiteral("jpegenc")
+             << QStringLiteral("quality=%1").arg(jpegQuality);
+    }
+    args << QStringLiteral("!") << QStringLiteral("fdsink") << QStringLiteral("fd=1");
 
-    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc, sawFrame, fallbackFd]() {
         if (m_pipewireScreenProc != proc || !m_screenFrameCallback)
             return;
         m_mjpegStreamBuf.append(proc->readAllStandardOutput());
-        const QByteArray frame = extractLatestJpegFrame(&m_mjpegStreamBuf);
-        if (!frame.isEmpty())
+        const QByteArray frame = extractLatestJpegFrame(&m_mjpegStreamBuf, &m_mjpegScanOffset);
+        if (!frame.isEmpty()) {
+            if (!*sawFrame) {
+                *sawFrame = true;
+                if (fallbackFd)
+                    fallbackFd->closeNow();
+            }
             m_screenFrameCallback(frame, m_screenMonitor);
+        }
     });
 
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, proc, seq](int, QProcess::ExitStatus) {
+            this, [this, proc, seq, useHardware, sawFrame, fallbackFd, nodeId, srcWidth, srcHeight](int, QProcess::ExitStatus) {
                 if (m_pipewireScreenProc == proc)
                     m_pipewireScreenProc = nullptr;
                 proc->deleteLater();
-                if (seq == m_screenStreamSeq && m_pipewireStreamActive)
+                if (seq == m_screenStreamSeq && m_pipewireStreamActive) {
+                    if (useHardware && !*sawFrame && fallbackFd && fallbackFd->fd >= 0) {
+                        const int retryFd = fallbackFd->fd;
+                        launchPipeWireMjpegPipeline(seq, retryFd, nodeId, srcWidth, srcHeight, false);
+                        fallbackFd->closeNow();
+                        return;
+                    }
                     startGrimScreenLoop();
+                }
             });
 
     proc->start(m_gstPath, args);
@@ -2673,6 +2895,7 @@ void DesktopBridge::stopLiveScreen() {
     m_pipewireStreamActive = false;
     m_liveScreenFlag.store(false);
     m_mjpegStreamBuf.clear();
+    m_mjpegScanOffset = 0;
     stopOwnedProcess(m_screenProc, this, false, 0);
     stopOwnedProcess(m_pipewireScreenProc, this, false, 400);
     if (!m_screenCastSessionPath.isEmpty()) {
@@ -2756,9 +2979,15 @@ void DesktopBridge::feedVirtualWebcamFrame(const QImage &img) {
     if (m_webcamProc->bytesToWrite() > 640 * 480 * 3 * 2)
         return;
 
+    if (img.size() == QSize(640, 480) && img.format() == QImage::Format_RGB888 && img.bytesPerLine() == 640 * 3) {
+        m_webcamProc->write(reinterpret_cast<const char *>(img.constBits()),
+                            static_cast<qint64>(640) * 480 * 3);
+        return;
+    }
+
     const QImage scaled = (img.size() == QSize(640, 480)
                                ? img
-                               : img.scaled(640, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation))
+                               : img.scaled(640, 480, Qt::KeepAspectRatio, Qt::FastTransformation))
                               .convertToFormat(QImage::Format_RGB888);
     if (scaled.size() == QSize(640, 480) && scaled.bytesPerLine() == 640 * 3) {
         m_webcamProc->write(reinterpret_cast<const char *>(scaled.constBits()),
@@ -2908,17 +3137,32 @@ bool DesktopBridge::startSidecar(int width, int height, double scale) {
     const double s = qBound(0.5, scale, 3.0);
     const QString outputName = QStringLiteral("OmalexySidecar");
 
-    QProcess p1;
-    p1.start(hyprctl, {QStringLiteral("output"), QStringLiteral("create"), QStringLiteral("headless"), outputName});
-    if (!p1.waitForFinished(1200) || p1.exitCode() != 0) {
+    auto runSocketOrCtl = [](const QByteArray &sockCmd, const QStringList &ctlArgs, int timeoutMs) {
+        QByteArray sockReply;
+        if (queryHyprlandSocket(sockCmd, &sockReply, timeoutMs)) {
+            const QString reply = QString::fromUtf8(sockReply).trimmed();
+            return !reply.contains(QLatin1String("error"), Qt::CaseInsensitive)
+                && !reply.contains(QLatin1String("unknown"), Qt::CaseInsensitive);
+        }
+        const QString hyprctl = cachedExecutable(QStringLiteral("hyprctl"));
+        if (hyprctl.isEmpty())
+            return false;
+        QProcess p;
+        p.start(hyprctl, ctlArgs);
+        return p.waitForFinished(timeoutMs) && p.exitCode() == 0;
+    };
+
+    if (!runSocketOrCtl(QStringLiteral("output create headless %1").arg(outputName).toUtf8(),
+                        {QStringLiteral("output"), QStringLiteral("create"), QStringLiteral("headless"), outputName},
+                        1200)) {
         emit statusMessage(tr("Failed to create Hyprland Sidecar virtual display"), true);
         return false;
     }
 
-    QProcess p2;
-    p2.start(hyprctl, {QStringLiteral("keyword"), QStringLiteral("monitor"),
-                       QStringLiteral("%1,%2x%3@60,auto,%4").arg(outputName).arg(w).arg(h).arg(s, 0, 'f', 2)});
-    p2.waitForFinished(800);
+    const QString monSpec = QStringLiteral("%1,%2x%3@60,auto,%4").arg(outputName).arg(w).arg(h).arg(s, 0, 'f', 2);
+    runSocketOrCtl(QStringLiteral("keyword monitor %1").arg(monSpec).toUtf8(),
+                   {QStringLiteral("keyword"), QStringLiteral("monitor"), monSpec},
+                   800);
 
     m_sidecarActive = true;
     m_sidecarOutput = outputName;
@@ -2931,10 +3175,13 @@ void DesktopBridge::stopSidecar() {
     if (!m_sidecarActive && m_sidecarOutput.isEmpty())
         return;
     const QString out = m_sidecarOutput.isEmpty() ? QStringLiteral("OmalexySidecar") : m_sidecarOutput;
-    if (const QString hyprctl = QStandardPaths::findExecutable(QStringLiteral("hyprctl")); !hyprctl.isEmpty()) {
-        QProcess p;
-        p.start(hyprctl, {QStringLiteral("output"), QStringLiteral("remove"), out});
-        p.waitForFinished(1000);
+    QByteArray sockReply;
+    if (!queryHyprlandSocket(QStringLiteral("output remove %1").arg(out).toUtf8(), &sockReply, 1000)) {
+        if (const QString hyprctl = cachedExecutable(QStringLiteral("hyprctl")); !hyprctl.isEmpty()) {
+            QProcess p;
+            p.start(hyprctl, {QStringLiteral("output"), QStringLiteral("remove"), out});
+            p.waitForFinished(1000);
+        }
     }
     m_sidecarActive = false;
     m_sidecarOutput.clear();
@@ -3041,11 +3288,8 @@ QByteArray DesktopBridge::stripJsoncCommentsAndTrailingCommas(const QByteArray &
     return out;
 }
 
-QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (m_omarchyMenuCacheMs > 0 && now - m_omarchyMenuCacheMs < 5000)
-        return m_omarchyMenuCache;
-
+QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::buildOmarchyMenuItems(
+    const std::shared_ptr<OmarchyMenuCache> &cache, bool forceDesktopRescan) {
     QList<OmarchyMenuItem> items;
     QHash<QString, int> indexById;
 
@@ -3100,11 +3344,13 @@ QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
 
     // Dynamically populate installed Omarchy themes under appearance.theme.
     if (const QString themeListBin = QStandardPaths::findExecutable("omarchy-theme-list"); !themeListBin.isEmpty()) {
-        QProcess curProc;
-        curProc.start(QStandardPaths::findExecutable("omarchy-theme-current"), {});
         QString currentTheme;
-        if (curProc.waitForFinished(250))
-            currentTheme = QString::fromUtf8(curProc.readAllStandardOutput()).trimmed();
+        if (const QString curBin = QStandardPaths::findExecutable("omarchy-theme-current"); !curBin.isEmpty()) {
+            QProcess curProc;
+            curProc.start(curBin, {});
+            if (curProc.waitForFinished(250))
+                currentTheme = QString::fromUtf8(curProc.readAllStandardOutput()).trimmed();
+        }
 
         QProcess listProc;
         listProc.start(themeListBin, {});
@@ -3132,8 +3378,19 @@ QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
         }
     }
 
-    // Dynamically populate desktop applications under "apps".
+    // Scan .desktop files on a longer TTL so theme refreshes avoid disk thrashing.
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QList<OmarchyMenuItem> desktopItems;
+    bool needDesktopScan = forceDesktopRescan;
     {
+        QMutexLocker locker(&cache->mutex);
+        if (!needDesktopScan && cache->desktopCacheMs > 0 && now - cache->desktopCacheMs < 300000) {
+            desktopItems = cache->desktopItems;
+        } else {
+            needDesktopScan = true;
+        }
+    }
+    if (needDesktopScan) {
         struct DesktopAppEntry {
             QString desktopId;
             QString name;
@@ -3205,14 +3462,55 @@ QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
             appItem.label = app.name;
             appItem.description = app.comment.isEmpty() ? QStringLiteral("Launch application on laptop") : app.comment;
             appItem.action = QStringLiteral("setsid gtk-launch '%1' >/dev/null 2>&1 &").arg(escapedId);
-            appItem.order = static_cast<int>(items.size());
-            items.append(appItem);
+            desktopItems.append(appItem);
         }
     }
 
-    m_omarchyMenuCache = items;
-    m_omarchyMenuCacheMs = now;
+    const int baseOrder = static_cast<int>(items.size());
+    for (int i = 0; i < desktopItems.size(); ++i) {
+        OmarchyMenuItem appItem = desktopItems[i];
+        appItem.order = baseOrder + i;
+        items.append(appItem);
+    }
+
+    {
+        QMutexLocker locker(&cache->mutex);
+        if (needDesktopScan) {
+            cache->desktopItems = desktopItems;
+            cache->desktopCacheMs = now;
+        }
+        cache->mergedItems = items;
+        cache->menuCacheMs = now;
+    }
     return items;
+}
+
+void DesktopBridge::scheduleOmarchyMenuRefresh() const {
+    auto cache = m_omarchyMenuState;
+    bool expected = false;
+    if (!cache->refreshing.compare_exchange_strong(expected, true))
+        return;
+    QThreadPool::globalInstance()->start([cache]() {
+        buildOmarchyMenuItems(cache, false);
+        cache->refreshing.store(false);
+    });
+}
+
+QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QList<OmarchyMenuItem> snapshot;
+    qint64 cachedAt = 0;
+    {
+        QMutexLocker locker(&m_omarchyMenuState->mutex);
+        snapshot = m_omarchyMenuState->mergedItems;
+        cachedAt = m_omarchyMenuState->menuCacheMs;
+    }
+    if (cachedAt > 0 && now - cachedAt < 30000)
+        return snapshot;
+
+    // Never block the GUI thread on subprocesses or .desktop scans once running.
+    scheduleOmarchyMenuRefresh();
+    return snapshot;
 }
 
 QVariantList DesktopBridge::omarchyMenuItems(const QString &parentId, const QString &searchQuery) {

@@ -15,6 +15,7 @@
 #include <QVariantMap>
 #include <atomic>
 #include <functional>
+#include <memory>
 
 class DesktopBridge : public QObject {
     Q_OBJECT
@@ -118,6 +119,7 @@ public:
                          std::function<void(const QByteArray &jpeg, const QString &monitor)> onFrame);
     void stopLiveScreen();
     static QByteArray extractLatestJpegFrame(QByteArray *buffer);
+    static QByteArray extractLatestJpegFrame(QByteArray *buffer, qsizetype *scanCursor);
     bool startVirtualWebcam();
     void stopVirtualWebcam();
     void feedVirtualWebcamFrame(const QByteArray &jpegBytes);
@@ -234,6 +236,7 @@ private:
     QProcess *m_screenProc = nullptr;
     QProcess *m_pipewireScreenProc = nullptr;
     QByteArray m_mjpegStreamBuf;
+    qsizetype m_mjpegScanOffset = 0;
     bool m_pipewireStreamActive = false;
     QString m_screenCastSessionPath;
     quint64 m_screenStreamSeq = 0;
@@ -251,7 +254,8 @@ private:
 
     void startGrimScreenLoop();
     void startPipeWireScreenCast(quint64 seq);
-    void launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nodeId, int srcWidth, int srcHeight);
+    void launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nodeId, int srcWidth, int srcHeight,
+                                     bool allowHardware = true);
     void watchPortalRequest(const QString &requestPath, std::function<void(uint, const QVariantMap &)> cb);
     QHash<QString, std::function<void(uint, const QVariantMap &)>> m_portalCallbacks;
 
@@ -272,8 +276,18 @@ private:
     qint64 m_lastCpuSampleMs = 0;
     int m_lastCpuPercent = 0;
 
-    mutable QList<OmarchyMenuItem> m_omarchyMenuCache;
-    mutable qint64 m_omarchyMenuCacheMs = 0;
+    struct OmarchyMenuCache {
+        QMutex mutex;
+        QList<OmarchyMenuItem> staticItems;
+        QList<OmarchyMenuItem> desktopItems;
+        QList<OmarchyMenuItem> mergedItems;
+        qint64 menuCacheMs = 0;
+        qint64 desktopCacheMs = 0;
+        std::atomic<bool> refreshing{false};
+    };
+    void scheduleOmarchyMenuRefresh() const;
+    static QList<OmarchyMenuItem> buildOmarchyMenuItems(const std::shared_ptr<OmarchyMenuCache> &cache, bool forceDesktopRescan);
+    std::shared_ptr<OmarchyMenuCache> m_omarchyMenuState;
     mutable QVariantList m_monitorsCache;
     mutable qint64 m_monitorsCacheMs = 0;
     mutable QMutex m_statsMutex;
