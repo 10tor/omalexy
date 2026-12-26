@@ -87,6 +87,7 @@ class TerminalCanvasView(context: Context) : View(context) {
     private var frameScrollOffset = Int.MIN_VALUE
     private var frameColors: TerminalColors? = null
     private var frameFontSizeSp = Float.NaN
+    private var frameCols = -1
     private var frameRowVersions = LongArray(0)
     private var runChars = CharArray(256)
     private val singleCharBuf = CharArray(2)
@@ -617,13 +618,14 @@ class TerminalCanvasView(context: Context) : View(context) {
 
         val fullRedraw = frameRevision == Long.MIN_VALUE || frameScrollOffset != clampedScroll
             || frameColors != colors || frameFontSizeSp != fontSizeSp
-            || frameRowVersions.size != snap.rows
+            || frameCols != snap.cols || frameRowVersions.size != snap.rows
         if (fullRedraw || frameRevision != snap.revision) {
             renderFrame(frameCanvas!!, snap, startX, startY, sbSize, firstVisibleGlobalRow, fullRedraw)
             frameRevision = snap.revision
             frameScrollOffset = clampedScroll
             frameColors = colors
             frameFontSizeSp = fontSizeSp
+            frameCols = snap.cols
         }
         canvas.drawBitmap(frame, 0f, 0f, null)
 

@@ -249,6 +249,7 @@ class MainActivity : AppCompatActivity() {
         val herdrSessions by LinkState.herdrSessions.collectAsState()
         val omarchyTermVisible by LinkState.omarchyTermVisible.collectAsState()
         val omarchyTermTitle by LinkState.omarchyTermTitle.collectAsState()
+        val omarchyHasOutputState = LinkState.omarchyTermHasOutput.collectAsState()
         val laptopTheme by LinkState.laptopTheme.collectAsState()
         val activeModifiersSet by remember { derivedStateOf { activeModifiers.toSet() } }
         val midiAvailable by LinkState.midiAvailable.collectAsState()
@@ -983,7 +984,7 @@ class MainActivity : AppCompatActivity() {
                                             noticeText = omarchyMenuNotice,
                                             errorText = omarchyMenuError,
                                             midiAvailable = midiAvailable,
-                                            hasActivePtyTask = { LinkState.omarchyTermLines.value.isNotEmpty() },
+                                            hasActivePtyTask = { omarchyHasOutputState.value },
                                             onToggleLaptopMenu = {
                                                 LinkService.instance?.sendPrivilegedPacket(
                                                     JSONObject().put("type", "omarchy.menu_laptop").put("verb", "toggle").put("route", "root")
@@ -1852,9 +1853,14 @@ class MainActivity : AppCompatActivity() {
         val termLinesState = LinkState.omarchyTermLines.collectAsState()
         val termFinishedState = LinkState.omarchyTermFinished.collectAsState()
         val termSeqState = LinkState.omarchyTermSeq.collectAsState()
+        val termFinalOutput = if (termFinishedState.value) {
+            LinkState.omarchyTermOutput.collectAsState().value
+        } else {
+            ""
+        }
         OmarchyLiveOutputSheet(
             title = title,
-            output = { LinkState.omarchyTermOutput.value },
+            output = { termFinalOutput },
             lines = { termLinesState.value },
             isFinished = { termFinishedState.value },
             outputSeq = { termSeqState.value },

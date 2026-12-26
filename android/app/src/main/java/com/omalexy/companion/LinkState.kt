@@ -73,6 +73,7 @@ object LinkState {
     val omarchyTermTitle = MutableStateFlow("")
     val omarchyTermOutput = MutableStateFlow("")
     val omarchyTermLines = MutableStateFlow<List<String>>(emptyList())
+    val omarchyTermHasOutput = MutableStateFlow(false)
     val omarchyTermFinished = MutableStateFlow(false)
     val omarchyTermSeq = MutableStateFlow(0L)
 
@@ -116,6 +117,7 @@ object LinkState {
     private val omarchyLineDeque = ArrayDeque<String>()
     private val omarchyPartialLine = StringBuilder()
     private val maxOmarchyTermLines = 500
+    private val maxPartialLineChars = 2048
     private val ansiCsiRegex = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
     private val ansiOscRegex = Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)")
 
@@ -146,6 +148,7 @@ object LinkState {
         omarchyTermTitle.value = title
         omarchyTermFinished.value = false
         omarchyTermLines.value = listOf(header)
+        omarchyTermHasOutput.value = true
         omarchyTermOutput.value = omarchyTermBuilder.toString()
         omarchyTermSeq.value = omarchyTermSeq.value + 1L
         omarchyTermVisible.value = true
@@ -166,6 +169,13 @@ object LinkState {
             if (nl < 0) {
                 omarchyPartialLine.append(clean, start, clean.length)
                 if (!doneNow && omarchyPartialLine.contains("[Finished")) doneNow = true
+                // Prevent unbounded growth / O(N^2) snapshot copy on newline-less progress streams.
+                while (omarchyPartialLine.length > maxPartialLineChars) {
+                    val wrapped = omarchyPartialLine.substring(0, maxPartialLineChars)
+                    omarchyLineDeque.addLast(wrapped)
+                    if (omarchyLineDeque.size > maxOmarchyTermLines) omarchyLineDeque.removeFirst()
+                    omarchyPartialLine.delete(0, maxPartialLineChars)
+                }
                 break
             }
             omarchyPartialLine.append(clean, start, nl)
@@ -180,6 +190,9 @@ object LinkState {
         snapshot.addAll(omarchyLineDeque)
         if (omarchyPartialLine.isNotEmpty()) snapshot.add(omarchyPartialLine.toString())
         omarchyTermLines.value = snapshot
+        if (snapshot.isNotEmpty() && !omarchyTermHasOutput.value) {
+            omarchyTermHasOutput.value = true
+        }
         if (doneNow != omarchyTermFinished.value) {
             omarchyTermFinished.value = doneNow
         }

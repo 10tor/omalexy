@@ -36,10 +36,11 @@ class TermRow(cols: Int, initFg: Int = 0, initBg: Int = 0) {
 
     fun snapshotCopy(): TermRow {
         cachedClone?.let { return it }
-        return clone().also {
-            it.version = this.version
-            cachedClone = it
-        }
+        return clone().also { cachedClone = it }
+    }
+
+    fun dropCachedClone() {
+        cachedClone = null
     }
 
     fun clear(startCol: Int = 0, endCol: Int = chars.size, fg: Int = 0, bg: Int = 0, attr: Int = 0) {
@@ -65,16 +66,6 @@ class TermRow(cols: Int, initFg: Int = 0, initBg: Int = 0) {
         fgs = nf
         bgs = nb
         attrs = na
-        markDirty()
-    }
-
-    fun copyFrom(other: TermRow) {
-        val len = min(chars.size, other.chars.size)
-        System.arraycopy(other.chars, 0, chars, 0, len)
-        System.arraycopy(other.fgs, 0, fgs, 0, len)
-        System.arraycopy(other.bgs, 0, bgs, 0, len)
-        System.arraycopy(other.attrs, 0, attrs, 0, len)
-        if (len < chars.size) clear(len, chars.size)
         markDirty()
     }
 
@@ -341,7 +332,7 @@ class VtTerminalBuffer(
         val windowEnd = min(sbSize, firstVisibleGlobalRow + rows)
         val sbWindow = ArrayList<TermRow>(max(0, windowEnd - windowStart))
         for (index in windowStart until windowEnd) {
-            sbWindow.add(scrollbackRowAt(index).snapshotCopy())
+            sbWindow.add(scrollbackRowAt(index).clone())
         }
         return TermSnapshot(
             cols = cols,
@@ -645,6 +636,7 @@ class VtTerminalBuffer(
     }
 
     private fun pushScrollback(row: TermRow) {
+        row.dropCachedClone()
         val cap = scrollbackRing.size
         if (sbCount < cap) {
             scrollbackRing[(sbHead + sbCount) % cap] = row
