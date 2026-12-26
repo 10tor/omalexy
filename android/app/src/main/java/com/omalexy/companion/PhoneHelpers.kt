@@ -152,13 +152,15 @@ object PhoneHelpers {
         }
     }
 
-    private fun readFileKey(f: File): Any? {
+    private fun readBasicAttrs(f: File): BasicFileAttributes? {
         return try {
-            Files.readAttributes(f.toPath(), BasicFileAttributes::class.java).fileKey()
+            Files.readAttributes(f.toPath(), BasicFileAttributes::class.java)
         } catch (_: Exception) {
             null
         }
     }
+
+    private fun readFileKey(f: File): Any? = readBasicAttrs(f)?.fileKey()
 
     fun closeCachedFiles(path: String? = null) {
         val toClose = ArrayList<CachedRaf>()
@@ -182,10 +184,18 @@ object PhoneHelpers {
         }
     }
 
-    private fun <T> withCachedRaf(f: File, mode: String, block: (RandomAccessFile) -> T): T {
-        val canonical = f.canonicalPath
+    private fun <T> withCachedRaf(
+        f: File,
+        mode: String,
+        alreadyCanonical: Boolean = false,
+        initialAttrs: BasicFileAttributes? = null,
+        block: (RandomAccessFile) -> T,
+    ): T {
+        val canonical = if (alreadyCanonical) f.path else f.canonicalPath
         val key = "$canonical|$mode"
-        val currentKey = if (f.exists()) readFileKey(f) else null
+        val attrs = initialAttrs ?: readBasicAttrs(f)
+        val currentKey = attrs?.fileKey()
+        val existsNow = attrs != null
         val now = android.os.SystemClock.elapsedRealtime()
         val toClose = ArrayList<CachedRaf>()
         val entry: CachedRaf
@@ -204,7 +214,7 @@ object PhoneHelpers {
                 toClose.add(cached)
                 rafCache.remove(key)
                 cached = null
-            } else if (cached != null && !f.exists()) {
+            } else if (cached != null && !existsNow) {
                 toClose.add(cached)
                 rafCache.remove(key)
                 cached = null
@@ -224,7 +234,7 @@ object PhoneHelpers {
                     toClose.clear()
                     throw e
                 }
-                val openedKey = readFileKey(File(canonical))
+                val openedKey = currentKey ?: readFileKey(File(canonical))
                 cached = CachedRaf(raf, mode, openedKey, now)
                 rafCache[key] = cached
             } else {
@@ -264,11 +274,12 @@ object PhoneHelpers {
     fun readFileRange(path: String, offset: Long, length: Int): JSONObject {
         val f = sanitizeSdcardFile(path)
             ?: return JSONObject().put("ok", false).put("error", "Permission denied")
-        if (!f.exists()) return JSONObject().put("ok", false).put("error", "Not found")
-        if (f.isDirectory) return JSONObject().put("ok", false).put("error", "Is a directory")
+        val attrs = readBasicAttrs(f)
+            ?: return JSONObject().put("ok", false).put("error", "Not found")
+        if (attrs.isDirectory) return JSONObject().put("ok", false).put("error", "Is a directory")
         return try {
             val want = length.coerceIn(0, 512 * 1024)
-            withCachedRaf(f, "r") { raf ->
+            withCachedRaf(f, "r", alreadyCanonical = true, initialAttrs = attrs) { raf ->
                 val total = raf.length()
                 if (offset >= total || want == 0) {
                     return@withCachedRaf JSONObject().put("ok", true).put("dataBase64", "").put("eof", true)
@@ -282,10 +293,10 @@ object PhoneHelpers {
                     if (n <= 0) break
                     read += n
                 }
-                val actual = if (read == buf.size) buf else buf.copyOf(read)
+                val b64 = Base64.encodeToString(buf, 0, read, Base64.NO_WRAP)
                 JSONObject()
                     .put("ok", true)
-                    .put("dataBase64", Base64.encodeToString(actual, Base64.NO_WRAP))
+                    .put("dataBase64", b64)
                     .put("eof", offset + read >= total)
             }
         } catch (e: Exception) {
@@ -298,11 +309,12 @@ object PhoneHelpers {
             ?: return JSONObject().put("ok", false).put("error", "Permission denied")
         return try {
             if (create) f.parentFile?.mkdirs()
-            if (!f.exists() && !create) {
+            val attrs = readBasicAttrs(f)
+            if (attrs == null && !create) {
                 return JSONObject().put("ok", false).put("error", "Not found")
             }
-            if (truncate) closeCachedFiles(f.canonicalPath)
-            withCachedRaf(f, "rw") { raf ->
+            if (truncate) closeCachedFiles(f.path)
+            withCachedRaf(f, "rw", alreadyCanonical = true, initialAttrs = attrs) { raf ->
                 if (truncate) raf.setLength(0L)
                 raf.seek(offset.coerceAtLeast(0L))
                 if (data.isNotEmpty()) raf.write(data)
@@ -438,7 +450,9 @@ object PhoneHelpers {
         }
         val seen = HashSet<String>(64)
         try {
-            // Prefer the per-thread conversations URI so long threads don't crowd out other threads.
+            // Collect per-thread snippets in one query, then fetch latest address/date in one batched query (no N+1).
+            val threads = ArrayList<Pair<String, String>>(40)
+            val threadIds = HashSet<String>(40)
             context.contentResolver.query(
                 Telephony.Sms.Conversations.CONTENT_URI,
                 arrayOf(Telephony.Sms.Conversations.THREAD_ID, Telephony.Sms.Conversations.SNIPPET),
@@ -446,35 +460,45 @@ object PhoneHelpers {
                 null,
                 "${Telephony.Sms.DATE} DESC"
             )?.use { cursor ->
-                while (cursor.moveToNext() && arr.length() < 40) {
+                while (cursor.moveToNext() && threads.size < 40) {
                     val tid = cursor.getString(0) ?: continue
-                    if (seen.contains(tid)) continue
-                    val snippet = cursor.getString(1) ?: ""
-                    var address = ""
-                    var dateMs = 0L
+                    if (!threadIds.add(tid)) continue
+                    threads.add(tid to (cursor.getString(1) ?: ""))
+                }
+            }
+            if (threads.isNotEmpty()) {
+                val latestByThread = HashMap<String, Pair<String, Long>>(threads.size)
+                val placeholders = threads.joinToString(",") { "?" }
+                val args = Array(threads.size) { i -> threads[i].first }
+                try {
                     context.contentResolver.query(
                         Telephony.Sms.CONTENT_URI,
-                        arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.DATE),
-                        "${Telephony.Sms.THREAD_ID} = ?",
-                        arrayOf(tid),
-                        "${Telephony.Sms.DATE} DESC LIMIT 1"
+                        arrayOf(Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS, Telephony.Sms.DATE),
+                        "${Telephony.Sms.THREAD_ID} IN ($placeholders)",
+                        args,
+                        "${Telephony.Sms.DATE} DESC"
                     )?.use { latest ->
-                        if (latest.moveToFirst()) {
-                            address = latest.getString(0) ?: ""
-                            dateMs = latest.getLong(1)
+                        while (latest.moveToNext() && latestByThread.size < threads.size) {
+                            val tid = latest.getString(0) ?: continue
+                            if (latestByThread.containsKey(tid)) continue
+                            latestByThread[tid] = (latest.getString(1) ?: "") to latest.getLong(2)
                         }
                     }
+                } catch (_: Exception) {
+                }
+                for ((tid, snippet) in threads) {
+                    val meta = latestByThread[tid]
                     arr.put(
                         JSONObject()
                             .put("threadId", tid)
-                            .put("address", address)
+                            .put("address", meta?.first ?: "")
                             .put("snippet", snippet)
-                            .put("dateMs", dateMs)
+                            .put("dateMs", meta?.second ?: 0L)
                     )
                     seen.add(tid)
                 }
+                if (arr.length() > 0) return arr
             }
-            if (arr.length() > 0) return arr
         } catch (_: Exception) {
         }
         var scanned = 0

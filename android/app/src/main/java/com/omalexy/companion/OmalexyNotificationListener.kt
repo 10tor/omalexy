@@ -19,6 +19,7 @@ class OmalexyNotificationListener : NotificationListenerService() {
     companion object {
         private val replyActions = ConcurrentHashMap<String, Notification.Action>()
         private val recentSignatures = ConcurrentHashMap<String, Pair<String, Long>>()
+        private val appLabelCache = ConcurrentHashMap<String, String>()
         @Volatile
         var isListenerConnected: Boolean = false
             private set
@@ -121,7 +122,21 @@ class OmalexyNotificationListener : NotificationListenerService() {
         clearActiveCall()
         replyActions.clear()
         recentSignatures.clear()
+        appLabelCache.clear()
         super.onListenerDisconnected()
+    }
+
+    private fun resolveAppLabel(packageName: String): String {
+        appLabelCache[packageName]?.let { return it }
+        val label = try {
+            val pm = packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString()
+        } catch (_: Exception) {
+            packageName
+        }
+        if (appLabelCache.size >= 256) appLabelCache.clear()
+        appLabelCache[packageName] = label
+        return label
     }
 
     @Suppress("DEPRECATION")
@@ -175,13 +190,6 @@ class OmalexyNotificationListener : NotificationListenerService() {
             if (isOngoing && notif.actions.isNullOrEmpty()) return
         }
 
-        val appLabel = try {
-            val pm = packageManager
-            pm.getApplicationLabel(pm.getApplicationInfo(sbn.packageName, 0)).toString()
-        } catch (_: Exception) {
-            sbn.packageName
-        }
-
         var canReply = false
         var foundAnswer: PendingIntent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             extractParcelablePi(extras, Notification.EXTRA_ANSWER_INTENT)
@@ -230,6 +238,7 @@ class OmalexyNotificationListener : NotificationListenerService() {
             val callState = if (foundAnswer != null) "ringing" else "offhook"
             val personName = extractCallPersonName(extras)
             val callerLabel = personName.ifEmpty { title }
+            val appLabel = resolveAppLabel(sbn.packageName)
             val who = if (callerLabel.isNotEmpty()) "$callerLabel ($appLabel)" else appLabel
             LinkService.instance?.sendPacket(
                 JSONObject()
@@ -253,6 +262,7 @@ class OmalexyNotificationListener : NotificationListenerService() {
         if (prev != null && prev.first == sig && now - prev.second < 10_000L) return
         recentSignatures[sbn.key] = Pair(sig, now)
 
+        val appLabel = resolveAppLabel(sbn.packageName)
         LinkService.instance?.sendPacket(
             JSONObject()
                 .put("type", "notification.push")
