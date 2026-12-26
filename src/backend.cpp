@@ -11,6 +11,8 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QProcess>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QThreadPool>
@@ -31,6 +33,87 @@ Backend::Options defaultOptions() {
 }
 
 } // namespace
+
+struct Backend::ContinuityWriter {
+    QMutex mutex;
+    QByteArray pendingPayload;
+    bool hasPending = false;
+    bool running = false;
+};
+
+void Backend::scheduleContinuityWrite(Backend *owner,
+                                      const std::shared_ptr<ContinuityWriter> &writer,
+                                      const QString &dirPath,
+                                      const QByteArray &payload) {
+    bool startWorker = false;
+    {
+        QMutexLocker locker(&writer->mutex);
+        writer->pendingPayload = payload;
+        writer->hasPending = true;
+        if (!writer->running) {
+            writer->running = true;
+            startWorker = true;
+        }
+    }
+    if (!startWorker)
+        return;
+
+    QPointer<Backend> guard(owner);
+    QThreadPool::globalInstance()->start([guard, writer, dirPath]() {
+        const QString finalPath = dirPath + QStringLiteral("/continuity.json");
+        const QByteArray finalEncoded = QFile::encodeName(finalPath);
+        const QByteArray dirEncoded = QFile::encodeName(dirPath);
+        const QByteArray tmpPath = QFile::encodeName(finalPath + QStringLiteral(".tmp.%1").arg(::getpid()));
+        while (true) {
+            QByteArray data;
+            {
+                QMutexLocker locker(&writer->mutex);
+                if (!writer->hasPending) {
+                    writer->running = false;
+                    break;
+                }
+                data = std::move(writer->pendingPayload);
+                writer->hasPending = false;
+            }
+            QDir().mkpath(dirPath);
+            ::chmod(dirEncoded.constData(), 0700);
+            ::unlink(tmpPath.constData());
+            bool persisted = false;
+            const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            if (fd >= 0) {
+                ::fchmod(fd, 0600);
+                const char *ptr = data.constData();
+                qsizetype remaining = data.size();
+                bool writeOk = true;
+                while (remaining > 0) {
+                    const ssize_t w = ::write(fd, ptr, static_cast<size_t>(remaining));
+                    if (w <= 0) {
+                        if (w < 0 && errno == EINTR)
+                            continue;
+                        writeOk = false;
+                        break;
+                    }
+                    ptr += w;
+                    remaining -= w;
+                }
+                if (writeOk && ::fsync(fd) != 0)
+                    writeOk = false;
+                ::close(fd);
+                if (writeOk && ::rename(tmpPath.constData(), finalEncoded.constData()) == 0) {
+                    persisted = true;
+                } else {
+                    ::unlink(tmpPath.constData());
+                }
+            }
+            if (!persisted && guard) {
+                QMetaObject::invokeMethod(guard.data(), [guard, data]() {
+                    if (guard && guard->m_lastContinuityJson == data)
+                        guard->m_lastContinuityJson.clear();
+                }, Qt::QueuedConnection);
+            }
+        }
+    });
+}
 
 Backend::Backend(QObject *parent) : QObject(parent) {
     Options opts = defaultOptions();
@@ -517,44 +600,17 @@ void Backend::init(const Options &opts) {
 
     connect(m_server.get(), &NetworkServer::activityLogged, this, &Backend::pushLog);
 
-    auto writeContinuityFile = [this]() {
-        if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
-            return;
+    m_continuityWriter = std::make_shared<ContinuityWriter>();
+    const QString continuityDir = QDir::homePath() + QStringLiteral("/.local/state/omalexy");
+    auto writeContinuityFile = [this, continuityDir]() {
         const QByteArray payload = QJsonDocument(QJsonObject::fromVariantMap(continuitySnapshot())).toJson(QJsonDocument::Compact);
         if (payload == m_lastContinuityJson)
             return;
-        const QString dirPath = QDir::homePath() + QStringLiteral("/.local/state/omalexy");
-        QDir().mkpath(dirPath);
-        ::chmod(QFile::encodeName(dirPath).constData(), 0700);
-        const QString finalPath = dirPath + QStringLiteral("/continuity.json");
-        const QByteArray tmpPath = QFile::encodeName(finalPath + QStringLiteral(".tmp.%1").arg(::getpid()));
-        ::unlink(tmpPath.constData());
-        const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-        if (fd >= 0) {
-            ::fchmod(fd, 0600);
-            const char *ptr = payload.constData();
-            qsizetype remaining = payload.size();
-            bool writeOk = true;
-            while (remaining > 0) {
-                const ssize_t w = ::write(fd, ptr, static_cast<size_t>(remaining));
-                if (w <= 0) {
-                    if (w < 0 && errno == EINTR)
-                        continue;
-                    writeOk = false;
-                    break;
-                }
-                ptr += w;
-                remaining -= w;
-            }
-            if (writeOk && ::fsync(fd) != 0)
-                writeOk = false;
-            ::close(fd);
-            if (writeOk && ::rename(tmpPath.constData(), QFile::encodeName(finalPath).constData()) == 0) {
-                m_lastContinuityJson = payload;
-            } else {
-                ::unlink(tmpPath.constData());
-            }
-        }
+        m_lastContinuityJson = payload;
+        emit continuityJsonChanged(payload);
+        if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
+            return;
+        scheduleContinuityWrite(this, m_continuityWriter, continuityDir, payload);
     };
     connect(this, &Backend::continuityChanged, this, writeContinuityFile);
     connect(this, &Backend::callChanged, this, writeContinuityFile);

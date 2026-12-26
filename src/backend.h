@@ -351,6 +351,7 @@ public:
     Q_INVOKABLE void removeCustomCommand(const QString &id);
 
 signals:
+    void continuityJsonChanged(const QByteArray &json);
     void connectionChanged();
     void pairingChanged();
     void pairedDevicesChanged();
@@ -420,6 +421,12 @@ private:
     QString m_handoffUrl;
     QString m_handoffTitle;
     QByteArray m_lastContinuityJson;
+    struct ContinuityWriter;
+    static void scheduleContinuityWrite(Backend *owner,
+                                        const std::shared_ptr<ContinuityWriter> &writer,
+                                        const QString &dirPath,
+                                        const QByteArray &payload);
+    std::shared_ptr<ContinuityWriter> m_continuityWriter;
 
     int m_qrVersion = 1;
     int m_phoneBattery = -1;

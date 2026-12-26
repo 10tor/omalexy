@@ -46,6 +46,7 @@ signals:
 
 private:
     struct Session {
+        QByteArray tokenUtf8;
         QString deviceId;
         QString deviceName;
         QDateTime expiresAt;

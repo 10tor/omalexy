@@ -65,4 +65,9 @@ private:
     struct xkb_state *m_xkbState = nullptr;
     mutable QHash<uint32_t, KeyMapping> m_keymapCache;
     QSet<uint32_t> m_pressedKeys;
+    bool m_modsValid = false;
+    uint32_t m_lastDepressed = 0;
+    uint32_t m_lastLatched = 0;
+    uint32_t m_lastLocked = 0;
+    uint32_t m_lastGroup = 0;
 };

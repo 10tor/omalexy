@@ -196,12 +196,6 @@ int main(int argc, char *argv[]) {
                 stopProc.waitForFinished(1500);
             }
             QThread::msleep(120);
-        } else if (!daemonMode) {
-            if (const QString systemctl = QStandardPaths::findExecutable("systemctl"); !systemctl.isEmpty()) {
-                QProcess stopProc;
-                stopProc.start(systemctl, {"--user", "stop", "omalexy.service"});
-                stopProc.waitForFinished(1000);
-            }
         }
     }
 
@@ -233,11 +227,10 @@ int main(int argc, char *argv[]) {
     QQuickWindow *mainWindow = nullptr;
     QList<QLocalSocket *> ipcSubscribers;
 
-    auto pushSnapshotToSubscribers = [&]() {
+    auto pushSnapshotToSubscribers = [&](const QByteArray &payload) {
         if (ipcSubscribers.isEmpty())
             return;
-        const QByteArray line = QJsonDocument(QJsonObject::fromVariantMap(backend.continuitySnapshot()))
-                                    .toJson(QJsonDocument::Compact) + '\n';
+        const QByteArray line = payload + '\n';
         for (QLocalSocket *sub : std::as_const(ipcSubscribers)) {
             if (sub && sub->state() == QLocalSocket::ConnectedState) {
                 sub->write(line);
@@ -245,9 +238,7 @@ int main(int argc, char *argv[]) {
             }
         }
     };
-    QObject::connect(&backend, &Backend::continuityChanged, &app, pushSnapshotToSubscribers);
-    QObject::connect(&backend, &Backend::callChanged, &app, pushSnapshotToSubscribers);
-    QObject::connect(&backend, &Backend::telemetryChanged, &app, pushSnapshotToSubscribers);
+    QObject::connect(&backend, &Backend::continuityJsonChanged, &app, pushSnapshotToSubscribers);
 
     if (!lookMode) {
         const QString sockPath = instanceServerName();
