@@ -1,6 +1,7 @@
 #include "network_server.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QHostInfo>
@@ -330,13 +331,28 @@ bool NetworkServer::start(QString *errorOut) {
     sslConfig.setProtocol(QSsl::TlsV1_2OrLater);
     m_tlsServer.setSslConfiguration(sslConfig);
 
-    if (!m_tlsServer.listen(QHostAddress::AnyIPv4, m_config.tlsPort)) {
+    // During GUI<->daemon handoff the outgoing process can still hold the
+    // port for a moment. Retry AddressInUse briefly instead of failing the
+    // whole start (and leaving a dead bridge) on the first attempt.
+    auto listenWithRetry = [](auto &server, quint16 port) {
+        QElapsedTimer deadline;
+        deadline.start();
+        while (true) {
+            if (server.listen(QHostAddress::AnyIPv4, port))
+                return true;
+            if (server.serverError() != QAbstractSocket::AddressInUseError || deadline.elapsed() >= 5000)
+                return false;
+            QThread::msleep(100);
+        }
+    };
+
+    if (!listenWithRetry(m_tlsServer, m_config.tlsPort)) {
         if (errorOut)
             *errorOut = QStringLiteral("TLS server failed: ") + m_tlsServer.errorString();
         return false;
     }
 
-    if (!m_httpServer.listen(QHostAddress::AnyIPv4, m_config.httpPort)) {
+    if (!listenWithRetry(m_httpServer, m_config.httpPort)) {
         if (errorOut)
             *errorOut = QStringLiteral("HTTP server failed: ") + m_httpServer.errorString();
         m_tlsServer.close();

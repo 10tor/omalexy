@@ -207,6 +207,13 @@ int main(int argc, char *argv[]) {
     Theme theme;
     Backend backend;
 
+    if (daemonMode && !backend.server()->isListening()) {
+        // A daemon with no listening server can never pair. Exit nonzero so
+        // systemd (Restart=on-failure) retries instead of keeping a zombie.
+        std::fprintf(stderr, "omalexy: daemon server failed to start; exiting for supervision restart\n");
+        return 1;
+    }
+
     auto syncTheme = [&]() {
         const QVariantMap colors = theme.colors();
         backend.setThemePalette(QVariantMap{

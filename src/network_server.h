@@ -55,6 +55,7 @@ public:
 
     bool start(QString *errorOut = nullptr);
     void stop();
+    bool isListening() const { return m_tlsServer.isListening() && m_httpServer.isListening(); }
 
     quint16 tlsPort() const;
     quint16 httpPort() const;
