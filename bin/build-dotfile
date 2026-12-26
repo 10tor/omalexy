@@ -78,6 +78,7 @@ SKIP_TTS=0
 SKIP_PAM=0
 SKIP_PLUGINS=0
 SKIP_SERVICE=0
+SKIP_FIREWALL=0
 UPDATE_SOURCE=0
 EXTRACT_ONLY=""
 SOURCE_DIR="$HOME/Work/omalexy"
@@ -96,6 +97,7 @@ Options:
   --skip-pam           Skip PAM sudo biometric rule setup
   --skip-plugins       Skip Omarchy bar/lock plugins and shell.json updates
   --skip-service       Skip enabling/starting systemd user service
+  --skip-firewall      Skip adding UFW rules for the phone bridge ports
   -h, --help           Show this help
 EOF
 }
@@ -120,6 +122,7 @@ while [ "$#" -gt 0 ]; do
         --skip-pam)      SKIP_PAM=1; shift ;;
         --skip-plugins)  SKIP_PLUGINS=1; shift ;;
         --skip-service)  SKIP_SERVICE=1; shift ;;
+        --skip-firewall) SKIP_FIREWALL=1; shift ;;
         -h|--help)       usage; exit 0 ;;
         *)
             echo "Unknown option: $1" >&2
@@ -337,7 +340,23 @@ if [ "$SKIP_SERVICE" -eq 0 ]; then
     systemctl --user enable --now omalexy.service
 fi
 
-# 9. PAM phone-biometric sudo approval
+# 9. Firewall (UFW) — phone bridge ports on the LAN.
+#    UFW's default-deny incoming policy silently drops the phone's
+#    connections to 45920-45922, so pairing fails with no error anywhere
+#    in the app. Open them scoped to private LAN ranges when UFW is active.
+if [ "$SKIP_FIREWALL" -eq 0 ] && command -v ufw >/dev/null 2>&1; then
+    if sudo ufw status 2>/dev/null | grep -q "Status: active"; then
+        log "Opening Omalexy phone ports (45920-45922) on private LAN ranges via UFW"
+        for range in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do
+            sudo ufw allow proto tcp from "$range" to any port 45921,45922 comment 'Omalexy phone bridge' || true
+            sudo ufw allow proto udp from "$range" to any port 45920 comment 'Omalexy discovery' || true
+        done
+    else
+        log "UFW is not active; skipping firewall rules"
+    fi
+fi
+
+# 10. PAM phone-biometric sudo approval
 if [ "$SKIP_PAM" -eq 0 ]; then
     if ! grep -qF "omalexy-pam-auth" /etc/pam.d/sudo 2>/dev/null; then
         log "Configuring PAM sudo approval via Omalexy"
@@ -351,6 +370,7 @@ log "Omalexy setup complete!"
 echo "  - Launch Omalexy from the app menu or run: omalexy"
 echo "  - Daemon status: systemctl --user status omalexy.service"
 echo "  - Scan the Pair QR code in the Omalexy Android app to link your phone"
+echo "  - If your phone cannot connect, allow inbound TCP 45921,45922 and UDP 45920 in your firewall (with UFW: sudo ufw allow proto tcp from 192.168.0.0/16 to any port 45921,45922)"
 echo "  - Restart Brave/Chromium if open so the browser handoff extension activates"
 exit 0
 __ARCHIVE_BELOW__
