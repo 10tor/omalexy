@@ -10,8 +10,10 @@ QrProvider::QrProvider() : QQuickImageProvider(QQuickImageProvider::Image) {}
 
 void QrProvider::setPayload(const QString &key, const QString &payload) {
     QMutexLocker locker(&m_mutex);
+    const bool changed = m_payloads.value(key) != payload;
     m_payloads.insert(key, payload);
-    m_cache.remove(key);
+    if (changed)
+        m_cache.remove(key);
 }
 
 QImage QrProvider::requestImage(const QString &id, QSize *size, const QSize &requestedSize) {

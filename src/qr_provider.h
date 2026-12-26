@@ -21,7 +21,7 @@ private:
         QImage image;
     };
 
-    mutable QMutex m_mutex;
+    QMutex m_mutex;
     QHash<QString, QString> m_payloads;
     QHash<QString, CachedQr> m_cache;
 };

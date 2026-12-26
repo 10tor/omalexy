@@ -41,9 +41,10 @@ struct Backend::ContinuityWriter {
     bool running = false;
 };
 
-static void scheduleContinuityWrite(const std::shared_ptr<Backend::ContinuityWriter> &writer,
-                                    const QString &dirPath,
-                                    const QByteArray &payload) {
+void Backend::scheduleContinuityWrite(Backend *owner,
+                                      const std::shared_ptr<ContinuityWriter> &writer,
+                                      const QString &dirPath,
+                                      const QByteArray &payload) {
     bool startWorker = false;
     {
         QMutexLocker locker(&writer->mutex);
@@ -57,7 +58,8 @@ static void scheduleContinuityWrite(const std::shared_ptr<Backend::ContinuityWri
     if (!startWorker)
         return;
 
-    QThreadPool::globalInstance()->start([writer, dirPath]() {
+    QPointer<Backend> guard(owner);
+    QThreadPool::globalInstance()->start([guard, writer, dirPath]() {
         const QString finalPath = dirPath + QStringLiteral("/continuity.json");
         const QByteArray finalEncoded = QFile::encodeName(finalPath);
         const QByteArray dirEncoded = QFile::encodeName(dirPath);
@@ -76,6 +78,7 @@ static void scheduleContinuityWrite(const std::shared_ptr<Backend::ContinuityWri
             QDir().mkpath(dirPath);
             ::chmod(dirEncoded.constData(), 0700);
             ::unlink(tmpPath.constData());
+            bool persisted = false;
             const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
             if (fd >= 0) {
                 ::fchmod(fd, 0600);
@@ -96,8 +99,17 @@ static void scheduleContinuityWrite(const std::shared_ptr<Backend::ContinuityWri
                 if (writeOk && ::fsync(fd) != 0)
                     writeOk = false;
                 ::close(fd);
-                if (!writeOk || ::rename(tmpPath.constData(), finalEncoded.constData()) != 0)
+                if (writeOk && ::rename(tmpPath.constData(), finalEncoded.constData()) == 0) {
+                    persisted = true;
+                } else {
                     ::unlink(tmpPath.constData());
+                }
+            }
+            if (!persisted && guard) {
+                QMetaObject::invokeMethod(guard.data(), [guard, data]() {
+                    if (guard && guard->m_lastContinuityJson == data)
+                        guard->m_lastContinuityJson.clear();
+                }, Qt::QueuedConnection);
             }
         }
     });
@@ -598,7 +610,7 @@ void Backend::init(const Options &opts) {
         emit continuityJsonChanged(payload);
         if (qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen"))
             return;
-        scheduleContinuityWrite(m_continuityWriter, continuityDir, payload);
+        scheduleContinuityWrite(this, m_continuityWriter, continuityDir, payload);
     };
     connect(this, &Backend::continuityChanged, this, writeContinuityFile);
     connect(this, &Backend::callChanged, this, writeContinuityFile);
