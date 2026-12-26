@@ -202,6 +202,7 @@ void PamAuth::verifyAndCreateSession(
 
                 const QString token = generateToken();
                 guard->m_sessions.insert(token, Session{
+                    token.toUtf8(),
                     deviceId,
                     deviceName,
                     QDateTime::currentDateTimeUtc().addSecs(kSessionMinutes * 60)
@@ -231,7 +232,7 @@ bool PamAuth::isTokenValid(const QString &token) const {
     const QByteArray target = token.toUtf8();
     const QDateTime now = QDateTime::currentDateTimeUtc();
     for (auto it = m_sessions.cbegin(); it != m_sessions.cend(); ++it) {
-        if (it->expiresAt > now && constantTimeEqual(it.key().toUtf8(), target))
+        if (it->expiresAt > now && constantTimeEqual(it->tokenUtf8, target))
             return true;
     }
     return false;
@@ -244,7 +245,7 @@ bool PamAuth::validateToken(const QString &token) {
     const QByteArray target = token.toUtf8();
     auto matched = m_sessions.end();
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
-        if (constantTimeEqual(it.key().toUtf8(), target))
+        if (constantTimeEqual(it->tokenUtf8, target))
             matched = it;
     }
     if (matched == m_sessions.end())
@@ -261,7 +262,7 @@ bool PamAuth::validateTokenForDevice(const QString &token, const QString &device
     const QByteArray target = token.toUtf8();
     auto matched = m_sessions.end();
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
-        if (constantTimeEqual(it.key().toUtf8(), target) && it->deviceId == deviceId)
+        if (constantTimeEqual(it->tokenUtf8, target) && it->deviceId == deviceId)
             matched = it;
     }
     if (matched == m_sessions.end())
@@ -277,7 +278,7 @@ QString PamAuth::deviceForToken(const QString &token) {
     const QByteArray target = token.toUtf8();
     QString found;
     for (auto it = m_sessions.cbegin(); it != m_sessions.cend(); ++it) {
-        if (constantTimeEqual(it.key().toUtf8(), target))
+        if (constantTimeEqual(it->tokenUtf8, target))
             found = it->deviceName;
     }
     return found;

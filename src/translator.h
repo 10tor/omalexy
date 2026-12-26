@@ -51,7 +51,7 @@ private:
     // while a language switch replaces the catalog on the GUI thread.
     mutable QReadWriteLock m_lock;
     QString m_language;
-    QHash<QString, Entry> m_strings;
+    QHash<QByteArray, Entry> m_strings;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
 };

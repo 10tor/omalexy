@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QLocale>
 #include <QRegularExpression>
+#include <cstring>
 
 Translator::Translator(const QString &languageFile, const QString &catalogDirectory, QObject *parent)
     : QTranslator(parent),
@@ -99,15 +100,20 @@ QLocale Translator::formatLocale(const QString &language) {
 }
 
 QString Translator::translate(const char *, const char *sourceText, const char *, int n) const {
+    if (!sourceText)
+        return {};
     // A null string tells Qt there is no translation, so it shows the English.
     QReadLocker locker(&m_lock);
-    const Entry entry = m_strings.value(QString::fromUtf8(sourceText));
-    const QJsonValue &value = entry.value;
+    const QByteArray key = QByteArray::fromRawData(sourceText, static_cast<qsizetype>(std::strlen(sourceText)));
+    const auto it = m_strings.constFind(key);
+    if (it == m_strings.cend())
+        return {};
+    const QJsonValue &value = it->value;
     if (value.isString())
         return value.toString();
     if (value.isObject()) {
         const QJsonObject forms = value.toObject();
-        const QString form = forms.value(n < 0 ? "other" : pluralCategory(entry.language, n)).toString();
+        const QString form = forms.value(n < 0 ? "other" : pluralCategory(it->language, n)).toString();
         return form.isEmpty() ? forms.value("other").toString() : form;
     }
     return {};
@@ -136,7 +142,7 @@ void Translator::reload() {
     // English first (it carries the plural forms of counted strings), then
     // the base language and the regional file over it (pt, then pt-BR), so a
     // missing string falls back toward English one step at a time.
-    QHash<QString, Entry> strings;
+    QHash<QByteArray, Entry> strings;
     QStringList codes{"en", language.section('-', 0, 0), language};
     codes.removeDuplicates();
     for (const auto &code : codes) {
@@ -146,7 +152,7 @@ void Translator::reload() {
         const QJsonObject object = QJsonDocument::fromJson(catalog.readAll()).object();
         for (auto it = object.begin(); it != object.end(); ++it)
             if ((it.value().isString() && !it.value().toString().isEmpty()) || it.value().isObject())
-                strings.insert(it.key(), {it.value(), code});
+                strings.insert(it.key().toUtf8(), {it.value(), code});
     }
 
     {

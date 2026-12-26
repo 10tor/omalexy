@@ -278,6 +278,7 @@ bool WaylandInput::ensureVirtualKeyboard() {
     wl_proxy_marshal_flags(m_keyboard, 0, nullptr, wl_proxy_get_version(m_keyboard), 0,
                            1U, fd, static_cast<uint32_t>(len));
     ::close(fd);
+    m_modsValid = false;
     wl_display_flush(m_display);
     return true;
 }
@@ -561,8 +562,16 @@ void WaylandInput::sendRawKeyInternal(uint32_t evdevKeycode, bool pressed, bool 
     const uint32_t latched = xkb_state_serialize_mods(m_xkbState, XKB_STATE_MODS_LATCHED);
     const uint32_t locked = xkb_state_serialize_mods(m_xkbState, XKB_STATE_MODS_LOCKED);
     const uint32_t group = xkb_state_serialize_layout(m_xkbState, XKB_STATE_LAYOUT_EFFECTIVE);
-    wl_proxy_marshal_flags(m_keyboard, 2, nullptr, ver, 0,
-                           depressed, latched, locked, group);
+    if (!m_modsValid || depressed != m_lastDepressed || latched != m_lastLatched
+        || locked != m_lastLocked || group != m_lastGroup) {
+        wl_proxy_marshal_flags(m_keyboard, 2, nullptr, ver, 0,
+                               depressed, latched, locked, group);
+        m_lastDepressed = depressed;
+        m_lastLatched = latched;
+        m_lastLocked = locked;
+        m_lastGroup = group;
+        m_modsValid = true;
+    }
     if (flush)
         wl_display_flush(m_display);
 }

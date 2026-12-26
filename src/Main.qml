@@ -1801,7 +1801,9 @@ ApplicationWindow {
                                         anchors.margins: 4
                                         fillMode: Image.PreserveAspectFit
                                         cache: false
-                                        source: "image://camera/latest?" + backend.cameraFrameCounter
+                                        source: (win.mode === 4 && (backend.phoneCameraStreaming || backend.cameraFrameCounter > 0))
+                                            ? ("image://camera/latest?" + backend.cameraFrameCounter)
+                                            : ""
                                     }
                                 }
 
@@ -1914,7 +1916,9 @@ ApplicationWindow {
                                             anchors.margins: 6
                                             fillMode: Image.PreserveAspectFit
                                             cache: false
-                                            source: "image://watchscreen/latest?" + backend.watchScreenCounter
+                                            source: (win.mode === 4 && backend.watchConnected && (backend.watchScreenStreaming || backend.watchScreenCounter > 0))
+                                                ? ("image://watchscreen/latest?" + backend.watchScreenCounter)
+                                                : ""
                                         }
 
                                         MouseArea {
@@ -2513,11 +2517,29 @@ ApplicationWindow {
                                         Layout.fillHeight: true
 
                                         ListView {
+                                            id: contactsListView
                                             anchors.fill: parent
                                             clip: true
+                                            property string filteredQuery: ""
+                                            Timer {
+                                                id: contactFilterTimer
+                                                interval: 100
+                                                onTriggered: contactsListView.filteredQuery = contactSearchField.text.trim().toLowerCase()
+                                            }
+                                            Connections {
+                                                target: contactSearchField
+                                                function onTextChanged() {
+                                                    if (contactSearchField.text.trim() === "") {
+                                                        contactFilterTimer.stop()
+                                                        contactsListView.filteredQuery = ""
+                                                    } else {
+                                                        contactFilterTimer.restart()
+                                                    }
+                                                }
+                                            }
                                             model: {
                                                 const list = backend.phoneContacts || []
-                                                const q = contactSearchField.text.trim().toLowerCase()
+                                                const q = filteredQuery
                                                 if (q === "") return list
                                                 const out = []
                                                 for (let i = 0; i < list.length; ++i) {

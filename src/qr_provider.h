@@ -1,5 +1,8 @@
 #pragma once
 
+#include <QHash>
+#include <QImage>
+#include <QMutex>
 #include <QQuickImageProvider>
 #include <QString>
 
@@ -12,5 +15,13 @@ public:
     QImage requestImage(const QString &id, QSize *size, const QSize &requestedSize) override;
 
 private:
+    struct CachedQr {
+        QString payload;
+        int side = 0;
+        QImage image;
+    };
+
+    mutable QMutex m_mutex;
     QHash<QString, QString> m_payloads;
+    QHash<QString, CachedQr> m_cache;
 };

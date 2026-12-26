@@ -1,6 +1,7 @@
 #include "qr_provider.h"
 
 #include <QImage>
+#include <QMutexLocker>
 #include <QPainter>
 #include <QUrl>
 #include <qrencode.h>
@@ -8,14 +9,27 @@
 QrProvider::QrProvider() : QQuickImageProvider(QQuickImageProvider::Image) {}
 
 void QrProvider::setPayload(const QString &key, const QString &payload) {
+    QMutexLocker locker(&m_mutex);
     m_payloads.insert(key, payload);
+    m_cache.remove(key);
 }
 
 QImage QrProvider::requestImage(const QString &id, QSize *size, const QSize &requestedSize) {
     // Strip optional cache-buster query string (`pair?v=1` -> `pair`).
     const QString key = id.section('?', 0, 0);
-    const QString payload = m_payloads.value(key);
     const int side = requestedSize.width() > 0 ? requestedSize.width() : 256;
+
+    QString payload;
+    {
+        QMutexLocker locker(&m_mutex);
+        payload = m_payloads.value(key);
+        const auto it = m_cache.constFind(key);
+        if (!payload.isEmpty() && it != m_cache.cend() && it->payload == payload && it->side == side) {
+            if (size)
+                *size = it->image.size();
+            return it->image;
+        }
+    }
 
     if (payload.isEmpty()) {
         QImage blank(side, side, QImage::Format_ARGB32);
@@ -40,10 +54,13 @@ QImage QrProvider::requestImage(const QString &id, QSize *size, const QSize &req
     QImage img(modules, modules, QImage::Format_ARGB32);
     img.fill(Qt::white);
 
+    const QRgb black = qRgb(0, 0, 0);
     for (int y = 0; y < qr->width; ++y) {
+        QRgb *row = reinterpret_cast<QRgb *>(img.scanLine(y + margin));
+        const unsigned char *srcRow = qr->data + y * qr->width;
         for (int x = 0; x < qr->width; ++x) {
-            if (qr->data[y * qr->width + x] & 1)
-                img.setPixelColor(x + margin, y + margin, Qt::black);
+            if (srcRow[x] & 1)
+                row[x + margin] = black;
         }
     }
     QRcode_free(qr);
@@ -53,6 +70,11 @@ QImage QrProvider::requestImage(const QString &id, QSize *size, const QSize &req
     const int scale = qMax(1, target / modules);
     QImage scaled = img.scaled(modules * scale, modules * scale,
                                Qt::KeepAspectRatio, Qt::FastTransformation);
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_payloads.value(key) == payload)
+            m_cache.insert(key, CachedQr{payload, side, scaled});
+    }
     if (size)
         *size = scaled.size();
     return scaled;
