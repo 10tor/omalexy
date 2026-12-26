@@ -1123,7 +1123,9 @@ bool queryHyprlandSocket(const QByteArray &command, QByteArray *replyOut, int ti
         reply.append(sock.readAll());
     if (replyOut)
         *replyOut = reply;
-    return !reply.isEmpty();
+    // Reaching here means the socket connected and the command was fully written;
+    // an empty reply is valid in Hyprland's IPC protocol (not a transport failure).
+    return true;
 }
 
 } // namespace
@@ -1266,7 +1268,7 @@ QVariantMap DesktopBridge::readSystemStats() {
 
     hyprSocketOk = queryHyprlandSocket(
         QByteArrayLiteral("[[BATCH]]j/activewindow ; j/activeworkspace ; j/workspaces ; j/clients ; j/monitors"),
-        &hyprRaw, 250);
+        &hyprRaw, 250) && !hyprRaw.isEmpty();
     if (!hyprSocketOk) {
         const QString hyprctl = cachedExecutable("hyprctl");
         if (!hyprctl.isEmpty()) {
@@ -1823,7 +1825,7 @@ QString findBrowserWindowOnWorkspace(int workspaceId) {
     if (workspaceId <= 0)
         return {};
     QByteArray raw;
-    if (!queryHyprlandSocket(QByteArrayLiteral("j/clients"), &raw, 250)) {
+    if (!queryHyprlandSocket(QByteArrayLiteral("j/clients"), &raw, 250) || raw.isEmpty()) {
         const QString hyprctl = cachedExecutable(QStringLiteral("hyprctl"));
         if (hyprctl.isEmpty())
             return {};
@@ -2369,7 +2371,7 @@ QVariantList DesktopBridge::listMonitors() const {
 
     QVariantList out;
     QByteArray raw;
-    if (!queryHyprlandSocket(QByteArrayLiteral("j/monitors"), &raw, 300)) {
+    if (!queryHyprlandSocket(QByteArrayLiteral("j/monitors"), &raw, 300) || raw.isEmpty()) {
         const QString hyprctl = cachedExecutable("hyprctl");
         if (hyprctl.isEmpty())
             return out;
@@ -2739,32 +2741,72 @@ struct VaapiJpegPair {
     QString encoder;
 };
 
-VaapiJpegPair detectVaapiJpegPair() {
-    static QMutex mu;
-    static bool checked = false;
-    static VaapiJpegPair cached;
-    QMutexLocker locker(&mu);
-    if (checked)
-        return cached;
-    checked = true;
+struct VaapiProbeState {
+    QMutex mu;
+    VaapiJpegPair cached;
+    qint64 lastAttemptMs = 0;
+    std::atomic<bool> probing{false};
+};
 
-    const bool hasRenderNode = !QDir(QStringLiteral("/dev/dri")).entryList({QStringLiteral("renderD*")}, QDir::System).isEmpty();
-    if (!hasRenderNode)
-        return cached;
-    const QString inspect = QStandardPaths::findExecutable(QStringLiteral("gst-inspect-1.0"));
-    if (inspect.isEmpty())
-        return cached;
-    auto hasElem = [&](const QString &name) {
-        QProcess p;
-        p.start(inspect, {name});
-        return p.waitForFinished(500) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
-    };
-    if (hasElem(QStringLiteral("vapostproc")) && hasElem(QStringLiteral("vajpegenc"))) {
-        cached = {QStringLiteral("vapostproc"), QStringLiteral("vajpegenc")};
-    } else if (hasElem(QStringLiteral("vaapipostproc")) && hasElem(QStringLiteral("vaapijpegenc"))) {
-        cached = {QStringLiteral("vaapipostproc"), QStringLiteral("vaapijpegenc")};
+static std::shared_ptr<VaapiProbeState> vaapiProbeState() {
+    static auto state = std::make_shared<VaapiProbeState>();
+    return state;
+}
+
+static void scheduleVaapiProbe() {
+    auto state = vaapiProbeState();
+    bool expected = false;
+    if (!state->probing.compare_exchange_strong(expected, true))
+        return;
+    QThreadPool::globalInstance()->start([state]() {
+        VaapiJpegPair found;
+        const bool hasRenderNode = !QDir(QStringLiteral("/dev/dri")).entryList({QStringLiteral("renderD*")}, QDir::System).isEmpty();
+        if (hasRenderNode) {
+            const QString inspect = QStandardPaths::findExecutable(QStringLiteral("gst-inspect-1.0"));
+            if (!inspect.isEmpty()) {
+                auto hasElem = [&](const QString &name) {
+                    QProcess p;
+                    p.start(inspect, {name});
+                    if (!p.waitForFinished(500)) {
+                        p.kill();
+                        p.waitForFinished(100);
+                        return false;
+                    }
+                    return p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+                };
+                if (hasElem(QStringLiteral("vapostproc")) && hasElem(QStringLiteral("vajpegenc"))) {
+                    found = {QStringLiteral("vapostproc"), QStringLiteral("vajpegenc")};
+                } else if (hasElem(QStringLiteral("vaapipostproc")) && hasElem(QStringLiteral("vaapijpegenc"))) {
+                    found = {QStringLiteral("vaapipostproc"), QStringLiteral("vaapijpegenc")};
+                }
+            }
+        }
+        {
+            QMutexLocker locker(&state->mu);
+            state->cached = found;
+            state->lastAttemptMs = QDateTime::currentMSecsSinceEpoch();
+        }
+        state->probing.store(false);
+    });
+}
+
+// Never blocks the GUI thread; returns the last probed pair and refreshes
+// negative results asynchronously after 60s.
+static VaapiJpegPair detectVaapiJpegPair() {
+    auto state = vaapiProbeState();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    VaapiJpegPair result;
+    bool needProbe = false;
+    {
+        QMutexLocker locker(&state->mu);
+        result = state->cached;
+        if (result.encoder.isEmpty() && (state->lastAttemptMs == 0 || now - state->lastAttemptMs >= 60000)) {
+            needProbe = true;
+        }
     }
-    return cached;
+    if (needProbe)
+        scheduleVaapiProbe();
+    return result;
 }
 
 void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nodeId, int srcWidth, int srcHeight,
@@ -2817,7 +2859,9 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
             }
         }
     };
-    auto fallbackFd = useHardware ? std::make_shared<OwnedFd>(::dup(fd)) : std::shared_ptr<OwnedFd>{};
+    auto fallbackFd = useHardware
+        ? std::make_shared<OwnedFd>(::fcntl(fd, F_DUPFD_CLOEXEC, 0))
+        : std::shared_ptr<OwnedFd>{};
     auto sawFrame = std::make_shared<bool>(false);
 
     m_mjpegStreamBuf.clear();
@@ -2883,6 +2927,16 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
                     startGrimScreenLoop();
                 }
             });
+
+    if (useHardware) {
+        auto *watchdog = new QTimer(proc);
+        watchdog->setSingleShot(true);
+        connect(watchdog, &QTimer::timeout, this, [this, proc, sawFrame]() {
+            if (m_pipewireScreenProc == proc && !*sawFrame && proc->state() != QProcess::NotRunning)
+                proc->kill();
+        });
+        watchdog->start(2500);
+    }
 
     proc->start(m_gstPath, args);
     ::close(childFd);
@@ -3289,7 +3343,7 @@ QByteArray DesktopBridge::stripJsoncCommentsAndTrailingCommas(const QByteArray &
 }
 
 QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::buildOmarchyMenuItems(
-    const std::shared_ptr<OmarchyMenuCache> &cache, bool forceDesktopRescan) {
+    const std::shared_ptr<OmarchyMenuCache> &cache) {
     QList<OmarchyMenuItem> items;
     QHash<QString, int> indexById;
 
@@ -3381,10 +3435,10 @@ QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::buildOmarchyMenuItems(
     // Scan .desktop files on a longer TTL so theme refreshes avoid disk thrashing.
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     QList<OmarchyMenuItem> desktopItems;
-    bool needDesktopScan = forceDesktopRescan;
+    bool needDesktopScan = false;
     {
         QMutexLocker locker(&cache->mutex);
-        if (!needDesktopScan && cache->desktopCacheMs > 0 && now - cache->desktopCacheMs < 300000) {
+        if (cache->desktopCacheMs > 0 && now - cache->desktopCacheMs < 300000) {
             desktopItems = cache->desktopItems;
         } else {
             needDesktopScan = true;
@@ -3491,7 +3545,7 @@ void DesktopBridge::scheduleOmarchyMenuRefresh() const {
     if (!cache->refreshing.compare_exchange_strong(expected, true))
         return;
     QThreadPool::globalInstance()->start([cache]() {
-        buildOmarchyMenuItems(cache, false);
+        buildOmarchyMenuItems(cache);
         cache->refreshing.store(false);
     });
 }
@@ -3508,7 +3562,11 @@ QList<DesktopBridge::OmarchyMenuItem> DesktopBridge::parseOmarchyMenu() const {
     if (cachedAt > 0 && now - cachedAt < 30000)
         return snapshot;
 
-    // Never block the GUI thread on subprocesses or .desktop scans once running.
+    // On a cold cache (rare race before constructor warm-up finishes), populate
+    // once synchronously so callers never see a bogus empty menu; refresh async thereafter.
+    if (cachedAt == 0)
+        return buildOmarchyMenuItems(m_omarchyMenuState);
+
     scheduleOmarchyMenuRefresh();
     return snapshot;
 }

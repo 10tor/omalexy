@@ -278,7 +278,6 @@ private:
 
     struct OmarchyMenuCache {
         QMutex mutex;
-        QList<OmarchyMenuItem> staticItems;
         QList<OmarchyMenuItem> desktopItems;
         QList<OmarchyMenuItem> mergedItems;
         qint64 menuCacheMs = 0;
@@ -286,7 +285,7 @@ private:
         std::atomic<bool> refreshing{false};
     };
     void scheduleOmarchyMenuRefresh() const;
-    static QList<OmarchyMenuItem> buildOmarchyMenuItems(const std::shared_ptr<OmarchyMenuCache> &cache, bool forceDesktopRescan);
+    static QList<OmarchyMenuItem> buildOmarchyMenuItems(const std::shared_ptr<OmarchyMenuCache> &cache);
     std::shared_ptr<OmarchyMenuCache> m_omarchyMenuState;
     mutable QVariantList m_monitorsCache;
     mutable qint64 m_monitorsCacheMs = 0;
