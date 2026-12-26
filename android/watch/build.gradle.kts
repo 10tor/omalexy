@@ -15,9 +15,19 @@ android {
         versionName = "0.1.0"
     }
 
+    lint {
+        // Watch Bridge is sideloaded (not distributed on Google Play); targetSdk=27 is intentional.
+        disable += "ExpiredTargetSdkVersion"
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 

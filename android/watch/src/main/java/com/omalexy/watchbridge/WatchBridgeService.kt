@@ -156,10 +156,28 @@ class WatchBridgeService : Service() {
     private var pendingMouseDy = 0.0
     private var mouseFlushPending = false
 
+    @Volatile private var lastBatteryPct: Int = -1
+    @Volatile private var lastBatteryCharging: Boolean? = null
+    @Volatile private var lastTelemetryPushMs: Long = 0L
+
+    private fun readBatteryState(): Pair<Int, Boolean> {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val charging = bm.isCharging
+        return pct to charging
+    }
+
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (WatchState.connected) {
-                sendPacket(buildTelemetry())
+            if (!WatchState.connected) return
+            val (pct, charging) = readBatteryState()
+            val now = android.os.SystemClock.elapsedRealtime()
+            val changed = pct != lastBatteryPct || charging != lastBatteryCharging
+            if (changed || now - lastTelemetryPushMs >= 30_000L) {
+                lastBatteryPct = pct
+                lastBatteryCharging = charging
+                lastTelemetryPushMs = now
+                sendPacket(buildTelemetry(pct, charging))
             }
         }
     }
@@ -1061,10 +1079,15 @@ class WatchBridgeService : Service() {
     }
 
     @Suppress("DEPRECATION")
-    private fun buildTelemetry(): JSONObject {
-        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-        val charging = bm.isCharging
+    private fun buildTelemetry(
+        batteryPct: Int? = null,
+        batteryCharging: Boolean? = null,
+    ): JSONObject {
+        val (pct, charging) = if (batteryPct != null && batteryCharging != null) {
+            batteryPct to batteryCharging
+        } else {
+            readBatteryState()
+        }
         var ssid = ""
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
