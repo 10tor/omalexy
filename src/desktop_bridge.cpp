@@ -192,13 +192,17 @@ void stopOwnedProcess(QProcess *&slot, QObject *receiver, bool gracefulTerminate
 
 } // namespace
 
+static void scheduleVaapiProbe();
+
 DesktopBridge::DesktopBridge(const QString &configDir, QObject *parent)
     : QObject(parent), m_configDir(configDir), m_omarchyMenuState(std::make_shared<OmarchyMenuCache>()) {
     refreshTools();
     loadCustomCommands();
 
-    if (qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen"))
+    if (qEnvironmentVariable("QT_QPA_PLATFORM") != QLatin1String("offscreen")) {
         scheduleOmarchyMenuRefresh();
+        scheduleVaapiProbe();
+    }
 
     connect(&m_screenTimer, &QTimer::timeout, this, &DesktopBridge::captureNextScreenFrame);
     m_callRingTimer.setInterval(1800);
@@ -2843,8 +2847,6 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
     }
 
     const VaapiJpegPair vaapi = allowHardware ? detectVaapiJpegPair() : VaapiJpegPair{};
-    const bool useHardware = !vaapi.encoder.isEmpty();
-
     struct OwnedFd {
         int fd = -1;
         explicit OwnedFd(int f) : fd(f) {}
@@ -2859,9 +2861,11 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
             }
         }
     };
-    auto fallbackFd = useHardware
+    auto fallbackFd = !vaapi.encoder.isEmpty()
         ? std::make_shared<OwnedFd>(::fcntl(fd, F_DUPFD_CLOEXEC, 0))
         : std::shared_ptr<OwnedFd>{};
+    // If duplicating the reserve FD fails, go straight to CPU GStreamer instead of risking grim fallback.
+    const bool useHardware = fallbackFd && fallbackFd->fd >= 0;
     auto sawFrame = std::make_shared<bool>(false);
 
     m_mjpegStreamBuf.clear();
@@ -2931,11 +2935,12 @@ void DesktopBridge::launchPipeWireMjpegPipeline(quint64 seq, int fd, quint32 nod
     if (useHardware) {
         auto *watchdog = new QTimer(proc);
         watchdog->setSingleShot(true);
+        watchdog->setInterval(2500);
         connect(watchdog, &QTimer::timeout, this, [this, proc, sawFrame]() {
             if (m_pipewireScreenProc == proc && !*sawFrame && proc->state() != QProcess::NotRunning)
                 proc->kill();
         });
-        watchdog->start(2500);
+        connect(proc, &QProcess::started, watchdog, qOverload<>(&QTimer::start));
     }
 
     proc->start(m_gstPath, args);
