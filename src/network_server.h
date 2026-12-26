@@ -196,6 +196,7 @@ private:
         QString id;
         QString fileName;
         QString targetPath;
+        ClientState *owner = nullptr;
         qint64 totalBytes = 0;
         qint64 receivedBytes = 0;
         std::unique_ptr<QFile> file;
@@ -250,6 +251,9 @@ private:
                            const QByteArray &contentType, const QByteArray &body,
                            const QByteArray &extraHeaders = {});
     bool isWebTokenValid(const QString &token) const;
+    bool isPairingLockedOut() const;
+    void recordPairingFailure();
+    void resetPairingFailures();
 
     static QString detectBestLanIp();
     static QString generatePairingCode();
@@ -272,6 +276,8 @@ private:
     QByteArray m_lastPhoneUnlockJson;
     QString m_hostname;
     QString m_pairingCode;
+    int m_pairingFailures = 0;
+    qint64 m_pairingLockoutUntilMs = 0;
     QVariantList m_pairedDevices;
     QVariantMap m_themePalette;
     bool m_allowLiveScreen = true;

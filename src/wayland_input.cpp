@@ -518,7 +518,10 @@ void WaylandInput::sendKey(const QString &keyName, const QStringList &modifiers)
         else if (lower == QLatin1String("super") || lower == QLatin1String("logo"))
             args << "-M" << "logo";
     }
-    args << "-k" << mapWtypeKey(keyName);
+    const QString mappedKey = mapWtypeKey(keyName);
+    if (mappedKey.isEmpty() || mappedKey.startsWith(QLatin1Char('-')))
+        return;
+    args << "-k" << mappedKey;
     for (const QString &mod : modifiers) {
         const QString lower = mod.toLower();
         if (lower == QLatin1String("ctrl"))

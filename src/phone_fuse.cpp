@@ -161,6 +161,8 @@ int cbWrite(const char *path, const char *buf, size_t size, off_t offset, struct
                                       payload, false, false, &written);
         if (rc != 0)
             return total > 0 ? static_cast<int>(total) : rc;
+        if (written < 0 || written > chunkLen)
+            return total > 0 ? static_cast<int>(total) : -EIO;
         total += static_cast<size_t>(written);
         if (written < chunkLen)
             break;
@@ -441,8 +443,10 @@ int PhoneFuse::vfsReadDir(const QString &virtualPath, QVector<Entry> *entriesOut
             e.isDir = obj.value(QStringLiteral("isDir")).toBool();
             e.size = obj.value(QStringLiteral("size")).toVariant().toLongLong();
             e.mtimeMs = obj.value(QStringLiteral("mtimeMs")).toVariant().toLongLong();
-            if (e.name.isEmpty())
+            if (e.name.isEmpty() || e.name == QLatin1String(".") || e.name == QLatin1String("..")
+                || e.name.contains(QLatin1Char('/')) || e.name.contains(QChar(0))) {
                 continue;
+            }
             list.append(e);
             const QString childPath = (norm == QLatin1String("/"))
                 ? (QStringLiteral("/") + e.name)
@@ -503,9 +507,12 @@ int PhoneFuse::vfsWrite(const QString &virtualPath, qint64 offset, const QByteAr
     }, 12000);
     if (!resp.value(QStringLiteral("ok")).toBool())
         return mapRpcError(resp);
+    const qint64 written = resp.value(QStringLiteral("written")).toVariant().toLongLong();
+    if (written < 0 || written > data.size())
+        return -EIO;
     invalidatePath(norm);
     if (writtenOut)
-        *writtenOut = resp.value(QStringLiteral("written")).toVariant().toLongLong();
+        *writtenOut = written;
     return 0;
 }
 
@@ -680,7 +687,7 @@ bool PhoneFuse::mount(const QString &mountPoint, const QString &deviceLabel,
     const QString cleanMount = QDir::cleanPath(mountPoint.isEmpty() ? defaultMountPoint() : mountPoint);
     if (const QString fuser = QStandardPaths::findExecutable(QStringLiteral("fusermount3")); !fuser.isEmpty()) {
         QProcess cleanup;
-        cleanup.start(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), cleanMount});
+        cleanup.start(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), QStringLiteral("--"), cleanMount});
         cleanup.waitForFinished(1000);
     }
 
@@ -762,7 +769,7 @@ void PhoneFuse::unmount() {
     if (!mp.isEmpty()) {
         if (const QString fuser = QStandardPaths::findExecutable(QStringLiteral("fusermount3")); !fuser.isEmpty()) {
             QProcess p;
-            p.start(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), mp});
+            p.start(fuser, {QStringLiteral("-u"), QStringLiteral("-z"), QStringLiteral("--"), mp});
             p.waitForFinished(1000);
         }
         if (removeBookmarks)
