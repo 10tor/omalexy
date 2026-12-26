@@ -7,11 +7,16 @@
 #include <QSslSocket>
 #include <memory>
 
+#include <fcntl.h>
 #include <openssl/bio.h>
+#include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -19,16 +24,32 @@ struct BioDeleter { void operator()(BIO *b) const { BIO_free_all(b); } };
 struct EvpPkeyDeleter { void operator()(EVP_PKEY *k) const { EVP_PKEY_free(k); } };
 struct X509Deleter { void operator()(X509 *x) const { X509_free(x); } };
 
-bool writePemAtomic(const QString &path, const QByteArray &data, QFileDevice::Permissions perms) {
-    QSaveFile file(path);
-    file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly))
+bool writePemAtomic(const QString &path, const QByteArray &data, mode_t mode) {
+    const QByteArray tmpPath = QFile::encodeName(path + QStringLiteral(".tmp.%1").arg(::getpid()));
+    ::unlink(tmpPath.constData());
+    const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+    if (fd < 0)
         return false;
-    if (file.write(data) != data.size())
+    ::fchmod(fd, mode);
+    const char *ptr = data.constData();
+    qsizetype remaining = data.size();
+    while (remaining > 0) {
+        const ssize_t n = ::write(fd, ptr, static_cast<size_t>(remaining));
+        if (n <= 0) {
+            ::close(fd);
+            ::unlink(tmpPath.constData());
+            return false;
+        }
+        ptr += n;
+        remaining -= n;
+    }
+    ::fsync(fd);
+    ::close(fd);
+    const QByteArray finalPath = QFile::encodeName(path);
+    if (::rename(tmpPath.constData(), finalPath.constData()) != 0) {
+        ::unlink(tmpPath.constData());
         return false;
-    if (!file.commit())
-        return false;
-    QFile::setPermissions(path, perms);
+    }
     return true;
 }
 
@@ -42,7 +63,17 @@ bool generateSelfSigned(QByteArray *certPem, QByteArray *keyPem) {
         return false;
 
     X509_set_version(x509.get(), 2);
-    ASN1_INTEGER_set(X509_get_serialNumber(x509.get()), 1);
+    unsigned char serialBytes[8]{};
+    if (RAND_bytes(serialBytes, sizeof(serialBytes)) == 1) {
+        serialBytes[0] &= 0x7F; // positive integer per RFC 5280
+        BIGNUM *bn = BN_bin2bn(serialBytes, sizeof(serialBytes), nullptr);
+        if (bn) {
+            BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(x509.get()));
+            BN_free(bn);
+        }
+    } else {
+        ASN1_INTEGER_set(X509_get_serialNumber(x509.get()), 1);
+    }
     X509_gmtime_adj(X509_get_notBefore(x509.get()), 0);
     // Valid for 10 years so paired phones keep pinning the same identity.
     X509_gmtime_adj(X509_get_notAfter(x509.get()), 60L * 60L * 24L * 3650L);
@@ -99,6 +130,7 @@ TlsCert TlsCert::loadOrCreate(const QString &dirPath, QString *errorOut) {
     QFile keyFile(keyPath);
 
     if (certFile.open(QIODevice::ReadOnly) && keyFile.open(QIODevice::ReadOnly)) {
+        ::chmod(QFile::encodeName(keyPath).constData(), 0600);
         certBytes = certFile.readAll();
         keyBytes = keyFile.readAll();
         result.m_cert = QSslCertificate(certBytes, QSsl::Pem);
@@ -111,10 +143,8 @@ TlsCert TlsCert::loadOrCreate(const QString &dirPath, QString *errorOut) {
                 *errorOut = QStringLiteral("OpenSSL certificate generation failed");
             return TlsCert();
         }
-        if (!writePemAtomic(certPath, certBytes,
-                            QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther)
-            || !writePemAtomic(keyPath, keyBytes,
-                               QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+        if (!writePemAtomic(certPath, certBytes, 0644)
+            || !writePemAtomic(keyPath, keyBytes, 0600)) {
             if (errorOut)
                 *errorOut = QStringLiteral("Failed to write TLS certificate files");
             return TlsCert();

@@ -19,7 +19,11 @@
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
+#include <cerrno>
+#include <fcntl.h>
 #include <memory>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 
 namespace {
@@ -233,11 +237,33 @@ void VoiceAgent::saveVoiceprint() const {
         {"ttsVoice", m_ttsVoice},
         {"embedding", arr},
     };
-    QSaveFile f(QDir(m_configDir).filePath("voiceprint.json"));
-    f.setDirectWriteFallback(false);
-    if (f.open(QIODevice::WriteOnly)) {
-        f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
-        f.commit();
+    const QString vpPath = QDir(m_configDir).filePath("voiceprint.json");
+    const QByteArray data = QJsonDocument(obj).toJson(QJsonDocument::Indented);
+    const QByteArray tmpPath = QFile::encodeName(vpPath + QStringLiteral(".tmp.%1").arg(::getpid()));
+    ::chmod(QFile::encodeName(m_configDir).constData(), 0700);
+    ::unlink(tmpPath.constData());
+    const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd >= 0) {
+        ::fchmod(fd, 0600);
+        const char *ptr = data.constData();
+        qsizetype remaining = data.size();
+        bool writeOk = true;
+        while (remaining > 0) {
+            const ssize_t w = ::write(fd, ptr, static_cast<size_t>(remaining));
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR)
+                    continue;
+                writeOk = false;
+                break;
+            }
+            ptr += w;
+            remaining -= w;
+        }
+        if (writeOk && ::fsync(fd) != 0)
+            writeOk = false;
+        ::close(fd);
+        if (!writeOk || ::rename(tmpPath.constData(), QFile::encodeName(vpPath).constData()) != 0)
+            ::unlink(tmpPath.constData());
     }
 }
 
@@ -454,9 +480,15 @@ VoiceAgent::VoiceCheck VoiceAgent::verifyVoice(const QByteArray &wavBytes) const
     VoiceCheck res;
     res.enrolled = isEnrolled();
     res.threshold = m_threshold;
-    if (!m_voiceMatchEnabled || !isEnrolled()) {
+    if (!m_voiceMatchEnabled) {
         res.matched = true;
         res.score = 1.0;
+        return res;
+    }
+    if (!isEnrolled()) {
+        // Fail closed when voice matching is enabled without an enrolled voiceprint.
+        res.matched = false;
+        res.score = 0.0;
         return res;
     }
     QString err;
@@ -1298,7 +1330,8 @@ void VoiceAgent::synthesizeSpeechFallback(const QString &clean,
                           QStringLiteral("-s"), QStringLiteral("152"),
                           QStringLiteral("-p"), QStringLiteral("52"),
                           QStringLiteral("-a"), QStringLiteral("135"),
-                          QStringLiteral("-w"), wavPath, clean});
+                          QStringLiteral("-w"), wavPath,
+                          QStringLiteral("--"), clean});
     };
 
     // Prefer expressive Gemini-like neural voice (`en-US-AvaMultilingualNeural`) when enabled,

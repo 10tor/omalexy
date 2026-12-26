@@ -5,11 +5,31 @@ import json
 import os
 import queue
 import socket
+import stat
 import struct
 import sys
 import threading
 
-BRIDGE_SOCK = "/tmp/omalexy-browser-bridge.sock"
+def _runtime_sock_dir():
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    if xdg and os.path.isdir(xdg):
+        try:
+            st = os.stat(xdg)
+            if st.st_uid == os.getuid() and (st.st_mode & 0o022) == 0:
+                return xdg
+        except OSError:
+            pass
+    return "/tmp"
+
+
+def _sock_path(name):
+    d = _runtime_sock_dir()
+    if d == "/tmp":
+        return f"/tmp/omalexy-{os.getuid()}-{name}"
+    return os.path.join(d, f"omalexy-{name}")
+
+
+BRIDGE_SOCK = _sock_path("browser-bridge.sock")
 write_lock = threading.Lock()
 pending_lock = threading.Lock()
 pending_map = {}
@@ -40,13 +60,17 @@ def write_native_message(obj):
 def send_to_omalexy(url, title):
     if not isinstance(url, str) or not (url.startswith("http://") or url.startswith("https://")):
         return False
-    sock_path = "/tmp/omalexy-instance"
+    sock_path = _sock_path("instance")
     if not os.path.exists(sock_path):
         return False
     payload = json.dumps({"url": url, "title": str(title or "")[:160]}, separators=(",", ":"))
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(1.0)
         s.connect(sock_path)
+        cred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _, peer_uid, _ = struct.unpack("3i", cred)
+        if peer_uid != os.getuid():
+            return False
         s.sendall(("handoff_tab:" + payload + "\n").encode("utf-8"))
         s.recv(64)
     return True
@@ -92,12 +116,27 @@ def handle_rpc_client(conn):
 
 def rpc_server():
     try:
-        if os.path.exists(BRIDGE_SOCK):
+        st = os.lstat(BRIDGE_SOCK)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        sys.stderr.write(f"omalexy-native-host: lstat({BRIDGE_SOCK}) failed: {exc}\n")
+        return
+    if st is not None:
+        if st.st_uid != os.getuid() or not stat.S_ISSOCK(st.st_mode):
+            sys.stderr.write(f"omalexy-native-host: refusing unexpected socket path {BRIDGE_SOCK}\n")
+            return
+        try:
             os.unlink(BRIDGE_SOCK)
-    except OSError:
-        pass
+        except OSError as exc:
+            sys.stderr.write(f"omalexy-native-host: unlink({BRIDGE_SOCK}) failed: {exc}\n")
+            return
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(BRIDGE_SOCK)
+    old_umask = os.umask(0o077)
+    try:
+        srv.bind(BRIDGE_SOCK)
+    finally:
+        os.umask(old_umask)
     os.chmod(BRIDGE_SOCK, 0o600)
     srv.listen(16)
     while True:

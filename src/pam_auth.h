@@ -32,6 +32,8 @@ public:
                                 std::function<void(bool ok, const QString &token, const QString &error)> callback);
 
     bool validateToken(const QString &token);
+    bool isTokenValid(const QString &token) const;
+    bool validateTokenForDevice(const QString &token, const QString &deviceId);
     QString deviceForToken(const QString &token);
     Q_INVOKABLE void revokeAll();
     void revokeDevice(const QString &deviceId);
@@ -57,5 +59,6 @@ private:
     VerifierFn m_verifier;
     QHash<QString, Session> m_sessions;
     int m_failedAttempts = 0;
+    int m_inFlightAttempts = 0;
     QDateTime m_lockoutUntil;
 };

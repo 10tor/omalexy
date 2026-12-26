@@ -4,9 +4,29 @@
 import json
 import os
 import socket
+import struct
 import sys
 
-SOCK_PATH = "/tmp/omalexy-browser-bridge.sock"
+def _runtime_sock_dir():
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    if xdg and os.path.isdir(xdg):
+        try:
+            st = os.stat(xdg)
+            if st.st_uid == os.getuid() and (st.st_mode & 0o022) == 0:
+                return xdg
+        except OSError:
+            pass
+    return "/tmp"
+
+
+def _sock_path(name):
+    d = _runtime_sock_dir()
+    if d == "/tmp":
+        return f"/tmp/omalexy-{os.getuid()}-{name}"
+    return os.path.join(d, f"omalexy-{name}")
+
+
+SOCK_PATH = _sock_path("browser-bridge.sock")
 
 
 def rpc(payload):
@@ -16,6 +36,11 @@ def rpc(payload):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(14.0)
         s.connect(SOCK_PATH)
+        cred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _, peer_uid, _ = struct.unpack("3i", cred)
+        if peer_uid != os.getuid():
+            print(json.dumps({"ok": False, "error": "Untrusted bridge socket peer UID"}))
+            sys.exit(1)
         s.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
         chunks = []
         while True:

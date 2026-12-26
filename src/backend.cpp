@@ -16,6 +16,10 @@
 #include <QThreadPool>
 #include <QUrl>
 #include <QWindow>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -415,6 +419,11 @@ void Backend::init(const Options &opts) {
             [this](const QByteArray &wavBytes, bool enrollOnly) {
         if (!m_voiceAgent)
             return;
+        if (!m_server->isWatchInputUnlocked()) {
+            pushLog(tr("Rejected watch voice prompt: watch is not unlocked"), true);
+            speakOnWatch(tr("Unlock the watch first"));
+            return;
+        }
         const quint64 seq = ++m_voiceSeq;
         if (enrollOnly) {
             QString err;
@@ -432,11 +441,16 @@ void Backend::init(const Options &opts) {
         const VoiceAgent::VoiceCheck chk = m_voiceAgent->verifyVoice(wavBytes);
         m_voiceLastScore = chk.score;
         emit voiceChanged();
-        if (chk.enrolled && m_voiceAgent->voiceMatchEnabled() && !chk.matched) {
-            pushLog(tr("Rejected watch voice (similarity %1 < %2)")
-                        .arg(QString::number(chk.score, 'f', 2), QString::number(chk.threshold, 'f', 2)),
-                    true);
-            speakOnWatch(tr("Voice not recognized"));
+        if (m_voiceAgent->voiceMatchEnabled() && !chk.matched) {
+            if (!chk.enrolled) {
+                pushLog(tr("Rejected watch voice: no voiceprint enrolled"), true);
+                speakOnWatch(tr("Enroll your voice first"));
+            } else {
+                pushLog(tr("Rejected watch voice (similarity %1 < %2)")
+                            .arg(QString::number(chk.score, 'f', 2), QString::number(chk.threshold, 'f', 2)),
+                        true);
+                speakOnWatch(tr("Voice not recognized"));
+            }
             return;
         }
 
@@ -511,11 +525,35 @@ void Backend::init(const Options &opts) {
             return;
         const QString dirPath = QDir::homePath() + QStringLiteral("/.local/state/omalexy");
         QDir().mkpath(dirPath);
-        QSaveFile f(dirPath + QStringLiteral("/continuity.json"));
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write(payload);
-            if (f.commit())
+        ::chmod(QFile::encodeName(dirPath).constData(), 0700);
+        const QString finalPath = dirPath + QStringLiteral("/continuity.json");
+        const QByteArray tmpPath = QFile::encodeName(finalPath + QStringLiteral(".tmp.%1").arg(::getpid()));
+        ::unlink(tmpPath.constData());
+        const int fd = ::open(tmpPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            ::fchmod(fd, 0600);
+            const char *ptr = payload.constData();
+            qsizetype remaining = payload.size();
+            bool writeOk = true;
+            while (remaining > 0) {
+                const ssize_t w = ::write(fd, ptr, static_cast<size_t>(remaining));
+                if (w <= 0) {
+                    if (w < 0 && errno == EINTR)
+                        continue;
+                    writeOk = false;
+                    break;
+                }
+                ptr += w;
+                remaining -= w;
+            }
+            if (writeOk && ::fsync(fd) != 0)
+                writeOk = false;
+            ::close(fd);
+            if (writeOk && ::rename(tmpPath.constData(), QFile::encodeName(finalPath).constData()) == 0) {
                 m_lastContinuityJson = payload;
+            } else {
+                ::unlink(tmpPath.constData());
+            }
         }
     };
     connect(this, &Backend::continuityChanged, this, writeContinuityFile);

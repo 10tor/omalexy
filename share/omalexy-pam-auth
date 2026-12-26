@@ -9,13 +9,15 @@ if [ -z "$user" ] || [ "$user" = "root" ]; then
     exit 1
 fi
 
-if [ ! -S /tmp/omalexy-instance ]; then
-    exit 1
-fi
-
 uid="$(id -u "$user" 2>/dev/null || true)"
 home_dir="$(getent passwd "$user" | cut -d: -f6)"
 if [ -z "$uid" ] || [ -z "$home_dir" ]; then
+    exit 1
+fi
+
+runtime_dir="/run/user/$uid"
+sock_path="$runtime_dir/omalexy-instance"
+if [ ! -S "$sock_path" ] || [ "$(stat -c %u "$sock_path" 2>/dev/null || echo x)" != "$uid" ]; then
     exit 1
 fi
 
@@ -30,8 +32,6 @@ done
 if [ -z "$omalexy_bin" ]; then
     exit 1
 fi
-
-runtime_dir="/run/user/$uid"
 status_json="$(runuser -u "$user" -- env XDG_RUNTIME_DIR="$runtime_dir" "$omalexy_bin" --status-json 2>/dev/null || true)"
 case "$status_json" in
     *'"connected":true'*) ;;

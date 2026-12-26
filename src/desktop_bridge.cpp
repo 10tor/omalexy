@@ -14,6 +14,8 @@
 #include <QDBusUnixFileDescriptor>
 #include <QDBusVariant>
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -32,6 +34,7 @@
 #include <QJsonObject>
 #include <QMimeData>
 #include <QMutexLocker>
+#include <memory>
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -1880,19 +1883,37 @@ bool DesktopBridge::launchAppByNameOnWorkspace(const QString &appQuery, int work
 void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &urlToOpen, int workspaceId,
                                        const QString &query,
                                        std::function<void(bool ok, const QString &detail)> callback) {
-    const QString sockPath = QStringLiteral("/tmp/omalexy-browser-bridge.sock");
+    QString sockPath = QStringLiteral("/tmp/omalexy-%1-browser-bridge.sock").arg(::geteuid());
+    const QString xdg = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (!xdg.isEmpty()) {
+        struct stat st{};
+        if (::stat(QFile::encodeName(xdg).constData(), &st) == 0
+            && S_ISDIR(st.st_mode)
+            && st.st_uid == ::geteuid()
+            && (st.st_mode & 0022) == 0) {
+            sockPath = xdg + QStringLiteral("/omalexy-browser-bridge.sock");
+        }
+    }
     const bool bridgeLive = QFileInfo::exists(sockPath);
 
-    auto sendBridgePlay = [this, sockPath, urlMatch, query, callback]() {
+    auto peerUidOk = [](QLocalSocket *s) {
+        const qintptr fd = s->socketDescriptor();
+        if (fd < 0)
+            return false;
+        struct ucred cred{};
+        socklen_t len = sizeof(cred);
+        return ::getsockopt(static_cast<int>(fd), SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0
+            && cred.uid == ::geteuid();
+    };
+
+    auto sendBridgePlay = [this, sockPath, urlMatch, query, callback, peerUidOk]() {
         auto *sock = new QLocalSocket(this);
-        auto *buf = new QByteArray();
-        auto *done = new bool(false);
-        auto finish = [sock, buf, done, callback](bool ok, const QString &detail) {
+        auto buf = std::make_shared<QByteArray>();
+        auto done = std::make_shared<bool>(false);
+        auto finish = [sock, done, callback](bool ok, const QString &detail) {
             if (*done)
                 return;
             *done = true;
-            delete buf;
-            delete done;
             sock->deleteLater();
             callback(ok, detail);
         };
@@ -1903,7 +1924,12 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
         connect(sock, &QLocalSocket::errorOccurred, sock, [finish, sock](QLocalSocket::LocalSocketError) {
             finish(false, sock->errorString());
         });
-        connect(sock, &QLocalSocket::connected, sock, [sock, urlMatch, query]() {
+        connect(sock, &QLocalSocket::connected, sock, [sock, urlMatch, query, peerUidOk, finish]() {
+            if (!peerUidOk(sock)) {
+                finish(false, QStringLiteral("Untrusted bridge socket peer UID"));
+                sock->abort();
+                return;
+            }
             const QJsonObject req{
                 {QStringLiteral("cmd"), QStringLiteral("search_and_play")},
                 {QStringLiteral("query"), query},
@@ -1912,7 +1938,9 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
             sock->write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
             sock->flush();
         });
-        connect(sock, &QLocalSocket::readyRead, sock, [sock, buf, finish]() {
+        connect(sock, &QLocalSocket::readyRead, sock, [sock, buf, done, finish]() {
+            if (*done)
+                return;
             buf->append(sock->readAll());
             const int nl = buf->indexOf('\n');
             if (nl < 0)
@@ -1943,26 +1971,43 @@ void DesktopBridge::controlBrowserPlay(const QString &urlMatch, const QString &u
     if (workspaceId > 0 || !urlToOpen.isEmpty()) {
         // First ask the live extension if a matching tab already exists; if so reuse it, else open on target workspace.
         auto *probe = new QLocalSocket(this);
-        auto *pbuf = new QByteArray();
-        connect(probe, &QLocalSocket::errorOccurred, probe, [this, probe, pbuf, urlToOpen, workspaceId, sendBridgePlay](QLocalSocket::LocalSocketError) {
-            delete pbuf;
+        auto pbuf = std::make_shared<QByteArray>();
+        auto probeDone = std::make_shared<bool>(false);
+        auto claimProbe = [probe, probeDone]() -> bool {
+            if (*probeDone)
+                return false;
+            *probeDone = true;
             probe->deleteLater();
+            return true;
+        };
+        connect(probe, &QLocalSocket::errorOccurred, probe, [this, urlToOpen, workspaceId, sendBridgePlay, claimProbe](QLocalSocket::LocalSocketError) {
+            if (!claimProbe())
+                return;
             if (!urlToOpen.isEmpty())
                 openUrlOnWorkspace(urlToOpen, workspaceId);
             QTimer::singleShot(1100, this, sendBridgePlay);
         });
-        connect(probe, &QLocalSocket::connected, probe, [probe]() {
+        connect(probe, &QLocalSocket::connected, probe, [probe, peerUidOk, callback, claimProbe]() {
+            if (!peerUidOk(probe)) {
+                if (claimProbe()) {
+                    probe->abort();
+                    callback(false, QStringLiteral("Untrusted bridge socket peer UID"));
+                }
+                return;
+            }
             probe->write("{\"cmd\":\"list_tabs\"}\n");
             probe->flush();
         });
-        connect(probe, &QLocalSocket::readyRead, probe, [this, probe, pbuf, urlMatch, urlToOpen, workspaceId, sendBridgePlay]() {
+        connect(probe, &QLocalSocket::readyRead, probe, [this, probe, pbuf, probeDone, urlMatch, urlToOpen, workspaceId, sendBridgePlay, claimProbe]() {
+            if (*probeDone)
+                return;
             pbuf->append(probe->readAll());
             const int nl = pbuf->indexOf('\n');
             if (nl < 0)
                 return;
             const QJsonObject obj = QJsonDocument::fromJson(pbuf->left(nl).trimmed()).object();
-            delete pbuf;
-            probe->deleteLater();
+            if (!claimProbe())
+                return;
 
             bool hasMatchingTab = false;
             for (const QJsonValue &v : obj.value(QStringLiteral("tabs")).toArray()) {

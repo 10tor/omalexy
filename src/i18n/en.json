@@ -338,5 +338,9 @@
   "AI Reply: %1": "AI Reply: %1",
   "Watch voice fast-reply: %1": "Watch voice fast-reply: %1",
   "Voice: Ava (Neural)": "Voice: Ava (Neural)",
-  "Voice: Amy (Fast)": "Voice: Amy (Fast)"
+  "Voice: Amy (Fast)": "Voice: Amy (Fast)",
+  "Rejected watch voice prompt: watch is not unlocked": "Rejected watch voice prompt: watch is not unlocked",
+  "Unlock the watch first": "Unlock the watch first",
+  "Rejected watch voice: no voiceprint enrolled": "Rejected watch voice: no voiceprint enrolled",
+  "Enroll your voice first": "Enroll your voice first"
 }

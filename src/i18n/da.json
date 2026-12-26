@@ -338,5 +338,9 @@
   "AI Reply: %1": "AI-svar: %1",
   "Watch voice fast-reply: %1": "Hurtigsvar til ur-stemme: %1",
   "Voice: Ava (Neural)": "Stemme: Ava (Neural)",
-  "Voice: Amy (Fast)": "Stemme: Amy (Hurtig)"
+  "Voice: Amy (Fast)": "Stemme: Amy (Hurtig)",
+  "Rejected watch voice prompt: watch is not unlocked": "Afviste ur-stemmebesked: uret er ikke låst op",
+  "Unlock the watch first": "Lås uret op først",
+  "Rejected watch voice: no voiceprint enrolled": "Afviste ur-stemme: intet stemmeaftryk registreret",
+  "Enroll your voice first": "Registrer din stemme først"
 }
