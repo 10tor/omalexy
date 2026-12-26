@@ -333,6 +333,9 @@ if [ "$SKIP_SERVICE" -eq 0 ]; then
     log "Installing and starting omalexy.service"
     mkdir -p "$HOME/.config/systemd/user"
     cp "$BUNDLED_SRC/share/omalexy.service" "$HOME/.config/systemd/user/omalexy.service"
+    # Drop the pre-graphical-session enablement link so the daemon is not
+    # also pulled in by default.target before the Wayland socket exists.
+    rm -f "$HOME/.config/systemd/user/default.target.wants/omalexy.service"
     systemctl --user daemon-reload
     systemctl --user enable --now omalexy.service
 fi
