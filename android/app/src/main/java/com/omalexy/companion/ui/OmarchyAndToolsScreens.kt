@@ -98,7 +98,7 @@ fun OmarchyScreen(
         }
     }
 
-    val uniqueMenuItems = remember(menuItems) { menuItems.distinctBy { "${it.parent}:${it.id}" } }
+    val uniqueMenuItems = remember(menuItems) { menuItems.distinctBy { it.stableKey() } }
 
     Column(
         modifier = Modifier
@@ -109,6 +109,8 @@ fun OmarchyScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 280.dp)
+                .verticalScroll(rememberScrollState())
                 .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
@@ -288,7 +290,7 @@ fun OmarchyScreen(
         } else {
             items(
                 items = uniqueMenuItems,
-                key = { entry -> "${entry.parent}:${entry.id}" },
+                key = { entry -> entry.stableKey() },
             ) { entry ->
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
@@ -408,6 +410,8 @@ fun OmarchyScreen(
         }
     }
 }
+
+private fun OmarchyMenuEntry.stableKey(): String = "$parent:$id"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
