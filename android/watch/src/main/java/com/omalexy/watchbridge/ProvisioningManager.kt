@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothGattServer
 import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -24,31 +25,44 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URLDecoder
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Enables zero-ADB setup on new Wi-Fi networks or new Omalexy laptops via:
- * 1. Local Web Setup portal on http://<watch-ip>:45925/
- * 2. BLE GATT provisioning service ("Omalexy-Watch", UUID 0000FE55-...)
+ * 1. Local Web Setup portal on http://<watch-ip>:45925/ (requires ephemeral on-screen PIN, disabled once paired)
+ * 2. Encrypted+MITM BLE GATT provisioning service ("Omalexy-Watch", UUID 0000FE55-...)
  */
 class ProvisioningManager(
     private val context: Context,
     private val onProvisionRequest: (ssid: String, psk: String, ip: String, code: String, pw: String) -> Unit,
     private val onDiscoverRequest: () -> Unit,
+    private val isAlreadyPaired: () -> Boolean = { WatchState.connected },
 ) {
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("0000FE55-0000-1000-8000-00805F9B34FB")
         val CHAR_WRITE_UUID: UUID = UUID.fromString("0000FE56-0000-1000-8000-00805F9B34FB")
         val CHAR_STATUS_UUID: UUID = UUID.fromString("0000FE57-0000-1000-8000-00805F9B34FB")
         const val HTTP_PORT = 45925
+        private const val MAX_BLE_WRITE_BYTES = 4096
+        private const val MAX_HTTP_BODY_BYTES = 8192
     }
 
     @Volatile private var running = false
+    @Volatile var setupPin: String = ""
+        private set
     private var httpSocket: ServerSocket? = null
+    private var httpPool: ExecutorService? = null
     private var gattServer: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
-    private val bleWriteBuffer = ByteArrayOutputStream()
+    private val bleWriteBuffers = ConcurrentHashMap<String, ByteArrayOutputStream>()
+    private val pinLock = Any()
+    private var pinFailures = 0
+    private var pinLockedUntilMs = 0L
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {}
@@ -58,15 +72,53 @@ class ProvisioningManager(
     fun start() {
         if (running) return
         running = true
+        val pinNum = SecureRandom().nextInt(900000) + 100000
+        setupPin = pinNum.toString()
+        WatchState.setupPin = setupPin
+        WatchState.notifyChanged()
         startHttpServer()
         startBleGattServer()
     }
 
     fun stop() {
         running = false
+        setupPin = ""
+        WatchState.setupPin = ""
         try { httpSocket?.close() } catch (_: Exception) {}
         httpSocket = null
+        httpPool?.shutdownNow()
+        httpPool = null
         stopBleGattServer()
+    }
+
+    private fun rotatePinLocked() {
+        val pinNum = SecureRandom().nextInt(900000) + 100000
+        setupPin = pinNum.toString()
+        WatchState.setupPin = setupPin
+        WatchState.notifyChanged()
+    }
+
+    private fun verifyPin(candidate: String): Boolean = synchronized(pinLock) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (pinLockedUntilMs > now) return false
+        val expected = setupPin
+        if (expected.isEmpty() || candidate.isEmpty()) return false
+        val ok = MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8),
+            candidate.trim().toByteArray(Charsets.UTF_8)
+        )
+        if (ok) {
+            pinFailures = 0
+            pinLockedUntilMs = 0L
+        } else {
+            pinFailures++
+            if (pinFailures >= 5) {
+                pinFailures = 0
+                pinLockedUntilMs = now + 30_000L
+                rotatePinLocked()
+            }
+        }
+        ok
     }
 
     fun localIpAddress(): String {
@@ -86,15 +138,23 @@ class ProvisioningManager(
 
     @Suppress("DEPRECATION")
     fun connectWifi(ssid: String, password: String): Boolean {
-        if (ssid.isBlank()) return false
+        val cleanSsid = ssid.trim()
+        if (cleanSsid.isEmpty() || cleanSsid.length > 32) return false
+        if (cleanSsid.any { it.code < 0x20 || it.code == 0x7f || it == '"' || it == '\\' }) return false
+        if (password.isNotEmpty() && password.length !in 8..64) return false
+        if (password.any { it.code < 0x20 || it.code == 0x7f }) return false
         return try {
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             if (!wm.isWifiEnabled) wm.isWifiEnabled = true
+            val isHexPsk = password.length == 64 && password.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
             val cfg = WifiConfiguration().apply {
-                SSID = "\"${ssid.replace("\"", "")}\""
-                if (password.isBlank()) {
+                SSID = "\"$cleanSsid\""
+                if (password.isEmpty()) {
                     allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+                } else if (isHexPsk) {
+                    preSharedKey = password
                 } else {
+                    if (password.any { it == '"' || it == '\\' }) return false
                     preSharedKey = "\"$password\""
                 }
             }
@@ -108,10 +168,10 @@ class ProvisioningManager(
             }
             if (netId < 0) return false
             wm.disconnect()
-            val ok = wm.enableNetwork(netId, true)
-            wm.saveConfiguration()
-            wm.reconnect()
-            ok
+            val enabled = wm.enableNetwork(netId, true)
+            val saved = wm.saveConfiguration()
+            val reconnected = wm.reconnect()
+            enabled && saved && reconnected
         } catch (_: Exception) {
             false
         }
@@ -125,12 +185,22 @@ class ProvisioningManager(
             if (!adapter.isEnabled) return
 
             gattServer = bm.openGattServer(context, object : BluetoothGattServerCallback() {
+                override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+                    if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        bleWriteBuffers.remove(device.address)
+                    }
+                }
+
                 override fun onCharacteristicReadRequest(
                     device: BluetoothDevice,
                     requestId: Int,
                     offset: Int,
                     characteristic: BluetoothGattCharacteristic
                 ) {
+                    if (offset < 0) {
+                        gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, 0, null)
+                        return
+                    }
                     if (characteristic.uuid == CHAR_STATUS_UUID) {
                         val status = JSONObject()
                             .put("connected", WatchState.connected)
@@ -140,7 +210,7 @@ class ProvisioningManager(
                             .put("discoveredIp", WatchState.discoveredIp)
                             .toString()
                             .toByteArray(Charsets.UTF_8)
-                        val slice = if (offset < status.size) status.copyOfRange(offset, status.size) else ByteArray(0)
+                        val slice = if (offset <= status.size) status.copyOfRange(offset, status.size) else ByteArray(0)
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
                     } else {
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
@@ -156,26 +226,49 @@ class ProvisioningManager(
                     offset: Int,
                     value: ByteArray?
                 ) {
-                    if (characteristic.uuid == CHAR_WRITE_UUID && value != null) {
-                        val text = String(value, Charsets.UTF_8)
-                        if (preparedWrite) {
-                            synchronized(bleWriteBuffer) { bleWriteBuffer.write(value) }
-                        } else {
-                            handleProvisionPayload(text)
-                        }
+                    if (offset < 0 || characteristic.uuid != CHAR_WRITE_UUID || value == null) {
                         if (responseNeeded) {
-                            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+                            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
                         }
-                    } else if (responseNeeded) {
-                        gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
+                        return
+                    }
+                    if (value.size > MAX_BLE_WRITE_BYTES) {
+                        if (responseNeeded) {
+                            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH, 0, null)
+                        }
+                        return
+                    }
+                    if (preparedWrite) {
+                        val buf = bleWriteBuffers.computeIfAbsent(device.address) { ByteArrayOutputStream() }
+                        val ok = synchronized(buf) {
+                            if (buf.size() + value.size > MAX_BLE_WRITE_BYTES) {
+                                false
+                            } else {
+                                buf.write(value)
+                                true
+                            }
+                        }
+                        if (!ok) {
+                            bleWriteBuffers.remove(device.address)
+                            if (responseNeeded) {
+                                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH, 0, null)
+                            }
+                            return
+                        }
+                    } else {
+                        handleProvisionPayload(String(value, Charsets.UTF_8))
+                    }
+                    if (responseNeeded) {
+                        gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
                     }
                 }
 
                 override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
-                    val text = synchronized(bleWriteBuffer) {
-                        val s = String(bleWriteBuffer.toByteArray(), Charsets.UTF_8)
-                        bleWriteBuffer.reset()
-                        s
+                    val buf = bleWriteBuffers.remove(device.address)
+                    val text = if (buf != null) {
+                        synchronized(buf) { String(buf.toByteArray(), Charsets.UTF_8) }
+                    } else {
+                        ""
                     }
                     if (execute && text.isNotBlank()) {
                         handleProvisionPayload(text)
@@ -189,14 +282,14 @@ class ProvisioningManager(
                 BluetoothGattCharacteristic(
                     CHAR_WRITE_UUID,
                     BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-                    BluetoothGattCharacteristic.PERMISSION_WRITE
+                    BluetoothGattCharacteristic.PERMISSION_WRITE_ENCRYPTED_MITM
                 )
             )
             service.addCharacteristic(
                 BluetoothGattCharacteristic(
                     CHAR_STATUS_UUID,
                     BluetoothGattCharacteristic.PROPERTY_READ,
-                    BluetoothGattCharacteristic.PERMISSION_READ
+                    BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED_MITM
                 )
             )
             gattServer?.addService(service)
@@ -221,6 +314,7 @@ class ProvisioningManager(
 
     @SuppressLint("MissingPermission")
     private fun stopBleGattServer() {
+        bleWriteBuffers.clear()
         try { advertiser?.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
         advertiser = null
         try { gattServer?.close() } catch (_: Exception) {}
@@ -228,6 +322,7 @@ class ProvisioningManager(
     }
 
     private fun handleProvisionPayload(raw: String) {
+        if (isAlreadyPaired()) return
         try {
             val obj = JSONObject(raw)
             val ssid = obj.optString("ssid").trim()
@@ -244,17 +339,40 @@ class ProvisioningManager(
     }
 
     private fun startHttpServer() {
+        val pool = Executors.newFixedThreadPool(4)
+        httpPool = pool
         Thread {
             try {
                 val ss = ServerSocket(HTTP_PORT)
                 httpSocket = ss
                 while (running) {
                     val client = ss.accept()
-                    Thread { handleHttpClient(client) }.start()
+                    try {
+                        pool.execute { handleHttpClient(client) }
+                    } catch (_: Exception) {
+                        try { client.close() } catch (_: Exception) {}
+                    }
                 }
             } catch (_: Exception) {
             }
         }.start()
+    }
+
+    private fun isAllowedHostHeader(hostHeader: String): Boolean {
+        val host = hostHeader.trim().substringBefore(':').lowercase()
+        if (host.isEmpty()) return false
+        val localIp = localIpAddress().lowercase()
+        return host == localIp || host == "127.0.0.1" || host == "localhost"
+    }
+
+    private fun isAllowedOriginHeader(originHeader: String): Boolean {
+        val origin = originHeader.trim()
+        if (origin.isEmpty()) return true
+        val localIp = localIpAddress()
+        if (localIp.isEmpty()) return false
+        return origin.equals("http://$localIp:$HTTP_PORT", ignoreCase = true) ||
+            origin.equals("http://127.0.0.1:$HTTP_PORT", ignoreCase = true) ||
+            origin.equals("http://localhost:$HTTP_PORT", ignoreCase = true)
     }
 
     private fun handleHttpClient(sock: Socket) {
@@ -262,7 +380,6 @@ class ProvisioningManager(
             sock.soTimeout = 4000
             val inp = BufferedInputStream(sock.getInputStream())
             val headerBuf = ByteArrayOutputStream()
-            var prev = 0
             var matched = 0
             while (headerBuf.size() < 16384) {
                 val b = inp.read()
@@ -277,21 +394,52 @@ class ProvisioningManager(
                     else -> 0
                 }
                 if (matched == 4) break
-                prev = b
+            }
+            if (matched != 4) {
+                writeHttp(sock, "400 Bad Request", "application/json", "{\"error\":\"malformed headers\"}")
+                return
             }
             val headerStr = String(headerBuf.toByteArray(), Charsets.UTF_8)
             val lines = headerStr.split("\r\n")
             val reqLine = lines.firstOrNull().orEmpty().split(" ")
             val method = reqLine.getOrNull(0).orEmpty()
-            val path = reqLine.getOrNull(1).orEmpty()
+            val path = reqLine.getOrNull(1).orEmpty().substringBefore('?')
 
             var contentLen = 0
-            for (l in lines) {
-                if (l.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLen = l.substringAfter(":").trim().toIntOrNull() ?: 0
+            var contentType = ""
+            var hostHeader = ""
+            var originHeader = ""
+            var pinHeader = ""
+            for (l in lines.drop(1)) {
+                val idx = l.indexOf(':')
+                if (idx <= 0) continue
+                val key = l.substring(0, idx).trim()
+                val value = l.substring(idx + 1).trim()
+                when {
+                    key.equals("Content-Length", ignoreCase = true) -> {
+                        val parsed = value.toIntOrNull()
+                        if (parsed == null || parsed < 0) {
+                            writeHttp(sock, "400 Bad Request", "application/json", "{\"error\":\"invalid content-length\"}")
+                            return
+                        }
+                        if (parsed > MAX_HTTP_BODY_BYTES) {
+                            writeHttp(sock, "413 Payload Too Large", "application/json", "{\"error\":\"body too large\"}")
+                            return
+                        }
+                        contentLen = parsed
+                    }
+                    key.equals("Content-Type", ignoreCase = true) -> contentType = value
+                    key.equals("Host", ignoreCase = true) -> hostHeader = value
+                    key.equals("Origin", ignoreCase = true) -> originHeader = value
+                    key.equals("X-Omalexy-Pin", ignoreCase = true) -> pinHeader = value
                 }
             }
-            val bodyBytes = ByteArray(contentLen.coerceIn(0, 8192))
+            if (!isAllowedHostHeader(hostHeader) || !isAllowedOriginHeader(originHeader)) {
+                writeHttp(sock, "403 Forbidden", "application/json", "{\"error\":\"forbidden origin\"}")
+                return
+            }
+
+            val bodyBytes = ByteArray(contentLen)
             var readTotal = 0
             while (readTotal < bodyBytes.size) {
                 val n = inp.read(bodyBytes, readTotal, bodyBytes.size - readTotal)
@@ -301,35 +449,71 @@ class ProvisioningManager(
             val bodyStr = String(bodyBytes, 0, readTotal, Charsets.UTF_8)
 
             when {
+                method == "GET" && (path == "/" || path == "/index.html") -> {
+                    writeHttp(sock, "200 OK", "text/html; charset=utf-8", setupHtml())
+                }
                 method == "GET" && path == "/api/status" -> {
+                    val stateLabel = when {
+                        WatchState.connected && WatchState.unlocked -> "connected"
+                        WatchState.connected -> "paired"
+                        else -> "offline"
+                    }
                     val j = JSONObject()
                         .put("connected", WatchState.connected)
                         .put("unlocked", WatchState.unlocked)
+                        .put("paired", isAlreadyPaired())
                         .put("host", WatchState.hostName)
                         .put("hostIp", WatchState.hostIp)
                         .put("discoveredIp", WatchState.discoveredIp)
                         .put("discoveredHost", WatchState.discoveredHost)
                         .put("watchIp", localIpAddress())
-                        .put("status", WatchState.statusText)
+                        .put("state", stateLabel)
                     writeHttp(sock, "200 OK", "application/json", j.toString())
                 }
                 method == "POST" && path == "/api/discover" -> {
+                    if (!verifyPin(pinHeader)) {
+                        writeHttp(sock, "403 Forbidden", "application/json", "{\"error\":\"invalid pin\"}")
+                        return
+                    }
                     onDiscoverRequest()
                     writeHttp(sock, "200 OK", "application/json", "{\"ok\":true}")
                 }
                 method == "POST" && path == "/api/provision" -> {
-                    val params = parseFormOrJson(bodyStr)
-                    val ssid = params["ssid"].orEmpty().trim()
-                    val psk = params["psk"].orEmpty()
-                    val ip = params["ip"].orEmpty().trim()
-                    val code = params["code"].orEmpty().trim()
-                    val pw = params["pw"].orEmpty()
-                    if (ssid.isNotEmpty()) connectWifi(ssid, psk)
-                    onProvisionRequest(ssid, psk, ip, code, pw)
+                    if (isAlreadyPaired()) {
+                        writeHttp(sock, "403 Forbidden", "application/json", "{\"error\":\"already paired\"}")
+                        return
+                    }
+                    if (!contentType.substringBefore(';').trim().equals("application/json", ignoreCase = true)) {
+                        writeHttp(sock, "415 Unsupported Media Type", "application/json", "{\"error\":\"json required\"}")
+                        return
+                    }
+                    val obj = try {
+                        JSONObject(bodyStr)
+                    } catch (_: Exception) {
+                        writeHttp(sock, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}")
+                        return
+                    }
+                    val pin = pinHeader.ifEmpty { obj.optString("pin") }
+                    if (!verifyPin(pin)) {
+                        writeHttp(sock, "403 Forbidden", "application/json", "{\"error\":\"invalid pin\"}")
+                        return
+                    }
+                    val ssid = obj.optString("ssid").trim()
+                    val psk = obj.optString("psk")
+                    val ip = obj.optString("ip").trim()
+                    val code = obj.optString("code").trim()
+                    if (ssid.isNotEmpty()) {
+                        if (!connectWifi(ssid, psk)) {
+                            writeHttp(sock, "400 Bad Request", "application/json", "{\"error\":\"invalid wifi config\"}")
+                            return
+                        }
+                    }
+                    // Never accept plaintext laptop passwords over unencrypted HTTP.
+                    onProvisionRequest(ssid, psk, ip, code, "")
                     writeHttp(sock, "200 OK", "application/json", "{\"ok\":true}")
                 }
                 else -> {
-                    writeHttp(sock, "200 OK", "text/html; charset=utf-8", setupHtml())
+                    writeHttp(sock, "404 Not Found", "application/json", "{\"error\":\"not found\"}")
                 }
             }
         } catch (_: Exception) {
@@ -338,28 +522,15 @@ class ProvisioningManager(
         }
     }
 
-    private fun parseFormOrJson(body: String): Map<String, String> {
-        val t = body.trim()
-        val map = mutableMapOf<String, String>()
-        if (t.startsWith("{")) {
-            val obj = JSONObject(t)
-            for (k in obj.keys()) map[k] = obj.optString(k)
-            return map
-        }
-        for (pair in t.split("&")) {
-            val idx = pair.indexOf('=')
-            if (idx > 0) {
-                val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-                val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
-                map[k] = v
-            }
-        }
-        return map
-    }
-
     private fun writeHttp(sock: Socket, status: String, contentType: String, body: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
-        val headers = "HTTP/1.1 $status\r\nContent-Type: $contentType\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        val headers = "HTTP/1.1 $status\r\n" +
+            "Content-Type: $contentType\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "X-Frame-Options: DENY\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "Connection: close\r\n\r\n"
         val out = sock.getOutputStream()
         out.write(headers.toByteArray(Charsets.UTF_8))
         out.write(bytes)
@@ -378,11 +549,11 @@ class ProvisioningManager(
         pre{font-size:12px;color:#3291ff;white-space:pre-wrap}</style></head><body>
         <h2>Omalexy Watch Setup</h2>
         <div class="card"><pre id="st">Loading...</pre>
+        <input id="pin" placeholder="Setup PIN shown on watch">
         <button class="sec" onclick="disc()">Discover Laptop on LAN</button></div>
         <div class="card"><strong>Connect to Laptop</strong>
         <input id="ip" placeholder="Laptop IP (e.g. 192.168.1.16)">
         <input id="code" placeholder="6-digit pairing code">
-        <input id="pw" type="password" placeholder="Optional laptop password (1-time unlock)">
         <button onclick="save(false)">Pair Laptop</button></div>
         <div class="card"><strong>Switch Wi-Fi Network</strong>
         <input id="ssid" placeholder="Wi-Fi SSID">
@@ -390,15 +561,16 @@ class ProvisioningManager(
         <button onclick="save(true)">Join Wi-Fi &amp; Pair</button></div>
         <script>
         async function refresh(){const r=await fetch('/api/status').then(x=>x.json());
-        document.getElementById('st').textContent=r.status+'\nHost: '+(r.hostIp||'none')+'\nDiscovered: '+(r.discoveredIp||'none');
+        document.getElementById('st').textContent='State: '+r.state+'\nHost: '+(r.hostIp||'none')+'\nDiscovered: '+(r.discoveredIp||'none');
         if(!document.getElementById('ip').value&&r.discoveredIp)document.getElementById('ip').value=r.discoveredIp;}
-        async function disc(){await fetch('/api/discover',{method:'POST'});setTimeout(refresh,1500);}
+        async function disc(){const pin=document.getElementById('pin').value;
+        await fetch('/api/discover',{method:'POST',headers:{'X-Omalexy-Pin':pin}});setTimeout(refresh,1500);}
         async function save(withWifi){
-          await fetch('/api/provision',{method:'POST',headers:{'Content-Type':'application/json'},
+          const pin=document.getElementById('pin').value;
+          await fetch('/api/provision',{method:'POST',headers:{'Content-Type':'application/json','X-Omalexy-Pin':pin},
           body:JSON.stringify({ssid:withWifi?document.getElementById('ssid').value:'',
           psk:withWifi?document.getElementById('psk').value:'',
-          ip:document.getElementById('ip').value,code:document.getElementById('code').value,
-          pw:document.getElementById('pw').value})});
+          ip:document.getElementById('ip').value,code:document.getElementById('code').value})});
           setTimeout(refresh,1200);
         }
         refresh();setInterval(refresh,4000);

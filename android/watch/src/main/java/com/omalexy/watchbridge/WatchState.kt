@@ -19,6 +19,7 @@ object WatchState {
     @Volatile var projectionReady = false
     @Volatile var recordingVoice = false
     @Volatile var watchIp = ""
+    @Volatile var setupPin = ""
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 

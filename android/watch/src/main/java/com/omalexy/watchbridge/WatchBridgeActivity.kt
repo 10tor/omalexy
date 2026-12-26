@@ -233,17 +233,21 @@ class WatchBridgeActivity : Activity() {
             val ip = ipInput.text.toString().trim().ifEmpty { WatchState.discoveredIp }
             val code = codeInput.text.toString().trim()
             val fp = if (ip == WatchState.discoveredIp) WatchState.discoveredFp else ""
-            if (ip.isNotEmpty()) {
-                startService(Intent(this, WatchBridgeService::class.java).apply {
-                    action = WatchBridgeService.ACTION_CONNECT
-                    putExtra(WatchBridgeService.EXTRA_IP, ip)
-                    putExtra(WatchBridgeService.EXTRA_PORT, 45921)
-                    putExtra(WatchBridgeService.EXTRA_CODE, code)
-                    putExtra(WatchBridgeService.EXTRA_FP, fp)
-                })
-                showPairPanel = false
-                refreshUi()
+            if (ip.isEmpty()) return@pillButton
+            if (fp.isEmpty() && code.isEmpty()) {
+                WatchState.statusText = "Enter the 6-digit pairing code first"
+                WatchState.notifyChanged()
+                return@pillButton
             }
+            startService(Intent(this, WatchBridgeService::class.java).apply {
+                action = WatchBridgeService.ACTION_CONNECT
+                putExtra(WatchBridgeService.EXTRA_IP, ip)
+                putExtra(WatchBridgeService.EXTRA_PORT, 45921)
+                putExtra(WatchBridgeService.EXTRA_CODE, code)
+                putExtra(WatchBridgeService.EXTRA_FP, fp)
+            })
+            showPairPanel = false
+            refreshUi()
         }
         val accBtn = pillButton("Accessibility Settings") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -268,15 +272,27 @@ class WatchBridgeActivity : Activity() {
         setContentView(root)
 
         if (intent?.getBooleanExtra(EXTRA_REQUEST_PROJECTION, false) == true) {
-            requestProjectionPermission()
+            intent.removeExtra(EXTRA_REQUEST_PROJECTION)
+            confirmAndRequestProjection()
         }
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         if (intent?.getBooleanExtra(EXTRA_REQUEST_PROJECTION, false) == true) {
-            requestProjectionPermission()
+            intent.removeExtra(EXTRA_REQUEST_PROJECTION)
+            confirmAndRequestProjection()
         }
+    }
+
+    private fun confirmAndRequestProjection() {
+        if (WatchState.projectionReady || !WatchState.connected || !WatchState.unlocked) return
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Allow Screen Mirror?")
+            .setMessage("Share the watch screen with ${WatchState.hostName.ifBlank { "your laptop" }}?")
+            .setPositiveButton("Allow") { _, _ -> requestProjectionPermission() }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     override fun onResume() {
@@ -336,8 +352,11 @@ class WatchBridgeActivity : Activity() {
         metaView.text = buildString {
             append("Host: ").append(if (WatchState.hostIp.isNotEmpty()) WatchState.hostIp else "Not linked")
             append(" · Input: ").append(if (WatchState.unlocked) "OK" else "Locked")
-            if (WatchState.watchIp.isNotEmpty()) {
+            if (WatchState.watchIp.isNotEmpty() && !WatchState.connected) {
                 append("\nSetup: http://").append(WatchState.watchIp).append(":45925/")
+                if (WatchState.setupPin.isNotEmpty()) {
+                    append("\nPIN: ").append(WatchState.setupPin)
+                }
             }
             append("\nAcc: ").append(if (WatchState.accessibilityReady) "OK" else "OFF")
             append(" · Mirror: ").append(if (WatchState.projectionReady) "OK" else "Tap Allow")

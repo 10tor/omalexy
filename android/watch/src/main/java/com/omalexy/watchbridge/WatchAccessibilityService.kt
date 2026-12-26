@@ -100,28 +100,46 @@ class WatchAccessibilityService : AccessibilityService() {
     }
 
     fun performTap(normX: Double, normY: Double) {
+        if (!normX.isFinite() || !normY.isFinite()) return
         wakeScreen()
         val dm = resources.displayMetrics
-        val x = (normX.coerceIn(0.0, 1.0) * dm.widthPixels).toFloat()
-        val y = (normY.coerceIn(0.0, 1.0) * dm.heightPixels).toFloat()
+        val maxX = (dm.widthPixels - 1).coerceAtLeast(0).toDouble()
+        val maxY = (dm.heightPixels - 1).coerceAtLeast(0).toDouble()
+        val x = (normX.coerceIn(0.0, 1.0) * maxX).toFloat()
+        val y = (normY.coerceIn(0.0, 1.0) * maxY).toFloat()
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        try {
+            if (!dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)) {
+                android.util.Log.w("WatchAcc", "dispatchGesture rejected for tap")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("WatchAcc", "dispatchGesture failed for tap", e)
+        }
     }
 
     fun performSwipe(startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) {
+        if (!startX.isFinite() || !startY.isFinite() || !endX.isFinite() || !endY.isFinite()) return
         wakeScreen()
         val dm = resources.displayMetrics
-        val sx = (startX.coerceIn(0.0, 1.0) * dm.widthPixels).toFloat()
-        val sy = (startY.coerceIn(0.0, 1.0) * dm.heightPixels).toFloat()
-        val ex = (endX.coerceIn(0.0, 1.0) * dm.widthPixels).toFloat()
-        val ey = (endY.coerceIn(0.0, 1.0) * dm.heightPixels).toFloat()
+        val maxX = (dm.widthPixels - 1).coerceAtLeast(0).toDouble()
+        val maxY = (dm.heightPixels - 1).coerceAtLeast(0).toDouble()
+        val sx = (startX.coerceIn(0.0, 1.0) * maxX).toFloat()
+        val sy = (startY.coerceIn(0.0, 1.0) * maxY).toFloat()
+        val ex = (endX.coerceIn(0.0, 1.0) * maxX).toFloat()
+        val ey = (endY.coerceIn(0.0, 1.0) * maxY).toFloat()
         val path = Path().apply {
             moveTo(sx, sy)
             lineTo(ex, ey)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.toLong().coerceIn(60L, 1500L))
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        try {
+            if (!dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)) {
+                android.util.Log.w("WatchAcc", "dispatchGesture rejected for swipe")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("WatchAcc", "dispatchGesture failed for swipe", e)
+        }
     }
 
     fun performNavAction(action: String) {
@@ -134,15 +152,28 @@ class WatchAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun truncateSafe(s: String, maxChars: Int): String {
+        if (s.length <= maxChars) return s
+        var end = maxChars
+        if (end > 0 && Character.isHighSurrogate(s[end - 1])) end--
+        return s.substring(0, end)
+    }
+
     @Suppress("DEPRECATION")
     fun injectText(text: String) {
+        if (text.isEmpty()) return
+        val safeText = truncateSafe(text, 512)
+        if (safeText.isEmpty()) return
         val root = rootInActiveWindow ?: return
         try {
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
             try {
-                val current = focused.text?.toString().orEmpty()
+                if (!focused.isEditable || focused.isPassword) return
+                val current = if (focused.isShowingHintText) "" else focused.text?.toString().orEmpty()
+                if (current.length >= 4096) return
+                val combined = truncateSafe(current + safeText, 4096)
                 val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + text)
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
                 }
                 focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             } finally {
